@@ -1,0 +1,479 @@
+const std = @import("std");
+const constants = @import("../core/constants.zig");
+const queue = @import("queue.zig");
+const vk_mod = @import("../core/vk.zig");
+const vk = vk_mod.vk;
+const ggml = @import("../../../ggml.zig");
+const pipeline_registry = @import("../pipeline/pipeline_registry.zig");
+const descriptor = @import("../pipeline/descriptor.zig");
+const vendored_shaders = @import("../pipeline/shaders/embedded_vendored.zig");
+const shader = @import("../pipeline/shader.zig");
+
+// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: struct vk_device_struct (lines 517-800)
+// Refactor: Full port of vk_device_struct with Zig-native types.
+// TODO: The original struct has ~300 fields including all pipeline variants.
+// This port includes core device properties and capabilities; pipeline arrays use slices.
+pub const VkDevice = struct {
+    // -- Identity and handles --
+    idx: usize, // size_t idx - device index in vk_instance.devices[]
+    name: [256]u8 = std.mem.zeroes([256]u8), // std::string name ("VulkanX")
+    name_len: usize = 0,
+    physical_device: vk.PhysicalDevice = .null_handle, // vk::PhysicalDevice
+    device: vk.Device = .null_handle, // vk::Device (logical device)
+    vkd: ?vk.DeviceWrapper = null, // Device-level function dispatch
+    vki: ?vk.InstanceWrapper = null, // Instance-level function dispatch (for physical device queries)
+
+    // -- Device properties --
+    properties: vk.PhysicalDeviceProperties = undefined, // vk::PhysicalDeviceProperties
+    architecture: constants.VkDeviceArchitecture = .OTHER,
+    vendor_id: u32 = 0, // VK_VENDOR_ID_*
+    // Use 0 as "unknown/unset" since VK_DRIVER_ID values start at 1
+    driver_id: vk.DriverId = @enumFromInt(0), // vk::DriverId (default=unknown)
+
+    // -- Stable identity (for comparisons across runs) --
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: vk_device_struct
+    // (queried via vkGetPhysicalDeviceProperties2 pNext chain).
+    has_device_uuid: bool = false,
+    device_uuid: [16]u8 = [_]u8{0} ** 16,
+    has_pci_bus_info: bool = false,
+    pci_domain: u32 = 0,
+    pci_bus: u32 = 0,
+    pci_device: u32 = 0,
+    pci_function: u32 = 0,
+
+    // -- Memory limits --
+    max_memory_allocation_size: u64 = 0, // from Maintenance3/4 properties
+    max_buffer_size: u64 = 0, // from Maintenance4 properties
+    suballocation_block_size: u64 = 1024 * 1024 * 1024, // default 1GB
+    // -- Memory budgeting (VK_EXT_memory_budget)
+    memory_budget_supported: bool = false,
+    memory_heap_count: u32 = 0,
+    memory_heap_budget: [vk.MAX_MEMORY_HEAPS]u64 = [_]u64{0} ** vk.MAX_MEMORY_HEAPS,
+    memory_heap_usage: [vk.MAX_MEMORY_HEAPS]u64 = [_]u64{0} ** vk.MAX_MEMORY_HEAPS,
+    memory_heap_device_local: [vk.MAX_MEMORY_HEAPS]bool = [_]bool{false} ** vk.MAX_MEMORY_HEAPS,
+
+    // -- Feature flags --
+    fp16: bool = false, // VK_KHR_16bit_storage + VK_KHR_shader_float16_int8
+    bf16: bool = false, // VK_KHR_shader_bfloat16 (if available)
+    pipeline_robustness: bool = false, // VK_EXT_pipeline_robustness
+    memory_priority: bool = false, // VK_EXT_memory_priority (if GGML_VK_ENABLE_MEMORY_PRIORITY set)
+
+    // -- Queues --
+    compute_queue: queue.VkQueue = undefined, // vk_queue compute_queue
+    transfer_queue: queue.VkQueue = undefined, // vk_queue transfer_queue
+    single_queue: bool = true, // true if compute == transfer and only 1 queue
+    support_async: bool = true, // async execution support (disabled on some Intel)
+
+    // -- Subgroup properties --
+    subgroup_size: u32 = 32, // from PhysicalDeviceSubgroupProperties
+    subgroup_size_log2: u32 = 5, // floor(log2(subgroup_size))
+    shader_core_count: u32 = 0, // from SM builtins or AMD shader core props
+    uma: bool = false, // unified memory architecture (integrated GPU)
+    prefer_host_memory: bool = false, // GGML_VK_PREFER_HOST_MEMORY
+    float_controls_rte_fp16: bool = false, // shaderRoundingModeRTEFloat16
+
+    // -- Subgroup feature flags --
+    subgroup_arithmetic: bool = false,
+    subgroup_shuffle: bool = false,
+    subgroup_ballot: bool = false,
+    subgroup_clustered: bool = false,
+    subgroup_vote: bool = false,
+
+    // -- Subgroup size control --
+    subgroup_size_control: bool = false, // VK_EXT_subgroup_size_control
+    subgroup_min_size: u32 = 1,
+    subgroup_max_size: u32 = 128,
+    subgroup_require_full_support: bool = false, // computeFullSubgroups
+
+    // -- Additional features --
+    multi_add: bool = false, // RTE fp16 + push constants size check
+    shader_int64: bool = false, // shaderInt64
+    buffer_device_address: bool = false, // bufferDeviceAddress (Vulkan 1.2)
+    vulkan_memory_model: bool = false, // vulkanMemoryModel (Vulkan 1.2)
+
+    // -- Fusion and optimization --
+    add_rms_fusion: bool = false, // !disable_fusion && subgroup_arithmetic && !Intel
+    partials_binding_alignment: u32 = 4, // max(4, minStorageBufferOffsetAlignment)
+    disable_fusion: bool = false, // GGML_VK_DISABLE_FUSION
+    disable_host_visible_vidmem: bool = false, // GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM
+    allow_sysmem_fallback: bool = false, // GGML_VK_ALLOW_SYSMEM_FALLBACK
+    disable_graph_optimize: bool = false, // GGML_VK_DISABLE_GRAPH_OPTIMIZE
+
+    // -- Matvec correctness guard --
+    // If set, force non-subgroup mul_mat_vec shaders for this device. This is a
+    // best-effort fallback for cases where subgroup-based quant matvec kernels
+    // produce incorrect results (e.g. nonsense logits / "2+2" -> "100000...").
+    force_matvec_base: bool = false,
+    matvec_q6k_self_tested: bool = false,
+
+    // If set, disable the permuted-0213 fastpath (mul_mat_vec_p021*). This is a
+    // correctness fallback: on some stacks the p021 kernel can miscompile or
+    // produce incorrect results; the generic mat-vec path should still be correct.
+    disable_p021: bool = false,
+
+    // -- Integer dot product --
+    integer_dot_product: bool = false, // VK_KHR_shader_integer_dot_product
+
+    // -- MMVQ mode: 0=default, 1=force, -1=disable --
+    mmvq_mode: i32 = 0,
+
+    // -- Workgroup limits --
+    max_workgroup_size_log2: u32 = 10, // floor(log2(maxComputeWorkGroupInvocations))
+
+    // -- Cooperative matrix support --
+    coopmat_support: bool = false, // VK_KHR_cooperative_matrix
+    coopmat_acc_f32_support: bool = false,
+    coopmat_acc_f16_support: bool = false,
+    coopmat_bf16_support: bool = false,
+    coopmat_support_16x16x16_f16acc: bool = false,
+    coopmat_support_16x16x16_f32acc: bool = false,
+    coopmat1_fa_support: bool = false,
+    coopmat_m: u32 = 0,
+    coopmat_n: u32 = 0,
+    coopmat_k: u32 = 0,
+
+    coopmat_int_support: bool = false,
+    coopmat_int_m: u32 = 0,
+    coopmat_int_n: u32 = 0,
+    coopmat_int_k: u32 = 0,
+
+    coopmat2: bool = false, // VK_NV_cooperative_matrix2
+
+    // -- Pipeline executable properties --
+    pipeline_executable_properties_support: bool = false,
+
+    // -- Mul mat tile size flags (indexed by GGML_TYPE) --
+    // Ported from vendor: bool mul_mat_l[GGML_TYPE_COUNT], etc.
+    // These track which quantization types support L/M/S tile sizes for matmul
+    mul_mat_l: [ggml.GGML_TYPE_COUNT]bool = std.mem.zeroes([ggml.GGML_TYPE_COUNT]bool),
+    mul_mat_m: [ggml.GGML_TYPE_COUNT]bool = std.mem.zeroes([ggml.GGML_TYPE_COUNT]bool),
+    mul_mat_s: [ggml.GGML_TYPE_COUNT]bool = std.mem.zeroes([ggml.GGML_TYPE_COUNT]bool),
+    mul_mat_id_l: [ggml.GGML_TYPE_COUNT]bool = std.mem.zeroes([ggml.GGML_TYPE_COUNT]bool),
+    mul_mat_id_m: [ggml.GGML_TYPE_COUNT]bool = std.mem.zeroes([ggml.GGML_TYPE_COUNT]bool),
+    mul_mat_id_s: [ggml.GGML_TYPE_COUNT]bool = std.mem.zeroes([ggml.GGML_TYPE_COUNT]bool),
+
+    // -- Descriptor set layout (shared by all pipelines) --
+    dsl: vk.DescriptorSetLayout = .null_handle,
+
+    // -- Synchronization --
+    fence: vk.Fence = .null_handle,
+
+    // -- Pipeline registry and descriptor pool --
+    pipeline_registry: pipeline_registry.PipelineRegistry = undefined,
+    descriptor_pool: descriptor.DescriptorSetAllocator = undefined,
+    pipeline_registry_initialized: bool = false,
+    descriptor_pool_initialized: bool = false,
+
+    // Vendored shader registry (global process-wide cache, shared across devices).
+    shader_registry: ?*const vendored_shaders.VendoredShaderRegistry = null,
+    shader_registry_initialized: bool = false,
+
+    // NOTE: Pipeline storage, sync_staging buffer, buffer_type, pinned_memory vectors
+    // are omitted for now - will be added as pipeline/buffer modules are ported.
+
+    // Allocator for dynamic allocations
+    allocator: std.mem.Allocator,
+
+    /// Initialize with default values
+    pub fn init(allocator: std.mem.Allocator, device_idx: usize) VkDevice {
+        const dev = VkDevice{
+            .idx = device_idx,
+            .allocator = allocator,
+            .shader_registry = null,
+            .shader_registry_initialized = false,
+            .compute_queue = queue.VkQueue{
+                .queue_family_index = 0,
+                .queue = .null_handle,
+                .cmd_pool = queue.VkCommandPool{
+                    .pool_handle = null,
+                    .cmd_buffer_idx = 0,
+                    .cmd_buffers = std.ArrayList(vk.CommandBuffer).empty,
+                    .queue_ptr = null,
+                    .allocator = allocator,
+                    .initialized = false,
+                },
+                .stage_flags = 0,
+                .transfer_only = false,
+            },
+            .transfer_queue = queue.VkQueue{
+                .queue_family_index = 0,
+                .queue = .null_handle,
+                .cmd_pool = queue.VkCommandPool{
+                    .pool_handle = null,
+                    .cmd_buffer_idx = 0,
+                    .cmd_buffers = std.ArrayList(vk.CommandBuffer).empty,
+                    .queue_ptr = null,
+                    .allocator = allocator,
+                    .initialized = false,
+                },
+                .stage_flags = 0,
+                .transfer_only = false,
+            },
+        };
+        return dev;
+    }
+
+    /// Set the device name (copies into fixed buffer)
+    pub fn setName(self: *VkDevice, name: []const u8) void {
+        const len = @min(name.len, self.name.len - 1);
+        @memcpy(self.name[0..len], name[0..len]);
+        self.name[len] = 0;
+        self.name_len = len;
+    }
+
+    /// Get the device name as a slice
+    pub fn getName(self: *const VkDevice) []const u8 {
+        return self.name[0..self.name_len];
+    }
+
+    /// Format a stable identity tag into `buf`.
+    ///
+    /// Output is intended for logs/tests and is stable across reordering/remapping.
+    /// Always includes vendor/device ids; optionally includes PCI BDF and a short UUID prefix.
+    pub fn formatIdentityTag(self: *const VkDevice, buf: []u8) []const u8 {
+        var idx: usize = 0;
+        const slice = buf;
+
+        const Append = struct {
+            fn append(b: []u8, i: *usize, comptime fmt: []const u8, args: anytype) void {
+                if (i.* >= b.len) return;
+                const written = std.fmt.bufPrint(b[i.*..], fmt, args) catch return;
+                i.* += written.len;
+            }
+        };
+
+        Append.append(
+            slice,
+            &idx,
+            "vid=0x{X:0>4} did=0x{X:0>4}",
+            .{ self.properties.vendor_id, self.properties.device_id },
+        );
+
+        if (self.has_pci_bus_info) {
+            Append.append(
+                slice,
+                &idx,
+                " pci={X:0>4}:{X:0>2}:{X:0>2}.{X}",
+                .{ self.pci_domain, self.pci_bus, self.pci_device, self.pci_function },
+            );
+        }
+
+        if (self.has_device_uuid) {
+            Append.append(slice, &idx, " uuid=", .{});
+            // Short prefix is enough for human comparison.
+            for (self.device_uuid[0..8]) |b| {
+                Append.append(slice, &idx, "{X:0>2}", .{b});
+            }
+        }
+
+        return slice[0..@min(idx, slice.len)];
+    }
+
+    /// Cleanup device resources
+    pub fn deinit(self: *VkDevice) void {
+        // Cleanup pipeline registry if initialized
+        if (self.pipeline_registry_initialized) {
+            self.pipeline_registry.deinit();
+            self.pipeline_registry_initialized = false;
+        }
+
+        if (self.vkd) |vkd| {
+            // Descriptor pool + shared layout
+            if (self.descriptor_pool_initialized) {
+                self.descriptor_pool.deinit();
+                self.descriptor_pool_initialized = false;
+            }
+
+            // Command pools
+            if (self.compute_queue.cmd_pool.pool_handle) |pool| {
+                vkd.destroyCommandPool(self.device, pool, null);
+                self.compute_queue.cmd_pool.pool_handle = null;
+            }
+            self.compute_queue.cmd_pool.deinit();
+
+            if (!self.single_queue) {
+                if (self.transfer_queue.cmd_pool.pool_handle) |pool| {
+                    vkd.destroyCommandPool(self.device, pool, null);
+                    self.transfer_queue.cmd_pool.pool_handle = null;
+                }
+                self.transfer_queue.cmd_pool.deinit();
+            }
+
+            if (self.fence != .null_handle) {
+                vkd.destroyFence(self.device, self.fence, null);
+            }
+            if (self.dsl != .null_handle) {
+                vkd.destroyDescriptorSetLayout(self.device, self.dsl, null);
+            }
+            // Note: Command pools and pipelines are cleaned up via their respective
+            // registry/allocator deinit calls. Pipeline registry handles shader module
+            // and pipeline destruction. Descriptor pool handles vkDestroyDescriptorPool.
+            if (self.device != .null_handle) {
+                vkd.destroyDevice(self.device, null);
+            }
+        }
+        self.* = undefined;
+    }
+
+    /// Initialize the compile-time embedded vendored shader registry for this device.
+    pub fn loadVendoredShaders(self: *VkDevice) !void {
+        // This can be called from multiple init paths (device init + backend init).
+        // Make it idempotent.
+        if (self.shader_registry_initialized) return;
+
+        self.shader_registry = try vendored_shaders.getOrLoadGlobalVendoredShaders(self.allocator);
+        self.shader_registry_initialized = true;
+    }
+
+    /// Get a shader by name from vendored shader registry
+    /// Returns shader.ShaderData compatible with pipeline creation
+    pub fn getShader(self: *const VkDevice, name: []const u8) ?shader.ShaderData {
+        const shader_data = vendored_shaders.getShader(self.shader_registry, name) orelse return null;
+
+        // Convert vendored_shaders.ShaderData -> pipeline/shader.zig ShaderData
+        // (drops .source, which pipeline code doesn't need)
+        return shader.ShaderData{
+            .name = shader_data.name,
+            .data = shader_data.data,
+            .entrypoint = shader_data.entrypoint,
+        };
+    }
+};
+
+// Helper to create a default-initialized VkQueue
+fn defaultQueue() queue.VkQueue {
+    return queue.VkQueue{
+        .queue_family_index = 0,
+        .queue = null,
+        .cmd_pool = queue.VkCommandPool{
+            .pool_handle = null,
+            .cmd_buffer_idx = 0,
+            .cmd_buffers = null,
+            .queue_ptr = null,
+        },
+        .stage_flags = 0,
+        .transfer_only = false,
+    };
+}
+
+// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: queue family discovery & initialization (lines 4450-4520)
+// Discovers queue families from physical device and populates compute/transfer queues.
+// Parameters:
+//   - device: VkDevice to initialize
+//   - queue_family_props: Queue family properties from vkGetPhysicalDeviceQueueFamilyProperties
+pub fn discoverAndInitQueues(
+    device: *VkDevice,
+    queue_family_props: []const vk.vk.QueueFamilyProperties,
+) !void {
+    // Find compute queue family: requires COMPUTE, avoid GRAPHICS if possible, prefer independent family
+    const compute_queue_family_index = try queue.find_queue_family_index(
+        queue_family_props,
+        .{ .compute_bit = true },
+        .{ .graphics_bit = true },
+        -1,
+        1,
+    );
+
+    // Find transfer queue family: requires TRANSFER, avoid COMPUTE|GRAPHICS if possible, don't reuse compute
+    const transfer_queue_family_index = try queue.find_queue_family_index(
+        queue_family_props,
+        .{ .transfer_bit = true },
+        .{ .compute_bit = true, .graphics_bit = true },
+        @as(i32, @intCast(compute_queue_family_index)),
+        1,
+    );
+
+    // Determine if using single queue (compute == transfer AND only 1 queue in family)
+    device.single_queue = (compute_queue_family_index == transfer_queue_family_index) and
+        queue_family_props[compute_queue_family_index].queue_count == 1;
+
+    // Initialize compute queue
+    const compute_stage_flags = if (transfer_queue_family_index == compute_queue_family_index)
+        queue.StageFlags.ComputeAndTransfer
+    else
+        queue.StageFlags.ComputeShader;
+
+    queue.create(
+        &device.compute_queue,
+        compute_queue_family_index,
+        compute_stage_flags,
+        false,
+        null, // Handle populated later by real device creation
+    );
+
+    // Initialize transfer queue
+    const transfer_stage_flags = if (device.single_queue)
+        queue.StageFlags.ComputeAndTransfer
+    else
+        queue.StageFlags.Transfer;
+
+    if (device.single_queue) {
+        // Single queue mode: copy compute queue descriptor but keep separate command pool
+        queue.copy_from(&device.transfer_queue, &device.compute_queue);
+        queue.init_command_pool(&device.transfer_queue.cmd_pool, &device.transfer_queue);
+    } else {
+        // Dual queue mode: independent transfer queue
+        queue.create(
+            &device.transfer_queue,
+            transfer_queue_family_index,
+            transfer_stage_flags,
+            true, // transfer_only = true for dedicated transfer queue
+            null,
+        );
+    }
+}
+
+// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_queue_command_pools_cleanup
+pub fn cleanupQueueCommandPools(device: *VkDevice) void {
+    queue.maybe_cleanup_command_pool(&device.compute_queue.cmd_pool);
+    queue.maybe_cleanup_command_pool(&device.transfer_queue.cmd_pool);
+}
+
+/// Global device storage
+/// Ported from: static std::vector<std::shared_ptr<vk_device_struct>> devices in vk_instance_t
+pub const MAX_DEVICES: usize = 16;
+var vk_devices_storage: [MAX_DEVICES]?*VkDevice = [_]?*VkDevice{null} ** MAX_DEVICES;
+var vk_devices_count: usize = 0;
+
+/// Get a device by index
+pub fn getDevice(idx: usize) ?*VkDevice {
+    if (idx >= MAX_DEVICES) return null;
+    return vk_devices_storage[idx];
+}
+
+/// Store a device at the given index
+pub fn setDevice(idx: usize, device: *VkDevice) void {
+    if (idx >= MAX_DEVICES) return;
+    vk_devices_storage[idx] = device;
+    if (idx >= vk_devices_count) {
+        vk_devices_count = idx + 1;
+    }
+}
+
+/// Get the number of initialized devices
+pub fn getDeviceCount() usize {
+    return vk_devices_count;
+}
+
+/// Find a device by its logical VkDevice handle.
+/// Returns null if not found.
+pub fn findDeviceByLogicalDevice(handle: vk.Device) ?*VkDevice {
+    if (handle == .null_handle) return null;
+    for (0..vk_devices_count) |i| {
+        const dev = vk_devices_storage[i] orelse continue;
+        if (dev.device == handle) return dev;
+    }
+    return null;
+}
+
+/// Cleanup all cached devices
+pub fn deinitAllDevices(allocator: std.mem.Allocator) void {
+    for (0..vk_devices_count) |i| {
+        if (vk_devices_storage[i]) |dev| {
+            dev.deinit();
+            allocator.destroy(dev);
+            vk_devices_storage[i] = null;
+        }
+    }
+    vk_devices_count = 0;
+}

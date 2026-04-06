@@ -1,0 +1,23 @@
+// Minimal copy shader (f32 -> f32) matching vendor push-constant ABI.
+// Standalone: no external -D flags required.
+
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+#define A_TYPE float
+#define D_TYPE float
+
+#include "generic_unary_head.glsl"
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint idx = get_idx();
+    if (idx >= p.ne) return;
+
+    const uint src_index = get_aoffset() + src0_idx(idx);
+    const uint dst_index = get_doffset() + dst_idx(idx);
+    data_d[dst_index] = D_TYPE(data_a[src_index]);
+}

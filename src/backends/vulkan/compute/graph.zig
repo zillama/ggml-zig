@@ -1,0 +1,2150 @@
+// Graph Compute Module
+//
+// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+//
+// This module provides the main graph compute execution logic,
+// including operation dispatch and node scheduling.
+
+const std = @import("std");
+const vk_mod = @import("../core/vk.zig");
+const vk = vk_mod.vk;
+const ops = @import("ops.zig");
+const device_mod = @import("../device/device.zig");
+const context_mod = @import("../core/context.zig");
+const env = @import("../env.zig");
+const pipeline = @import("../pipeline/pipeline.zig");
+const buffer = @import("../memory/buffer.zig");
+const buffer_context = @import("../memory/buffer_context.zig");
+const dispatch = @import("dispatch.zig");
+const push_constants = @import("../pipeline/push_constants.zig");
+const op_impl = @import("ops/index.zig");
+const fusion = @import("fusion.zig");
+const ggml = @import("../../../ggml.zig");
+const types = @import("../../../types.zig");
+
+// ============================================================================
+// Type Conversion Helpers
+// ============================================================================
+
+/// Convert ggml_type to Vulkan GgmlType
+/// The main tensor uses ggml_type (i32-based enum) but Vulkan backend uses GgmlType (u32-based)
+fn toVkType(t: @import("../../../types.zig").ggml_type) ops.GgmlType {
+    return @enumFromInt(@as(u32, @intCast(@intFromEnum(t))));
+}
+
+// ============================================================================
+// Graph Compute Errors
+// ============================================================================
+
+pub const GraphComputeError = error{
+    NoDevice,
+    NoComputeContext,
+    InvalidTensor,
+    UnsupportedOp,
+    DispatchFailed,
+    SyncFailed,
+    OutOfMemory,
+    InvalidGraph,
+};
+
+/// Map OpError to GraphComputeError
+fn mapOpError(err: op_impl.OpError) GraphComputeError {
+    return switch (err) {
+        op_impl.OpError.NoDevice => GraphComputeError.NoDevice,
+        op_impl.OpError.NoPipeline => GraphComputeError.DispatchFailed,
+        op_impl.OpError.InvalidTensor => GraphComputeError.InvalidTensor,
+        op_impl.OpError.InvalidType => GraphComputeError.InvalidTensor,
+        op_impl.OpError.DispatchFailed => GraphComputeError.DispatchFailed,
+        op_impl.OpError.OutOfMemory => GraphComputeError.OutOfMemory,
+        op_impl.OpError.NotImplemented => GraphComputeError.UnsupportedOp,
+    };
+}
+
+// ============================================================================
+// Tensor Context (per-node state during graph execution)
+// ============================================================================
+
+/// Per-tensor context during graph compute
+/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: tensor_ctx pattern
+pub const TensorContext = struct {
+    /// Associated buffer for this tensor
+    buffer: ?*buffer.VkBuffer = null,
+
+    /// Offset within the buffer
+    offset: u64 = 0,
+
+    /// Size of tensor data
+    size: u64 = 0,
+
+    /// Whether tensor data has been synchronized
+    synced: bool = false,
+
+    /// Whether this tensor is an output
+    is_output: bool = false,
+};
+
+// ============================================================================
+// Graph Compute Context
+// ============================================================================
+
+/// Context for executing a computation graph
+/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_context` (partial)
+pub const GraphComputeContext = struct {
+    // Device reference
+    device: ?*device_mod.VkDevice = null,
+
+    // Compute command pool
+    compute_cmd_pool: ?*dispatch.VkCommandPool = null,
+
+    // Current compute context (weak reference in vendor code)
+    compute_ctx: ?*context_mod.VkContext = null,
+
+    // Whether this GraphComputeContext owns `compute_ctx` and must destroy it.
+    owns_compute_ctx: bool = false,
+
+    // Tensor contexts for all nodes in current graph
+    tensor_ctxs: std.ArrayList(TensorContext),
+
+    // Unsynced ranges for dependency tracking.
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `unsynced_nodes_written/read`.
+    // Refactor: bucketed by VkBuffer to avoid scanning unrelated buffers during overlap checks.
+    unsynced_nodes_written: std.ArrayList(UnsyncedBufferRanges),
+    unsynced_nodes_read: std.ArrayList(UnsyncedBufferRanges),
+    unsynced_nodes_written_active: usize = 0,
+    unsynced_nodes_read_active: usize = 0,
+    // Conservative estimate: incremented on each record call (may over-count merges).
+    unsynced_nodes_written_range_count: usize = 0,
+    unsynced_nodes_read_range_count: usize = 0,
+
+    // Number of additional fused ops (for op fusion)
+    num_additional_fused_ops: i32 = 0,
+
+    // Fused ops write mask
+    fused_ops_write_mask: u32 = 0,
+
+    // Descriptor set index
+    descriptor_set_idx: u32 = 0,
+
+    // Semaphore index for current submission
+    semaphore_idx: u32 = 0,
+
+    // Almost ready fence pending flag
+    almost_ready_fence_pending: bool = false,
+
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
+    // `ggml_backend_vk_context::prealloc_x*`
+    // Scratch buffer reserved for multi-pass reductions such as topk.
+    prealloc_size_x: u64 = 0,
+    prealloc_x: ?*buffer.VkBuffer = null,
+    prealloc_x_need_sync: bool = false,
+
+    // Exit tensor index for early exit optimization
+    exit_tensor_idx: i32 = -1,
+
+    // Allocator
+    allocator: std.mem.Allocator,
+    // Debug/trace controls (set by backendGraphCompute).
+    trace_ops: bool = false,
+
+    /// Initialize a graph compute context
+    pub fn init(allocator: std.mem.Allocator) GraphComputeContext {
+        return GraphComputeContext{
+            .tensor_ctxs = .empty,
+            .unsynced_nodes_written = .empty,
+            .unsynced_nodes_read = .empty,
+            .unsynced_nodes_written_active = 0,
+            .unsynced_nodes_read_active = 0,
+            .unsynced_nodes_written_range_count = 0,
+            .unsynced_nodes_read_range_count = 0,
+            .allocator = allocator,
+        };
+    }
+
+    /// Deinitialize
+    pub fn deinit(self: *GraphComputeContext) void {
+        self.tensor_ctxs.deinit(self.allocator);
+        for (self.unsynced_nodes_written.items) |*bucket| {
+            bucket.ranges.deinit(self.allocator);
+        }
+        for (self.unsynced_nodes_read.items) |*bucket| {
+            bucket.ranges.deinit(self.allocator);
+        }
+        self.unsynced_nodes_written.deinit(self.allocator);
+        self.unsynced_nodes_read.deinit(self.allocator);
+
+        const destroy_allocator = if (self.device) |dev| dev.allocator else self.allocator;
+        buffer.destroyBuffer(destroy_allocator, self.prealloc_x);
+        self.prealloc_x = null;
+        self.prealloc_size_x = 0;
+        self.prealloc_x_need_sync = false;
+
+        if (self.owns_compute_ctx) {
+            if (self.compute_ctx) |c| {
+                c.deinit();
+                self.allocator.destroy(c);
+            }
+            self.compute_ctx = null;
+            self.owns_compute_ctx = false;
+        }
+    }
+
+    /// Reset for new graph execution
+    pub fn reset(self: *GraphComputeContext, node_count: usize) !void {
+        self.tensor_ctxs.clearRetainingCapacity();
+        try self.tensor_ctxs.resize(self.allocator, node_count);
+        for (self.tensor_ctxs.items) |*ctx| {
+            ctx.* = TensorContext{};
+        }
+        self.unsynced_nodes_written_active = 0;
+        self.unsynced_nodes_read_active = 0;
+        self.unsynced_nodes_written_range_count = 0;
+        self.unsynced_nodes_read_range_count = 0;
+        self.num_additional_fused_ops = 0;
+        self.fused_ops_write_mask = 0;
+        self.descriptor_set_idx = 0;
+        self.semaphore_idx = 0;
+        self.almost_ready_fence_pending = false;
+        self.prealloc_x_need_sync = false;
+    }
+};
+
+const UnsyncedRange = struct {
+    base: u64,
+    size: u64,
+};
+
+const TensorRange = struct {
+    buf: *buffer.VkBuffer,
+    range: UnsyncedRange,
+};
+
+const UnsyncedBufferRanges = struct {
+    buf: *buffer.VkBuffer,
+    ranges: std.ArrayList(UnsyncedRange) = .empty,
+};
+
+fn rangesOverlap(a: UnsyncedRange, b: UnsyncedRange) bool {
+    if (a.size == 0 or b.size == 0) return false;
+    const a_end = a.base + a.size;
+    const b_end = b.base + b.size;
+    return a.base < b_end and b.base < a_end;
+}
+
+fn lowerBoundByBase(list: []const UnsyncedRange, base: u64) usize {
+    var lo: usize = 0;
+    var hi: usize = list.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (list[mid].base < base) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn overlapsAny(r: UnsyncedRange, list: []const UnsyncedRange) bool {
+    // Fast path: `list` is maintained sorted by base and merged (no overlaps/adjoining).
+    // Only immediate neighbors around the insertion point can overlap.
+    if (list.len == 0 or r.size == 0) return false;
+    const idx = lowerBoundByBase(list, r.base);
+    if (idx > 0 and rangesOverlap(r, list[idx - 1])) return true;
+    if (idx < list.len and rangesOverlap(r, list[idx])) return true;
+    return false;
+}
+
+fn rangeTouchesOrOverlaps(a: UnsyncedRange, b: UnsyncedRange) bool {
+    if (a.size == 0 or b.size == 0) return false;
+    const a_end = a.base + a.size;
+    const b_end = b.base + b.size;
+    // Overlap or exact adjacency.
+    return a.base <= b_end and b.base <= a_end;
+}
+
+fn mergeRanges(a: UnsyncedRange, b: UnsyncedRange) UnsyncedRange {
+    const start = @min(a.base, b.base);
+    const end = @max(a.base + a.size, b.base + b.size);
+    return .{ .base = start, .size = end - start };
+}
+
+fn recordUnsyncedRange(list: *std.ArrayList(UnsyncedRange), allocator: std.mem.Allocator, r: UnsyncedRange) !void {
+    if (r.size == 0) return;
+
+    // Maintain `list` sorted by base and merged (no overlaps/adjacency).
+    var merged = r;
+    var idx = lowerBoundByBase(list.items, merged.base);
+
+    // Merge with previous neighbor if needed.
+    if (idx > 0 and rangeTouchesOrOverlaps(merged, list.items[idx - 1])) {
+        idx -= 1;
+        merged = mergeRanges(merged, list.items[idx]);
+        list.items[idx] = merged;
+    } else {
+        try list.insert(allocator, idx, merged);
+    }
+
+    // Merge forward neighbors while the expanded range touches/overlaps.
+    while (idx + 1 < list.items.len and rangeTouchesOrOverlaps(list.items[idx], list.items[idx + 1])) {
+        list.items[idx] = mergeRanges(list.items[idx], list.items[idx + 1]);
+        _ = list.orderedRemove(idx + 1);
+    }
+}
+
+fn tensorSpanBytes(t: *const GgmlTensor) u64 {
+    // `ggml_tensor.nbytes()` describes the logical payload size, but for strided/views
+    // the backing memory span can be larger (gaps between rows/planes).
+    //
+    // For hazard tracking, we must conservatively cover the full byte span that shaders
+    // may touch for this tensor layout.
+    //
+    // Base row size:
+    // - For quantized types, prefer ggml's `row_size(ne0)` (ne0 is in *elements*, not bytes).
+    // - For non-quantized types, respect `strides[0]` so views/permutes don't under-estimate.
+    const ne0: i64 = t.dims[0];
+    const ttype = t.type_;
+
+    const bs: i64 = ttype.blck_size();
+    const row_span: u64 = blk: {
+        // Quantized: use ggml's packed row size when valid.
+        if (bs > 1 and ne0 > 0 and (@rem(ne0, bs) == 0)) {
+            const rb = ttype.row_size(ne0);
+            if (rb != 0) break :blk @as(u64, @intCast(rb));
+        }
+
+        // Non-quantized (or unknown): conservatively compute span from stride0.
+        const elem_bytes: u64 = @as(u64, @intCast(ttype.type_size()));
+        if (ne0 <= 0 or elem_bytes == 0) break :blk 0;
+        const stride0: u64 = @as(u64, @intCast(t.strides[0]));
+        return (@as(u64, @intCast(ne0 - 1)) * stride0) + elem_bytes;
+    };
+
+    // Higher-dimensional stride span.
+    // The last element base offset is computed from dims[1..3] using byte strides.
+    var extra: u64 = 0;
+    var dim: usize = 1;
+    while (dim < 4) : (dim += 1) {
+        const ne: i64 = t.dims[dim];
+        if (ne <= 1) continue;
+        const stride: u64 = @as(u64, @intCast(t.strides[dim]));
+        extra += @as(u64, @intCast(ne - 1)) * stride;
+    }
+
+    return extra + row_span;
+}
+
+fn getTensorRange(buf_ctx: *buffer_context.BufferContext, t: *GgmlTensor) !TensorRange {
+    const buf = try buf_ctx.getOrAllocate(t);
+    const base: u64 = buf_ctx.getTensorOffset(t) + @as(u64, @intCast(t.view_offs));
+    const size: u64 = tensorSpanBytes(t);
+    return .{ .buf = buf, .range = .{ .base = base, .size = size } };
+}
+
+fn findBucket(buckets: []const UnsyncedBufferRanges, buf: *buffer.VkBuffer) ?usize {
+    for (buckets, 0..) |b, i| {
+        if (b.buf == buf) return i;
+    }
+    return null;
+}
+
+fn overlapsAnyBuckets(tr: TensorRange, buckets: []const UnsyncedBufferRanges) bool {
+    const idx = findBucket(buckets, tr.buf) orelse return false;
+    return overlapsAny(tr.range, buckets[idx].ranges.items);
+}
+
+fn getOrCreateBucket(
+    buckets: *std.ArrayList(UnsyncedBufferRanges),
+    active_len: *usize,
+    allocator: std.mem.Allocator,
+    buf: *buffer.VkBuffer,
+) !usize {
+    const active = buckets.items[0..active_len.*];
+    if (findBucket(active, buf)) |idx| return idx;
+
+    if (active_len.* < buckets.items.len) {
+        const idx = active_len.*;
+        buckets.items[idx].buf = buf;
+        buckets.items[idx].ranges.clearRetainingCapacity();
+        active_len.* += 1;
+        return idx;
+    }
+
+    try buckets.append(allocator, .{ .buf = buf, .ranges = .empty });
+    active_len.* += 1;
+    return buckets.items.len - 1;
+}
+
+fn recordTensorRange(
+    buckets: *std.ArrayList(UnsyncedBufferRanges),
+    active_len: *usize,
+    range_count: *usize,
+    allocator: std.mem.Allocator,
+    tr: TensorRange,
+) !void {
+    if (tr.range.size == 0) return;
+    const idx = try getOrCreateBucket(buckets, active_len, allocator, tr.buf);
+    try recordUnsyncedRange(&buckets.items[idx].ranges, allocator, tr.range);
+    range_count.* += 1;
+}
+
+// Heuristic cap to prevent overlap checks from becoming quadratic on huge graphs.
+// When the tracked set gets too large, we conservatively force a barrier and clear it.
+const max_unsynced_ranges: usize = 2048;
+
+// ============================================================================
+// GGML Graph and Tensor Types
+// ============================================================================
+
+// Ported from vendor/llama.cpp/ggml/include/ggml.h
+// Use real GGML types instead of placeholders
+
+/// GGML computation graph (from ggml.zig)
+pub const ComputationGraph = ggml.ggml_cgraph;
+
+/// GGML tensor (from ggml.zig)
+/// This is the actual tensor type used throughout GGML
+pub const GgmlTensor = ggml.ggml_tensor_struct;
+
+// ============================================================================
+// Op Support Check
+// ============================================================================
+
+/// Check if an operation is supported by the Vulkan backend
+/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_op_supports_incontiguous` check pattern
+pub fn isOpSupported(op: ops.GgmlOp, device: *const device_mod.VkDevice) bool {
+    _ = device; // Would check device capabilities
+
+    return switch (op) {
+        // Supported ops (will expand this list)
+        .none => true,
+        .add, .sub, .mul, .div => true,
+        .sqr, .sqrt, .log, .sin, .cos => true,
+        .scale, .clamp => true,
+        .norm, .rms_norm, .l2_norm, .group_norm => true,
+        .soft_max => true,
+        .rope, .rope_back => true,
+        .mul_mat, .mul_mat_id => true,
+        .get_rows, .set_rows => true,
+        .cpy, .dup, .cont => true,
+        .view, .reshape, .permute, .transpose => true,
+        .concat, .repeat, .repeat_back => true,
+        .diag_mask_inf => true,
+        .unary => true,
+        .glu => true,
+        .flash_attn_ext => true,
+        .pad, .upscale => true,
+        .argsort => true,
+        .sum, .sum_rows => true,
+        .arange, .fill => true,
+        .im2col => true,
+        .pool_1d, .pool_2d => true,
+        .timestep_embedding => true,
+        .leaky_relu => true,
+        .rwkv_wkv6, .rwkv_wkv7 => true,
+        .ssm_conv, .ssm_scan => true,
+        .acc => true,
+        .add_id => true,
+        .silu_back => true,
+        .tri, .roll => true,
+        .cumsum, .solve_tri => true,
+        .top_k => true,
+
+        // Not yet supported
+        else => false,
+    };
+}
+
+/// Check if operation is empty (no-op)
+/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_op_is_empty` check
+pub fn isOpEmpty(op: ops.GgmlOp) bool {
+    return switch (op) {
+        .none, .view, .reshape, .permute, .transpose => true,
+        else => false,
+    };
+}
+
+// ============================================================================
+// Build Graph (Op Dispatch)
+// ============================================================================
+
+/// Insert a memory barrier between compute dispatches.
+/// Required on Intel Mesa (and potentially other drivers) which don't provide
+/// implicit execution ordering between dispatches in the same command buffer.
+fn insertComputeBarrier(ctx: *GraphComputeContext) GraphComputeError!void {
+    const barrier_dev = ctx.device orelse return GraphComputeError.NoDevice;
+    const barrier_vkd = barrier_dev.vkd orelse return GraphComputeError.NoDevice;
+    const barrier_subctx = ctx.compute_ctx orelse return GraphComputeError.NoComputeContext;
+    context_mod.sync_buffers(null, barrier_subctx, false, barrier_vkd) catch return GraphComputeError.SyncFailed;
+}
+
+fn toVkOp(op: types.ggml_op) ?ops.GgmlOp {
+    return switch (op) {
+        .DUP => .dup,
+        .ADD => .add,
+        .SUB => .sub,
+        .MUL => .mul,
+        .DIV => .div,
+        .SQRT => .sqrt,
+        .LOG => .log,
+        .SUM => .sum,
+        .SUM_ROWS => .sum_rows,
+        .MEAN => .mean,
+        .ARGMAX => .argmax,
+        .COUNT_EQUAL => .count_equal,
+        .REPEAT => .repeat,
+        .REPEAT_BACK => .repeat_back,
+        .CONCAT => .concat,
+        .SILU_BACK => .silu_back,
+        .NORM => .norm,
+        .RMS_NORM => .rms_norm,
+        .GROUP_NORM => .group_norm,
+        .L2_NORM => .l2_norm,
+        .MUL_MAT => .mul_mat,
+        .MUL_MAT_ID => .mul_mat_id,
+        .OUT_PROD => .out_prod,
+        .SCALE => .scale,
+        .SET => .set,
+        .CPY => .cpy,
+        .CONT => .cont,
+        .RESHAPE => .reshape,
+        .VIEW => .view,
+        .PERMUTE => .permute,
+        .TRANSPOSE => .transpose,
+        .GET_ROWS => .get_rows,
+        .GET_ROWS_BACK => .get_rows_back,
+        .SET_ROWS => .set_rows,
+        .DIAG => .diag,
+        .DIAG_MASK_INF => .diag_mask_inf,
+        .DIAG_MASK_ZERO => .diag_mask_zero,
+        .SOFT_MAX => .soft_max,
+        .SOFT_MAX_BACK => .soft_max_back,
+        .ROPE => .rope,
+        .ROPE_BACK => .rope_back,
+        .CLAMP => .clamp,
+        .CONV_TRANSPOSE_1D => .conv_transpose_1d,
+        .IM2COL => .im2col,
+        .CONV_TRANSPOSE_2D => .conv_transpose_2d,
+        .POOL_1D => .pool_1d,
+        .POOL_2D => .pool_2d,
+        .UPSCALE => .upscale,
+        .PAD => .pad,
+        .ARANGE => .arange,
+        .TIMESTEP_EMBEDDING => .timestep_embedding,
+        .ARGSORT => .argsort,
+        .LEAKY_RELU => .leaky_relu,
+        .CUMSUM => .cumsum,
+        .SOLVE_TRI => .solve_tri,
+        .TRI => .tri,
+        .FLASH_ATTN => .flash_attn_ext,
+        .FLASH_ATTN_BACK => .flash_attn_back,
+        .SSM_CONV => .ssm_conv,
+        .SSM_SCAN => .ssm_scan,
+        .WIN_PART => .win_part,
+        .WIN_UNPART => .win_unpart,
+        .GET_REL_POS => .get_rel_pos,
+        .ADD_REL_POS => .add_rel_pos,
+        .GATED_LINEAR_ATTN => .gated_linear_attn,
+        .UNARY => .unary,
+        .MAP_UNARY => .map_unary,
+        .MAP_BINARY => .map_binary,
+        .MAP_CUSTOM1_F32 => .map_custom1_f32,
+        .MAP_CUSTOM2_F32 => .map_custom2_f32,
+        .MAP_CUSTOM3_F32 => .map_custom3_f32,
+        .MAP_CUSTOM1 => .map_custom1,
+        .MAP_CUSTOM2 => .map_custom2,
+        .MAP_CUSTOM3 => .map_custom3,
+        .CROSS_ENTROPY_LOSS => .cross_entropy_loss,
+        .CROSS_ENTROPY_LOSS_BACK => .cross_entropy_loss_back,
+        .OPT_STEP_ADAMW => .opt_step_adamw,
+        .ADD_ID => .add_id,
+        .FILL => .fill,
+        else => null,
+    };
+}
+
+/// Build graph for a single node - dispatches the appropriate operation
+/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_build_graph` (line 11635)
+///
+/// Returns true if work was enqueued, false if node was skipped
+pub fn buildGraph(
+    ctx: *GraphComputeContext,
+    cgraph: *const ComputationGraph,
+    node_idx: usize,
+    node_begin: ?*anyopaque,
+    node_idx_begin: usize,
+    last_node: bool,
+    almost_ready: bool,
+    do_submit: bool,
+) GraphComputeError!bool {
+    _ = node_begin;
+    _ = node_idx_begin;
+    _ = last_node;
+    _ = almost_ready;
+    _ = do_submit;
+
+    const node_ptr = cgraph.getNode(node_idx) orelse return false;
+    const node: *GgmlTensor = @ptrCast(@alignCast(node_ptr));
+
+    // Skip empty nodes
+    const vk_op = toVkOp(node.op) orelse {
+        std.log.warn("ggml_vulkan: unsupported ggml_op {any}", .{node.op});
+        return GraphComputeError.UnsupportedOp;
+    };
+
+    // Trace ALL operations hitting buildGraph
+    const trace_all_ops = struct {
+        var count: u32 = 0;
+    };
+    if (trace_all_ops.count < 50 and env.getString("GGML_TRACE_ALL_OPS") != null) {
+        trace_all_ops.count += 1;
+        const name_ptr = &node.name;
+        const name_slice = std.mem.sliceTo(name_ptr, 0);
+        std.debug.print("[BUILD_GRAPH] #{d} op={s} node='{s}' empty={} op_empty={} buf={}\n", .{
+            trace_all_ops.count, @tagName(vk_op),  name_slice,
+            node.isEmpty(),      isOpEmpty(vk_op), node.buffer != null,
+        });
+    }
+
+    if (node.isEmpty() or isOpEmpty(vk_op) or node.buffer == null) {
+        return false;
+    }
+
+    // Reset semaphore index for this node
+    ctx.semaphore_idx = 0;
+
+    // Get source tensors
+    const src0 = node.src[0];
+    const src1 = node.src[1];
+    const src2 = node.src[2];
+    const src3 = node.src[3];
+    const src4 = node.src[4];
+
+    // Synchronization: only insert a full memory barrier when a real hazard is detected.
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: dependency tracking in `ggml_vk_build_graph`.
+    {
+        const dev = ctx.device orelse return GraphComputeError.NoDevice;
+        const vkd = dev.vkd orelse return GraphComputeError.NoDevice;
+        const subctx = ctx.compute_ctx orelse return GraphComputeError.NoComputeContext;
+        const buf_ctx = buffer_context.getGlobalContext() orelse return GraphComputeError.NoDevice;
+
+        const additional_fused_ops: usize = if (ctx.num_additional_fused_ops <= 0)
+            0
+        else
+            @as(usize, @intCast(ctx.num_additional_fused_ops));
+
+        // Debug: allow forcing sync before every operation via env var.
+        var need_sync = env.getString("GGML_FORCE_SYNC") != null;
+        var i: usize = 0;
+        while (i <= additional_fused_ops and !need_sync) : (i += 1) {
+            const cur_node_ptr = cgraph.getNode(node_idx + i) orelse break;
+            const cur_node: *GgmlTensor = @ptrCast(@alignCast(cur_node_ptr));
+
+            const bit = @as(u32, 1) << @as(u5, @intCast(i));
+            const writes_to_memory = (ctx.fused_ops_write_mask & bit) != 0;
+
+            if (writes_to_memory) {
+                const dst_tr = getTensorRange(buf_ctx, cur_node) catch return GraphComputeError.OutOfMemory;
+                const unsynced_read = ctx.unsynced_nodes_read.items[0..ctx.unsynced_nodes_read_active];
+                const unsynced_written = ctx.unsynced_nodes_written.items[0..ctx.unsynced_nodes_written_active];
+                if (overlapsAnyBuckets(dst_tr, unsynced_read) or overlapsAnyBuckets(dst_tr, unsynced_written)) {
+                    need_sync = true;
+                    break;
+                }
+            }
+
+            for (cur_node.src) |src_opt| {
+                const src_t = src_opt orelse continue;
+                const src_tr = getTensorRange(buf_ctx, src_t) catch return GraphComputeError.OutOfMemory;
+                const unsynced_written = ctx.unsynced_nodes_written.items[0..ctx.unsynced_nodes_written_active];
+
+                // DEBUG: Trace why sync is not detected for MUL->MUL_MAT
+                if (env.getString("GGML_TRACE_SYNC_DETECT") != null) {
+                    if (src_t.op == types.ggml_op.MUL and cur_node.op == types.ggml_op.MUL_MAT) {
+                        std.debug.print("[SYNC_DETECT] Checking MUL->MUL_MAT: src_buf={x} src_range.base={x} src_range.size={} unsynced_buckets={}\n", .{ @intFromPtr(src_tr.buf), src_tr.range.base, src_tr.range.size, unsynced_written.len });
+                        if (findBucket(unsynced_written, src_tr.buf)) |bucket_idx| {
+                            const bucket = &unsynced_written[bucket_idx];
+                            std.debug.print("  Found bucket[{}] with {} ranges\n", .{ bucket_idx, bucket.ranges.items.len });
+                            for (bucket.ranges.items, 0..) |range, idx| {
+                                std.debug.print("    range[{}].base={x} .size={} overlaps={}\n", .{ idx, range.base, range.size, rangesOverlap(src_tr.range, range) });
+                            }
+                        } else {
+                            std.debug.print("  No bucket found for this buffer!\n", .{});
+                        }
+                    }
+                }
+
+                if (overlapsAnyBuckets(src_tr, unsynced_written)) {
+                    need_sync = true;
+                    break;
+                }
+            }
+        }
+
+        const trace_sync_logic = struct {
+            var count: u32 = 0;
+        };
+        if (trace_sync_logic.count < 200 and env.getBoolValue("GGML_TRACE_SYNC_LOGIC", false)) {
+            trace_sync_logic.count += 1;
+            const name_slice = std.mem.sliceTo(&node.name, 0);
+            std.debug.print(
+                "[SYNC_LOGIC #{d}] node_idx={d} op={s} name='{s}' need_sync={} written_buckets={} read_buckets={} written_ranges={} read_ranges={}\n",
+                .{
+                    trace_sync_logic.count,
+                    node_idx,
+                    @tagName(vk_op),
+                    name_slice,
+                    need_sync,
+                    ctx.unsynced_nodes_written_active,
+                    ctx.unsynced_nodes_read_active,
+                    ctx.unsynced_nodes_written_range_count,
+                    ctx.unsynced_nodes_read_range_count,
+                },
+            );
+
+            // Extra detail for operations with need_sync=false
+            if (!need_sync and env.getString("GGML_TRACE_NO_SYNC") != null) {
+                std.debug.print("  [NO_SYNC] dst.dims=[{},{},{},{}] dst.op={}\n", .{ node.dims[0], node.dims[1], node.dims[2], node.dims[3], node.op });
+                if (src0) |s0| {
+                    std.debug.print("  [NO_SYNC] src0.dims=[{},{},{},{}] src0.op={}\n", .{ s0.dims[0], s0.dims[1], s0.dims[2], s0.dims[3], s0.op });
+                }
+                if (src1) |s1| {
+                    std.debug.print("  [NO_SYNC] src1.dims=[{},{},{},{}] src1.op={}\n", .{ s1.dims[0], s1.dims[1], s1.dims[2], s1.dims[3], s1.op });
+                }
+            }
+        }
+
+        if (need_sync) {
+            context_mod.ctx_end(subctx, vkd) catch return GraphComputeError.SyncFailed;
+            context_mod.execute_staging_inputs(subctx);
+            context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch return GraphComputeError.SyncFailed;
+            vkd.deviceWaitIdle(dev.device) catch return GraphComputeError.SyncFailed;
+            context_mod.queue_command_pools_cleanup(dev, vkd) catch return GraphComputeError.SyncFailed;
+            context_mod.ctx_begin(subctx, dev.device, vkd) catch return GraphComputeError.SyncFailed;
+        }
+
+        // Record ranges touched by this fused group for subsequent dependency checks.
+        i = 0;
+        while (i <= additional_fused_ops) : (i += 1) {
+            const cur_node_ptr = cgraph.getNode(node_idx + i) orelse break;
+            const cur_node: *GgmlTensor = @ptrCast(@alignCast(cur_node_ptr));
+
+            const bit = @as(u32, 1) << @as(u5, @intCast(i));
+            const writes_to_memory = (ctx.fused_ops_write_mask & bit) != 0;
+            if (writes_to_memory) {
+                const dst_tr = getTensorRange(buf_ctx, cur_node) catch return GraphComputeError.OutOfMemory;
+                recordTensorRange(
+                    &ctx.unsynced_nodes_written,
+                    &ctx.unsynced_nodes_written_active,
+                    &ctx.unsynced_nodes_written_range_count,
+                    ctx.allocator,
+                    dst_tr,
+                ) catch return GraphComputeError.OutOfMemory;
+            }
+
+            for (cur_node.src) |src_opt| {
+                const src_t = src_opt orelse continue;
+                const src_tr = getTensorRange(buf_ctx, src_t) catch return GraphComputeError.OutOfMemory;
+                recordTensorRange(
+                    &ctx.unsynced_nodes_read,
+                    &ctx.unsynced_nodes_read_active,
+                    &ctx.unsynced_nodes_read_range_count,
+                    ctx.allocator,
+                    src_tr,
+                ) catch return GraphComputeError.OutOfMemory;
+            }
+        }
+
+        // FIX: Commented out overflow handling to prevent clearing unsynced lists.
+        // This allows all dependencies to be tracked correctly, trading memory for correctness.
+        // TODO: Implement smarter overflow handling that doesn't lose dependency information.
+        //
+        // if (ctx.unsynced_nodes_written_range_count + ctx.unsynced_nodes_read_range_count >= max_unsynced_ranges) {
+        //     ... overflow handling code removed ...
+        // }
+    }
+
+    // Dispatch based on operation type
+    switch (vk_op) {
+        .repeat => {
+            try dispatchRepeat(ctx, src0, node);
+        },
+        .repeat_back => {
+            try dispatchRepeatBack(ctx, src0, node);
+        },
+        .acc => {
+            try dispatchAcc(ctx, src0, src1, node);
+        },
+        .get_rows => {
+            try dispatchGetRows(ctx, src0, src1, node);
+        },
+        .add => {
+            if (ctx.num_additional_fused_ops > 0) {
+                try dispatchMultiAdd(ctx, cgraph, node_idx);
+            } else {
+                try dispatchAdd(ctx, src0, src1, node);
+            }
+        },
+        .sub => {
+            try dispatchSub(ctx, src0, src1, node);
+        },
+        .mul => {
+            // Trace MUL operations hitting graph dispatch
+            const trace_graph_mul = struct {
+                var count: u32 = 0;
+            };
+            if (trace_graph_mul.count < 20 and env.getString("GGML_TRACE_MUL_ALL") != null) {
+                trace_graph_mul.count += 1;
+                const name_ptr = &node.name;
+                const name_slice = std.mem.sliceTo(name_ptr, 0);
+                std.debug.print("[GRAPH_MUL] #{d} node='{s}'\n", .{ trace_graph_mul.count, name_slice });
+            }
+            try dispatchMul(ctx, src0, src1, node);
+        },
+        .div => {
+            try dispatchDiv(ctx, src0, src1, node);
+        },
+        .add_id => {
+            try dispatchAddId(ctx, src0, src1, src2, node);
+        },
+        .concat => {
+            try dispatchConcat(ctx, src0, src1, node);
+        },
+        .upscale => {
+            try dispatchUpscale(ctx, src0, node);
+        },
+        .scale => {
+            try dispatchScale(ctx, src0, node);
+        },
+        .sqr => {
+            try dispatchSqr(ctx, src0, node);
+        },
+        .sqrt => {
+            try dispatchSqrt(ctx, src0, node);
+        },
+        .sin => {
+            try dispatchSin(ctx, src0, node);
+        },
+        .cos => {
+            try dispatchCos(ctx, src0, node);
+        },
+        .log => {
+            try dispatchLog(ctx, src0, node);
+        },
+        .clamp => {
+            try dispatchClamp(ctx, src0, node);
+        },
+        .pad => {
+            try dispatchPad(ctx, src0, node);
+        },
+        .roll => {
+            try dispatchRoll(ctx, src0, node);
+        },
+        .cpy, .cont, .dup => {
+            try dispatchCpy(ctx, src0, node);
+        },
+        .set_rows => {
+            try dispatchSetRows(ctx, src0, src1, node);
+        },
+        .norm => {
+            try dispatchNorm(ctx, src0, node);
+        },
+        .group_norm => {
+            try dispatchGroupNorm(ctx, src0, node);
+        },
+        .rms_norm => {
+            // Trace RMS_NORM fusion states
+            const trace_rms = struct {
+                var count: u32 = 0;
+            };
+            if (trace_rms.count < 20 and env.getString("GGML_TRACE_RMS") != null) {
+                trace_rms.count += 1;
+                const name_ptr = &node.name;
+                const name_slice = std.mem.sliceTo(name_ptr, 0);
+                std.debug.print("[GRAPH_RMS] #{d} node='{s}' fused_ops={d}\n", .{ trace_rms.count, name_slice, ctx.num_additional_fused_ops });
+            }
+            if (ctx.num_additional_fused_ops >= 2) {
+                try dispatchRmsNormMulRope(ctx, cgraph, node_idx);
+            } else if (ctx.num_additional_fused_ops == 1) {
+                try dispatchRmsNormMul(ctx, cgraph, node_idx);
+            } else {
+                try dispatchRmsNorm(ctx, src0, node);
+            }
+        },
+        .l2_norm => {
+            try dispatchL2Norm(ctx, src0, node);
+        },
+        .unary => {
+            try dispatchUnary(ctx, src0, node);
+        },
+        .glu => {
+            try dispatchGlu(ctx, src0, src1, node);
+        },
+        .diag_mask_inf => {
+            try dispatchDiagMaskInf(ctx, src0, node);
+        },
+        .soft_max => {
+            try dispatchSoftMax(ctx, src0, src1, src2, node);
+        },
+        .rope, .rope_back => {
+            if (ctx.num_additional_fused_ops >= 2) {
+                try dispatchRopeSetRows(ctx, cgraph, node_idx);
+            } else {
+                try dispatchRope(ctx, src0, src1, src2, node);
+            }
+        },
+        .sum, .sum_rows => {
+            try dispatchSum(ctx, src0, node);
+        },
+        .argsort => {
+            try dispatchArgsort(ctx, src0, node);
+        },
+        .mul_mat => {
+            if (ctx.num_additional_fused_ops > 0) {
+                try dispatchMulMatFused(ctx, cgraph, node_idx);
+            } else {
+                try dispatchMulMat(ctx, src0, src1, node);
+            }
+        },
+        .mul_mat_id => {
+            try dispatchMulMatId(ctx, src0, src1, src2, src3, node);
+        },
+        .flash_attn_ext => {
+            try dispatchFlashAttn(ctx, src0, src1, src2, src3, src4, node);
+        },
+        .im2col => {
+            try dispatchIm2Col(ctx, src0, node);
+        },
+        .timestep_embedding => {
+            try dispatchTimestepEmbedding(ctx, src0, node);
+        },
+        .pool_1d, .pool_2d => {
+            try dispatchPool(ctx, src0, node);
+        },
+        .leaky_relu => {
+            try dispatchLeakyRelu(ctx, src0, node);
+        },
+        .rwkv_wkv6 => {
+            try dispatchRwkvWkv6(ctx, src0, src1, src2, src3, node);
+        },
+        .rwkv_wkv7 => {
+            try dispatchRwkvWkv7(ctx, src0, src1, src2, src3, node);
+        },
+        .ssm_conv => {
+            try dispatchSsmConv(ctx, src0, src1, node);
+        },
+        .ssm_scan => {
+            try dispatchSsmScan(ctx, src0, src1, src2, src3, node);
+        },
+        .arange => {
+            try dispatchArange(ctx, node);
+        },
+        .fill => {
+            try dispatchFill(ctx, node);
+        },
+        .top_k => {
+            try dispatchTopK(ctx, src0, node);
+        },
+        .tri => {
+            try dispatchTri(ctx, src0, node);
+        },
+
+        else => {
+            // Unsupported operation
+            return GraphComputeError.UnsupportedOp;
+        },
+    }
+
+    // Debug/correctness: force a global compute barrier after every dispatched node.
+    // This is expensive, but helps diagnose driver/port ordering issues and can
+    // mitigate cases where implicit visibility between back-to-back dispatches
+    // is insufficient.
+    //
+    // Toggle: `GGML_VK_BARRIER_EVERY_OP=1`
+    if (env.getBoolValue("GGML_VK_BARRIER_EVERY_OP", false)) {
+        try insertComputeBarrier(ctx);
+        // When we force barriers, we don't need to keep growing the hazard trackers.
+        ctx.unsynced_nodes_written_active = 0;
+        ctx.unsynced_nodes_read_active = 0;
+        ctx.unsynced_nodes_written_range_count = 0;
+        ctx.unsynced_nodes_read_range_count = 0;
+    }
+
+    return true;
+}
+
+// ============================================================================
+// Op Dispatch Functions
+// ============================================================================
+// These functions delegate to op_impl.zig for actual pipeline dispatch.
+// Error conversion wraps OpError into GraphComputeError.
+
+fn dispatchRepeat(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchRepeat(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchRepeatBack(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchRepeatBack(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchAcc(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchAcc(ctx, src0, src1, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchGetRows(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchGetRows(ctx, src0, src1, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchAdd(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchAdd(ctx, src0, src1, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchMultiAdd(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, node_idx: usize) GraphComputeError!void {
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: multi-add fusion
+    // Fuses multiple consecutive ADD operations for better performance
+
+    const num_adds = ctx.num_additional_fused_ops + 1;
+    const num_srcs = num_adds + 1;
+
+    if (num_adds < 2 or num_adds > 8) {
+        // Fallback to regular add
+        const node_ptr = cgraph.getNode(node_idx) orelse return GraphComputeError.InvalidGraph;
+        const node: *GgmlTensor = @ptrCast(@alignCast(node_ptr));
+        return dispatchAdd(ctx, node.src[0], node.src[1], node);
+    }
+
+    if (ctx.trace_ops) {
+        std.log.debug("ggml_vulkan: Multi-add fusion executing {d} ADDs ({d} sources) as single kernel", .{ num_adds, num_srcs });
+    }
+
+    // Vendor keys multi_add_N by the number of chained ADD nodes, with
+    // specialization constant 0 carrying the number of source tensors.
+    const dev = ctx.device orelse return GraphComputeError.NoDevice;
+    const registry = &dev.pipeline_registry;
+    const fused_pipeline = switch (num_adds) {
+        2 => registry.pipelines.pipeline_multi_add_2,
+        3 => registry.pipelines.pipeline_multi_add_3,
+        4 => registry.pipelines.pipeline_multi_add_4,
+        5 => registry.pipelines.pipeline_multi_add_5,
+        6 => registry.pipelines.pipeline_multi_add_6,
+        7 => registry.pipelines.pipeline_multi_add_7,
+        8 => registry.pipelines.pipeline_multi_add_8,
+        else => null,
+    };
+
+    // If fused pipeline not available, fall back to individual ADDs
+    if (fused_pipeline) |pipeline_ptr| {
+        if (ctx.trace_ops) {
+            std.log.info("ggml_vulkan: Dispatching fused multi_add_{d} shader", .{num_adds});
+        }
+
+        // Collect all input tensors and destination
+        var inputs: [8]?*GgmlTensor = [_]?*GgmlTensor{null} ** 8;
+        var dst_tensor: ?*GgmlTensor = null;
+
+        var i: usize = 0;
+        while (i < num_adds) : (i += 1) {
+            const node_ptr = cgraph.getNode(node_idx + i) orelse return GraphComputeError.InvalidGraph;
+            const node: *GgmlTensor = @ptrCast(@alignCast(node_ptr));
+
+            // First ADD: collect both src0 and src1
+            // Subsequent ADDs: collect only src1 (src0 is previous result)
+            if (i == 0) {
+                inputs[0] = node.src[0];
+                inputs[1] = node.src[1];
+            } else {
+                inputs[i + 1] = node.src[1];
+            }
+
+            // Last ADD node provides destination
+            if (i == num_adds - 1) {
+                dst_tensor = node;
+            }
+        }
+
+        const dst = dst_tensor orelse return GraphComputeError.InvalidGraph;
+
+        // Setup multi-input push constants
+        var pc = push_constants.OpMultiAddPushConstants.init();
+        pc.ne20 = @intCast(dst.dims[0]);
+        pc.ne21 = @intCast(dst.dims[1]);
+        pc.ne22 = @intCast(dst.dims[2]);
+        pc.ne23 = @intCast(dst.dims[3]);
+        // pc.num_adds = @intCast(num_adds);  // TODO: Field not in vendor struct
+
+        // Calculate strides for each input
+        const dst_type_size = op_impl.getTypeSize(op_impl.toVkType(dst.type_));
+        var idx: usize = 0;
+        while (idx < num_srcs) : (idx += 1) {
+            if (inputs[idx]) |inp| {
+                const type_size = op_impl.getTypeSize(op_impl.toVkType(inp.type_));
+                // Use nb array instead of stride_a (vendor has nb[MAX_PARAMETER_COUNT][4])
+                pc.nb[idx][0] = op_impl.strideInElements(inp.strides[0], type_size);
+                pc.nb[idx][1] = op_impl.strideInElements(inp.strides[1], type_size);
+                pc.nb[idx][2] = op_impl.strideInElements(inp.strides[2], type_size);
+                pc.nb[idx][3] = op_impl.strideInElements(inp.strides[3], type_size);
+            }
+        }
+
+        // Destination strides go in the last slot of nb
+        const dst_idx: usize = @intCast(num_srcs);
+        pc.nb[dst_idx][0] = op_impl.strideInElements(dst.strides[0], dst_type_size);
+        pc.nb[dst_idx][1] = op_impl.strideInElements(dst.strides[1], dst_type_size);
+        pc.nb[dst_idx][2] = op_impl.strideInElements(dst.strides[2], dst_type_size);
+        pc.nb[dst_idx][3] = op_impl.strideInElements(dst.strides[3], dst_type_size);
+
+        // Collect all input tensors (so fusion dispatch can respect view offsets)
+        var input_tensors: [9]*GgmlTensor = undefined;
+        var input_count: usize = 0;
+
+        for (0..@as(usize, @intCast(num_srcs))) |tensor_idx| {
+            const maybe_inp = inputs[tensor_idx];
+            if (maybe_inp) |inp| {
+                input_tensors[input_count] = inp;
+                input_count += 1;
+            } else {
+                std.log.warn("Missing tensor for input {d}, falling back", .{tensor_idx});
+                input_count = 0;
+                break;
+            }
+        }
+
+        if (input_count == num_srcs) {
+            const num_elements = op_impl.tensorNElements(dst);
+            const elements = op_impl.calcStandardElements(num_elements);
+            const pc_bytes = std.mem.asBytes(&pc);
+
+            if (op_impl.opDispatchMultiInput(
+                ctx,
+                pipeline_ptr,
+                input_tensors[0..input_count],
+                dst,
+                pc_bytes,
+                elements,
+            )) |_| {
+                if (ctx.trace_ops) {
+                    std.log.info("✅ Fused multi_add_{d} dispatched successfully", .{num_adds});
+                }
+                return;
+            } else |err| {
+                std.log.warn("Fusion dispatch failed: {}, falling back", .{err});
+            }
+        }
+    }
+
+    // Fallback: execute operations separately (always correct)
+    if (ctx.trace_ops) {
+        std.log.debug("ggml_vulkan: Using fallback multi-add execution", .{});
+    }
+    var fallback_i: usize = 0;
+    while (fallback_i < num_adds) : (fallback_i += 1) {
+        if (fallback_i > 0) {
+            try insertComputeBarrier(ctx);
+        }
+        const node_ptr = cgraph.getNode(node_idx + fallback_i) orelse return GraphComputeError.InvalidGraph;
+        const node: *GgmlTensor = @ptrCast(@alignCast(node_ptr));
+        try dispatchAdd(ctx, node.src[0], node.src[1], node);
+    }
+}
+
+fn dispatchSub(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchSub(ctx, src0, src1, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchMul(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchMul(ctx, src0, src1, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchDiv(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchDiv(ctx, src0, src1, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchAddId(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, src2: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchAddId(ctx, src0, src1, src2, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchConcat(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchConcat(ctx, src0, src1, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchUpscale(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchUpscale(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchScale(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchScale(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchSqr(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchSqr(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchSqrt(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchSqrt(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchSin(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchSin(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchCos(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchCos(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchLog(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchLog(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchClamp(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchClamp(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchPad(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchPad(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchRoll(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchRoll(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchCpy(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchCpy(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchSetRows(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchSetRows(ctx, src0, src1, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchNorm(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchNorm(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchGroupNorm(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchGroupNorm(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchRmsNorm(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchRmsNorm(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, node_idx: usize) GraphComputeError!void {
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: RMS_NORM+MUL fusion
+    // Fuses RMS normalization with multiplication for LLaMA attention
+
+    // Get the RMS_NORM node (current)
+    const rms_ptr = cgraph.getNode(node_idx) orelse return GraphComputeError.InvalidGraph;
+    const rms_node: *GgmlTensor = @ptrCast(@alignCast(rms_ptr));
+
+    // Get the MUL node (next in sequence, already detected by fusion analysis)
+    const mul_ptr = cgraph.getNode(node_idx + 1) orelse return GraphComputeError.InvalidGraph;
+    const mul_node: *GgmlTensor = @ptrCast(@alignCast(mul_ptr));
+
+    if (ctx.trace_ops) {
+        std.log.debug("ggml_vulkan: RMS_NORM+MUL fusion executing as single kernel", .{});
+    }
+
+    // DEBUG: Trace fusion path selection
+    const trace_rms_mul = struct {
+        var checked: bool = false;
+    };
+    if (!trace_rms_mul.checked and env.getString("GGML_TRACE_RMS_MUL") != null) {
+        trace_rms_mul.checked = true;
+        std.debug.print("[RMS_MUL] Entry: node_idx={d}\n", .{node_idx});
+    }
+
+    // Determine which tensor from MUL is the scale (not the RMS output)
+    const rms_src = rms_node.src[0];
+    const mul_src0 = mul_node.src[0];
+    const mul_src1 = mul_node.src[1];
+
+    // The scale tensor is whichever MUL input is NOT the RMS output
+    const scale_tensor = if (mul_src0 == rms_node) mul_src1 else mul_src0;
+
+    // Get fused pipeline
+    const rms_dev = ctx.device orelse return GraphComputeError.NoDevice;
+    const rms_registry = &rms_dev.pipeline_registry;
+
+    // Safety: some fused kernels are known to be problematic on certain drivers.
+    // Honor device-level fusion gating (e.g., disabled on Intel).
+    if (!rms_dev.add_rms_fusion) {
+        // Fallback: dispatch separately (below).
+    } else if (rms_registry.pipelines.pipeline_rms_norm_mul) |pipeline_ptr| {
+        if (ctx.trace_ops) {
+            std.log.info("ggml_vulkan: Dispatching fused rms_norm_mul shader", .{});
+        }
+
+        // Setup push constants for RMS+MUL fusion
+        var pc = push_constants.OpBinaryPushConstants{};
+        const src0_type_size = op_impl.getTypeSize(op_impl.toVkType(rms_src.?.type_));
+        const scale_type_size = op_impl.getTypeSize(op_impl.toVkType(scale_tensor.?.type_));
+        const dst_type_size = op_impl.getTypeSize(op_impl.toVkType(mul_node.type_));
+
+        pc.ne = @intCast(op_impl.tensorNElements(mul_node));
+        pc.ne00 = @intCast(rms_src.?.dims[0]);
+        pc.ne01 = @intCast(rms_src.?.dims[1]);
+        pc.ne02 = @intCast(rms_src.?.dims[2]);
+        pc.ne03 = @intCast(rms_src.?.dims[3]);
+
+        pc.nb00 = op_impl.strideInElements(rms_src.?.strides[0], src0_type_size);
+        pc.nb01 = op_impl.strideInElements(rms_src.?.strides[1], src0_type_size);
+        pc.nb02 = op_impl.strideInElements(rms_src.?.strides[2], src0_type_size);
+        pc.nb03 = op_impl.strideInElements(rms_src.?.strides[3], src0_type_size);
+
+        pc.nb10 = op_impl.strideInElements(scale_tensor.?.strides[0], scale_type_size);
+        pc.nb11 = op_impl.strideInElements(scale_tensor.?.strides[1], scale_type_size);
+        pc.nb12 = op_impl.strideInElements(scale_tensor.?.strides[2], scale_type_size);
+        pc.nb13 = op_impl.strideInElements(scale_tensor.?.strides[3], scale_type_size);
+
+        pc.ne10 = @intCast(scale_tensor.?.dims[0]);
+        pc.ne11 = @intCast(scale_tensor.?.dims[1]);
+        pc.ne12 = @intCast(scale_tensor.?.dims[2]);
+        pc.ne13 = @intCast(scale_tensor.?.dims[3]);
+
+        pc.ne20 = @intCast(mul_node.dims[0]);
+        pc.ne21 = @intCast(mul_node.dims[1]);
+        pc.ne22 = @intCast(mul_node.dims[2]);
+        pc.ne23 = @intCast(mul_node.dims[3]);
+
+        pc.nb20 = op_impl.strideInElements(mul_node.strides[0], dst_type_size);
+        pc.nb21 = op_impl.strideInElements(mul_node.strides[1], dst_type_size);
+        pc.nb22 = op_impl.strideInElements(mul_node.strides[2], dst_type_size);
+        pc.nb23 = op_impl.strideInElements(mul_node.strides[3], dst_type_size);
+
+        pc.misalign_offsets = 0;
+        // Vendor reads RMS epsilon from rms_node.op_params[0] (float bits)
+        pc.param1 = @bitCast(rms_node.op_params[0]);
+        pc.param2 = 0;
+        pc.param3 = 0;
+
+        if (rms_src) |input_t| {
+            if (scale_tensor) |scale_t| {
+                // Vendor rms_norm.comp mapping:
+                // - Workgroups: x=nrows, y=nchannels, z=nsamples
+                // - Local size: 512 threads across ncols (p.ne00)
+                const nrows: u32 = @intCast(input_t.dims[1]);
+                const nchannels: u32 = @intCast(input_t.dims[2]);
+                const nsamples: u32 = @intCast(input_t.dims[3]);
+                const elements = [3]u32{ nrows, nchannels, nsamples };
+
+                const pc_bytes = std.mem.asBytes(&pc);
+
+                // Vendor binding order for RMS_NORM (including rms_norm_mul_f32):
+                //   { src0, src1, dst, a_buf }, where a_buf is src0 unless RMS partials are enabled.
+                var desc_tensors = [_]*GgmlTensor{ input_t, scale_t, mul_node, input_t };
+
+                if (op_impl.opDispatchWithDescriptorBuffers(
+                    ctx,
+                    pipeline_ptr,
+                    &desc_tensors,
+                    pc_bytes,
+                    elements,
+                )) |_| {
+                    if (ctx.trace_ops) {
+                        std.log.info("✅ Fused rms_norm_mul dispatched successfully", .{});
+                    }
+                    return;
+                } else |err| {
+                    const warn_once = struct {
+                        var warned: bool = false;
+                    };
+                    if (!warn_once.warned) {
+                        warn_once.warned = true;
+                        std.log.warn("RMS fusion dispatch failed: {}, falling back", .{err});
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: dispatch separately
+    // DEBUG: Trace fallback path
+    if (env.getString("GGML_TRACE_RMS_MUL") != null) {
+        std.debug.print("[RMS_MUL] Using FALLBACK path (add_rms_fusion disabled or no fused pipeline)\n", .{});
+        const name_ptr = &mul_node.name;
+        const name_slice = std.mem.sliceTo(name_ptr, 0);
+        std.debug.print("[RMS_MUL] mul_node name='{s}' dst_ptr={x}\n", .{
+            name_slice, @intFromPtr(mul_node),
+        });
+        const scale_name_ptr = &scale_tensor.?.name;
+        const scale_name_slice = std.mem.sliceTo(scale_name_ptr, 0);
+        std.debug.print("[RMS_MUL] scale_tensor name='{s}' ptr={x}\n", .{
+            scale_name_slice, @intFromPtr(scale_tensor.?),
+        });
+    }
+    // DEBUG: Trace RMS_NORM input BEFORE dispatch
+    const trace_pre_rms = struct {
+        var checked: bool = false;
+    };
+    if (!trace_pre_rms.checked and env.getString("GGML_TRACE_POST_MUL") != null) {
+        trace_pre_rms.checked = true;
+        std.debug.print("[PRE_RMS] About to dispatch RMS_NORM\n", .{});
+        if (rms_src) |src| {
+            const src_name_ptr = &src.name;
+            const src_name_slice = std.mem.sliceTo(src_name_ptr, 0);
+            std.debug.print("[PRE_RMS] src name='{s}' type={d} op={d} dims=[{d},{d},{d},{d}]\n", .{
+                src_name_slice, @intFromEnum(src.type_), @intFromEnum(src.op), src.dims[0], src.dims[1], src.dims[2], src.dims[3],
+            });
+            // Print what produces this tensor
+            if (src.src[0]) |parent0| {
+                const p0_name = std.mem.sliceTo(&parent0.name, 0);
+                std.debug.print("[PRE_RMS] src.src[0] name='{s}' op={d} type={d}\n", .{
+                    p0_name, @intFromEnum(parent0.op), @intFromEnum(parent0.type_),
+                });
+            }
+            // Read input buffer
+            if (buffer_context.getGlobalContext()) |buf_ctx| {
+                if (buf_ctx.getTensorBuffer(src)) |buf| {
+                    const offset = buf_ctx.getTensorOffset(src);
+                    var readback: [16]u8 align(4) = undefined;
+                    buffer.bufferRead(buf, offset, &readback, 16) catch {
+                        std.debug.print("[PRE_RMS] Failed to read src buffer\n", .{});
+                    };
+                    const floats: *const [4]f32 = @ptrCast(&readback);
+                    std.debug.print("[PRE_RMS] src data: [{d:.6}, {d:.6}, {d:.6}, {d:.6}]\n", .{
+                        floats[0], floats[1], floats[2], floats[3],
+                    });
+                } else {
+                    std.debug.print("[PRE_RMS] src has NO buffer!\n", .{});
+                }
+            }
+        } else {
+            std.debug.print("[PRE_RMS] src is NULL!\n", .{});
+        }
+        // Also print rms_node info
+        const rms_name_ptr = &rms_node.name;
+        const rms_name_slice = std.mem.sliceTo(rms_name_ptr, 0);
+        std.debug.print("[PRE_RMS] dst name='{s}' type={d} dims=[{d},{d},{d},{d}]\n", .{
+            rms_name_slice, @intFromEnum(rms_node.type_), rms_node.dims[0], rms_node.dims[1], rms_node.dims[2], rms_node.dims[3],
+        });
+    }
+    try dispatchRmsNorm(ctx, rms_src, rms_node);
+
+    // CRITICAL: Insert a memory barrier between RMS_NORM and MUL dispatches.
+    // On Intel Mesa (and potentially other drivers), there's no implicit execution
+    // ordering guarantee between dispatches in the same command buffer.
+    // Without this barrier, MUL may read uninitialized/stale data from the RMS output.
+    try insertComputeBarrier(ctx);
+
+    // DEBUG: Trace RMS_NORM output BEFORE MUL
+    const trace_post_rms = struct {
+        var checked: bool = false;
+    };
+    if (!trace_post_rms.checked and env.getString("GGML_TRACE_POST_MUL") != null) {
+        trace_post_rms.checked = true;
+        // Sync GPU to ensure RMS_NORM is complete
+        const vk_dev = ctx.device orelse unreachable;
+        const vkd = vk_dev.vkd orelse unreachable;
+        vkd.deviceWaitIdle(vk_dev.device) catch {};
+        std.debug.print("[POST_RMS] (after deviceWaitIdle)\n", .{});
+        // Read rms_node buffer
+        if (buffer_context.getGlobalContext()) |buf_ctx| {
+            if (buf_ctx.getTensorBuffer(rms_node)) |buf| {
+                const offset = buf_ctx.getTensorOffset(rms_node);
+                var readback: [16]u8 align(4) = undefined;
+                buffer.bufferRead(buf, offset, &readback, 16) catch {
+                    std.debug.print("[POST_RMS] Failed to read rms_node buffer\n", .{});
+                };
+                const floats: *const [4]f32 = @ptrCast(&readback);
+                std.debug.print("[POST_RMS] rms_node output: [{d:.6}, {d:.6}, {d:.6}, {d:.6}]\n", .{
+                    floats[0], floats[1], floats[2], floats[3],
+                });
+            }
+        }
+    }
+
+    try dispatchMul(ctx, rms_node, scale_tensor, mul_node);
+
+    // DEBUG: Trace buffer contents AFTER MUL dispatch (before sync)
+    const trace_post_mul = struct {
+        var checked: bool = false;
+    };
+    if (!trace_post_mul.checked and env.getString("GGML_TRACE_POST_MUL") != null) {
+        trace_post_mul.checked = true;
+        // Read back buffers AFTER dispatch (but before full graph sync)
+        if (buffer_context.getGlobalContext()) |buf_ctx| {
+            // RMS_NORM output (MUL src0)
+            if (buf_ctx.getTensorBuffer(rms_node)) |buf| {
+                const offset = buf_ctx.getTensorOffset(rms_node);
+                var readback: [16]u8 align(4) = undefined;
+                buffer.bufferRead(buf, offset, &readback, 16) catch {
+                    std.debug.print("[POST_MUL] Failed to read rms_node buffer\n", .{});
+                };
+                const floats: *const [4]f32 = @ptrCast(&readback);
+                std.debug.print("[POST_MUL] rms_node (MUL src0): [{d:.6}, {d:.6}, {d:.6}, {d:.6}]\n", .{
+                    floats[0], floats[1], floats[2], floats[3],
+                });
+            }
+            // Scale tensor (MUL src1)
+            if (scale_tensor) |st| {
+                if (buf_ctx.getTensorBuffer(st)) |buf| {
+                    const offset = buf_ctx.getTensorOffset(st);
+                    var readback: [16]u8 align(4) = undefined;
+                    buffer.bufferRead(buf, offset, &readback, 16) catch {
+                        std.debug.print("[POST_MUL] Failed to read scale_tensor buffer\n", .{});
+                    };
+                    const floats: *const [4]f32 = @ptrCast(&readback);
+                    std.debug.print("[POST_MUL] scale_tensor (MUL src1): [{d:.6}, {d:.6}, {d:.6}, {d:.6}]\n", .{
+                        floats[0], floats[1], floats[2], floats[3],
+                    });
+                }
+            }
+            // MUL output
+            if (buf_ctx.getTensorBuffer(mul_node)) |buf| {
+                const offset = buf_ctx.getTensorOffset(mul_node);
+                var readback: [16]u8 align(4) = undefined;
+                buffer.bufferRead(buf, offset, &readback, 16) catch {
+                    std.debug.print("[POST_MUL] Failed to read mul_node buffer\n", .{});
+                };
+                const floats: *const [4]f32 = @ptrCast(&readback);
+                std.debug.print("[POST_MUL] mul_node (MUL dst): [{d:.6}, {d:.6}, {d:.6}, {d:.6}]\n", .{
+                    floats[0], floats[1], floats[2], floats[3],
+                });
+            }
+        }
+    }
+
+    // Mark that we've consumed the MUL node
+    // Graph traversal should skip it (handled by caller via num_additional_fused_ops)
+}
+
+fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, node_idx: usize) GraphComputeError!void {
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: RMS_NORM+MUL+ROPE fusion
+    // Most complex fusion: combines normalization, multiplication, and position embedding
+
+    // DEBUG: Trace if fused path is entered
+    if (env.getString("GGML_TRACE_ROPE_PC") != null) {
+        std.debug.print("[FUSED_RMS_MUL_ROPE] Entering fused dispatch\n", .{});
+    }
+
+    const rms_ptr = cgraph.getNode(node_idx + 0) orelse return GraphComputeError.InvalidGraph;
+    const mul_ptr = cgraph.getNode(node_idx + 1) orelse return GraphComputeError.InvalidGraph;
+    const rope_ptr = cgraph.getNode(node_idx + 2) orelse return GraphComputeError.InvalidGraph;
+
+    const rms_node: *GgmlTensor = @ptrCast(@alignCast(rms_ptr));
+    const mul_node: *GgmlTensor = @ptrCast(@alignCast(mul_ptr));
+    const rope_node: *GgmlTensor = @ptrCast(@alignCast(rope_ptr));
+
+    // Determine ROPE mode to select appropriate fused shader
+    const mode_int = rope_node.op_params[2];
+    const mode = fusion.RopeType.fromInt(mode_int) orelse {
+        std.log.warn("ggml_vulkan: Unknown ROPE mode {d}, falling back to unfused", .{mode_int});
+        try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
+        try dispatchMul(ctx, mul_node.src[0], mul_node.src[1], mul_node);
+        try dispatchRope(ctx, rope_node.src[0], rope_node.src[1], rope_node.src[2], rope_node);
+        return;
+    };
+
+    if (mode == .normal) {
+        if (ctx.trace_ops) {
+            std.log.debug("ggml_vulkan: RMS_NORM+MUL+ROPE (NORMAL) fusion executing as single kernel", .{});
+        }
+    } else if (mode == .neox) {
+        if (ctx.trace_ops) {
+            std.log.debug("ggml_vulkan: RMS_NORM+MUL+ROPE (NEOX) fusion executing as single kernel", .{});
+        }
+    } else {
+        // Unsupported mode, fall back
+        std.log.warn("ggml_vulkan: ROPE mode {any} not supported for fusion, falling back", .{mode});
+        try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
+        try dispatchMul(ctx, mul_node.src[0], mul_node.src[1], mul_node);
+        try dispatchRope(ctx, rope_node.src[0], rope_node.src[1], rope_node.src[2], rope_node);
+        return;
+    }
+
+    // Get scale tensor (from MUL, not the RMS output)
+    const mul_src0 = mul_node.src[0];
+    const mul_src1 = mul_node.src[1];
+    const scale_tensor = if (mul_src0 == rms_node) mul_src1 else mul_src0;
+
+    // Get mode-specific fused pipeline
+    const dev = ctx.device orelse return GraphComputeError.NoDevice;
+    if (!dev.add_rms_fusion) {
+        // Fallback: dispatch separately below.
+        try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
+        try dispatchMul(ctx, mul_node.src[0], mul_node.src[1], mul_node);
+        try dispatchRope(ctx, rope_node.src[0], rope_node.src[1], rope_node.src[2], rope_node);
+        return;
+    }
+    const registry = &dev.pipeline_registry;
+    const fused_pipeline = if (mode == .normal)
+        registry.pipelines.pipeline_rms_norm_mul_rope_norm
+    else
+        registry.pipelines.pipeline_rms_norm_mul_rope_neox;
+
+    // If fused pipeline available, dispatch fused kernel
+    if (fused_pipeline) |pipeline_ptr| {
+        // Collect input tensors: RMS input, scale weights, position IDs
+        const rms_src = rms_node.src[0] orelse {
+            std.log.warn("ggml_vulkan: RMS_NORM+MUL+ROPE fusion missing RMS input, falling back", .{});
+            try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
+            try dispatchMul(ctx, rms_node, scale_tensor, mul_node);
+            try dispatchRope(ctx, mul_node, rope_node.src[1], rope_node.src[2], rope_node);
+            return;
+        };
+
+        const pos_tensor = rope_node.src[1] orelse {
+            std.log.warn("ggml_vulkan: RMS_NORM+MUL+ROPE fusion missing position tensor, falling back", .{});
+            try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
+            try dispatchMul(ctx, rms_node, scale_tensor, mul_node);
+            try dispatchRope(ctx, mul_node, rope_node.src[1], rope_node.src[2], rope_node);
+            return;
+        };
+
+        const ff_tensor = rope_node.src[2];
+
+        const scale_t = scale_tensor orelse {
+            std.log.warn("ggml_vulkan: RMS_NORM+MUL+ROPE fusion missing scale tensor, falling back", .{});
+            try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
+            try dispatchMul(ctx, rms_node, scale_tensor, mul_node);
+            try dispatchRope(ctx, mul_node, rope_node.src[1], rope_node.src[2], rope_node);
+            return;
+        };
+
+        const ff_t = if (ff_tensor) |ff_ptr| ff_ptr else pos_tensor;
+
+        // Setup push constants with RMS epsilon and ROPE parameters
+        var pc = push_constants.OpRmsNormMulRopePushConstants{};
+
+        // Binary part (RMS + MUL dims/strides)
+        const src0_type_size = op_impl.getTypeSize(op_impl.toVkType(rms_src.type_));
+        const scale_type_size = op_impl.getTypeSize(op_impl.toVkType(scale_tensor.?.type_));
+        const dst_type_size = op_impl.getTypeSize(op_impl.toVkType(rope_node.type_));
+
+        pc.bin.ne = @intCast(op_impl.tensorNElements(rope_node));
+        pc.bin.ne00 = @intCast(rms_src.dims[0]);
+        pc.bin.ne01 = @intCast(rms_src.dims[1]);
+        pc.bin.ne02 = @intCast(rms_src.dims[2]);
+        pc.bin.ne03 = @intCast(rms_src.dims[3]);
+        pc.bin.nb00 = op_impl.strideInElements(rms_src.strides[0], src0_type_size);
+        pc.bin.nb01 = op_impl.strideInElements(rms_src.strides[1], src0_type_size);
+        pc.bin.nb02 = op_impl.strideInElements(rms_src.strides[2], src0_type_size);
+        pc.bin.nb03 = op_impl.strideInElements(rms_src.strides[3], src0_type_size);
+
+        pc.bin.ne10 = @intCast(scale_tensor.?.dims[0]);
+        pc.bin.ne11 = @intCast(scale_tensor.?.dims[1]);
+        pc.bin.ne12 = @intCast(scale_tensor.?.dims[2]);
+        pc.bin.ne13 = @intCast(scale_tensor.?.dims[3]);
+        pc.bin.nb10 = op_impl.strideInElements(scale_tensor.?.strides[0], scale_type_size);
+        pc.bin.nb11 = op_impl.strideInElements(scale_tensor.?.strides[1], scale_type_size);
+        pc.bin.nb12 = op_impl.strideInElements(scale_tensor.?.strides[2], scale_type_size);
+        pc.bin.nb13 = op_impl.strideInElements(scale_tensor.?.strides[3], scale_type_size);
+
+        pc.bin.ne20 = @intCast(rope_node.dims[0]);
+        pc.bin.ne21 = @intCast(rope_node.dims[1]);
+        pc.bin.ne22 = @intCast(rope_node.dims[2]);
+        pc.bin.ne23 = @intCast(rope_node.dims[3]);
+        pc.bin.nb20 = op_impl.strideInElements(rope_node.strides[0], dst_type_size);
+        pc.bin.nb21 = op_impl.strideInElements(rope_node.strides[1], dst_type_size);
+        pc.bin.nb22 = op_impl.strideInElements(rope_node.strides[2], dst_type_size);
+        pc.bin.nb23 = op_impl.strideInElements(rope_node.strides[3], dst_type_size);
+
+        pc.bin.misalign_offsets = 0;
+        // Vendor parity: RMS epsilon is stored in the RMS_NORM node op_params[0].
+        pc.bin.param1 = @bitCast(rms_node.op_params[0]);
+        pc.bin.param2 = 0;
+        pc.bin.param3 = 0;
+
+        // ROPE part
+        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_make_rope_constants`
+        // Keep the ROPE constants fully populated (p_delta_rows, YaRN params, etc.).
+        pc.rope = op_impl.makeRopePushConstants(rms_src, rope_node, ff_tensor != null, false, 0);
+
+        // DEBUG: Trace RoPE push constants for position indexing bug
+        if (env.getString("GGML_TRACE_ROPE_PC") != null) {
+            const trace_rope_pc = struct {
+                var printed: bool = false;
+            };
+            if (!trace_rope_pc.printed) {
+                trace_rope_pc.printed = true;
+                std.debug.print("[ROPE_PC] rms_src.dims=[{},{},{},{}] p_delta_rows={} ncols={}\n", .{
+                    rms_src.dims[0],      rms_src.dims[1], rms_src.dims[2], rms_src.dims[3],
+                    pc.rope.p_delta_rows, pc.rope.ncols,
+                });
+            }
+        }
+
+        const trace_qk_norm = struct {
+            var printed: bool = false;
+        };
+        if (!trace_qk_norm.printed and env.getString("GGML_TRACE_QK_NORM") != null) {
+            trace_qk_norm.printed = true;
+            const eps: f32 = pc.bin.param1;
+            std.debug.print(
+                "[QK_NORM] fused_rms_mul_rope: rms_src dims=[{d},{d},{d},{d}] type={d} scale dims=[{d},{d},{d},{d}] type={d} eps={d:.8}\n",
+                .{
+                    rms_src.dims[0], rms_src.dims[1], rms_src.dims[2], rms_src.dims[3], @intFromEnum(rms_src.type_),
+                    scale_t.dims[0], scale_t.dims[1], scale_t.dims[2], scale_t.dims[3], @intFromEnum(scale_t.type_),
+                    eps,
+                },
+            );
+            std.debug.print(
+                "[QK_NORM] rope: mode={d} n_dims={d} n_ctx_orig={d} freq_base={d:.1} freq_scale={d:.6} ext_factor={d:.6} attn_factor={d:.6} corr_dims=[{d:.2},{d:.2}] theta_scale={d:.8}\n",
+                .{
+                    @as(i32, @bitCast(pc.rope.rope_mode)),
+                    pc.rope.n_dims,
+                    @as(i32, @intCast(rope_node.op_params[4])),
+                    pc.rope.freq_base,
+                    pc.rope.freq_scale,
+                    pc.rope.ext_factor,
+                    pc.rope.attn_factor,
+                    pc.rope.corr_dims[0],
+                    pc.rope.corr_dims[1],
+                    pc.rope.theta_scale,
+                },
+            );
+        }
+
+        const pc_bytes = std.mem.asBytes(&pc);
+
+        // Vendor rms_norm.comp mapping:
+        // - Workgroups: x=nrows, y=nchannels, z=nsamples
+        const nrows: u32 = @intCast(rms_src.dims[1]);
+        const nchannels: u32 = @intCast(rms_src.dims[2]);
+        const nsamples: u32 = @intCast(rms_src.dims[3]);
+        const elements = [3]u32{ nrows, nchannels, nsamples };
+
+        // Vendor RMS_NORM_MUL_ROPE bindings (ggml-vulkan.cpp):
+        // 0=rms->src[0], 1=other_src (mul non-rms input), 2=mul (intermediate), 3=pos, 4=ff, 5=dst, 6=indices (set_rows; unused here)
+        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_rms_norm` fused branch.
+        var desc_tensors = [_]*GgmlTensor{ rms_src, scale_t, mul_node, pos_tensor, ff_t, rope_node, rms_src };
+
+        // Dispatch fused 3-op kernel
+        op_impl.opDispatchWithDescriptorBuffers(ctx, pipeline_ptr, &desc_tensors, pc_bytes, elements) catch |err| {
+            std.log.warn("ggml_vulkan: RMS+MUL+ROPE fusion dispatch failed: {}, falling back", .{err});
+            try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
+            try dispatchMul(ctx, rms_node, scale_tensor, mul_node);
+            try dispatchRope(ctx, mul_node, rope_node.src[1], rope_node.src[2], rope_node);
+            return;
+        };
+
+        if (ctx.trace_ops) {
+            std.log.info("✅ Fused rms_norm_mul_rope_{s} dispatched successfully", .{if (mode == .normal) "norm" else "neox"});
+        }
+        return; // Success - skip fallback
+    }
+
+    // Fallback: dispatch separately with barriers between operations
+    try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
+
+    // Barrier: RMS_NORM output -> MUL input
+    try insertComputeBarrier(ctx);
+
+    try dispatchMul(ctx, rms_node, scale_tensor, mul_node);
+
+    // Barrier: MUL output -> ROPE input
+    try insertComputeBarrier(ctx);
+
+    try dispatchRope(ctx, mul_node, rope_node.src[1], rope_node.src[2], rope_node);
+
+    // Mark that we've consumed 3 nodes total
+    // Graph traversal skips MUL and ROPE (handled by caller)
+}
+
+fn dispatchL2Norm(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchL2Norm(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchUnary(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchUnary(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchGlu(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchGlu(ctx, src0, src1, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchDiagMaskInf(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchDiagMaskInf(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchSoftMax(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, src2: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchSoftMax(ctx, src0, src1, src2, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchRope(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, src2: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchRope(ctx, src0, src1, src2, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchRopeSetRows(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, node_idx: usize) GraphComputeError!void {
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ROPE+SET_ROWS fusion
+    // Fuses position embedding with row setting for KV cache updates
+
+    const rope_ptr = cgraph.getNode(node_idx + 0) orelse return GraphComputeError.InvalidGraph;
+    const view_ptr = cgraph.getNode(node_idx + 1) orelse return GraphComputeError.InvalidGraph; // VIEW node
+    const set_rows_ptr = cgraph.getNode(node_idx + 2) orelse return GraphComputeError.InvalidGraph;
+
+    const rope_node: *GgmlTensor = @ptrCast(@alignCast(rope_ptr));
+    const view_node: *GgmlTensor = @ptrCast(@alignCast(view_ptr));
+    const set_rows_node: *GgmlTensor = @ptrCast(@alignCast(set_rows_ptr));
+
+    if (ctx.trace_ops) {
+        std.log.debug("ggml_vulkan: ROPE+VIEW+SET_ROWS fusion executing as single kernel", .{});
+    }
+
+    // Get ROPE mode
+    const mode_int = rope_node.op_params[2];
+    const mode = fusion.RopeType.fromInt(mode_int) orelse {
+        std.log.warn("ggml_vulkan: Unknown ROPE mode {d} in fusion, falling back", .{mode_int});
+        try dispatchRope(ctx, rope_node.src[0], rope_node.src[1], rope_node.src[2], rope_node);
+        try dispatchSetRows(ctx, set_rows_node.src[0], set_rows_node.src[1], set_rows_node);
+        return;
+    };
+
+    if (mode != .normal and mode != .neox) {
+        std.log.warn("ggml_vulkan: ROPE mode {any} not supported for SET_ROWS fusion", .{mode});
+        try dispatchRope(ctx, rope_node.src[0], rope_node.src[1], rope_node.src[2], rope_node);
+        try dispatchSetRows(ctx, set_rows_node.src[0], set_rows_node.src[1], set_rows_node);
+        return;
+    }
+
+    // Get fused ROPE+SET_ROWS pipeline
+    const dev = ctx.device orelse return GraphComputeError.NoDevice;
+    const registry = &dev.pipeline_registry;
+    const fused_pipeline = registry.pipelines.pipeline_rope_set_rows;
+
+    // If fused pipeline available, dispatch fused kernel
+    if (fused_pipeline) |pipeline_ptr| {
+        // Collect input tensors: ROPE input, position IDs, row indices
+        const rope_src = rope_node.src[0] orelse {
+            std.log.warn("ggml_vulkan: ROPE+SET_ROWS fusion missing ROPE input, falling back", .{});
+            try dispatchRope(ctx, rope_node.src[0], rope_node.src[1], rope_node.src[2], rope_node);
+            try dispatchSetRows(ctx, view_node, set_rows_node.src[1], set_rows_node);
+            return;
+        };
+
+        const pos_tensor = rope_node.src[1] orelse {
+            std.log.warn("ggml_vulkan: ROPE+SET_ROWS fusion missing position tensor, falling back", .{});
+            try dispatchRope(ctx, rope_node.src[0], rope_node.src[1], rope_node.src[2], rope_node);
+            try dispatchSetRows(ctx, view_node, set_rows_node.src[1], set_rows_node);
+            return;
+        };
+
+        const row_indices = set_rows_node.src[1] orelse {
+            std.log.warn("ggml_vulkan: ROPE+SET_ROWS fusion missing row indices, falling back", .{});
+            try dispatchRope(ctx, rope_node.src[0], rope_node.src[1], rope_node.src[2], rope_node);
+            try dispatchSetRows(ctx, view_node, set_rows_node.src[1], set_rows_node);
+            return;
+        };
+
+        const ff_tensor = rope_node.src[2];
+        const ff_t = if (ff_tensor) |ff_ptr| ff_ptr else pos_tensor;
+
+        const dst_type_size = op_impl.getTypeSize(op_impl.toVkType(set_rows_node.type_));
+        const set_rows_stride: u32 = @intCast(op_impl.strideInElements(set_rows_node.strides[1], dst_type_size));
+
+        // Setup push constants with full ROPE parameters + SET_ROWS stride.
+        // This must match shader expectations in `rope_params.glsl`/`rope_funcs.glsl`.
+        var pc = op_impl.makeRopePushConstants(rope_src, rope_node, ff_tensor != null, false, set_rows_stride);
+
+        const pc_bytes = std.mem.asBytes(&pc);
+
+        // Match vendor ROPE mapping (x=nrows(src0), y=ncols)
+        const nrows_u64: u64 = @intCast(rope_src.dims[1] * rope_src.dims[2] * rope_src.dims[3]);
+        const ncols_u64: u64 = @intCast(rope_src.dims[0]);
+        const elements = [3]u32{ @intCast(nrows_u64), @intCast(ncols_u64), 1 };
+
+        // Vendor rope_head.glsl bindings:
+        // 0=data, 1=pos, 2=ff, 3=dst, 4=indices
+        var desc_tensors = [_]*GgmlTensor{ rope_src, pos_tensor, ff_t, set_rows_node, row_indices };
+
+        // Correctness: `rope_set_rows` writes sparsely into the KV cache. Ensure the destination
+        // buffer is cleared once so unwritten regions behave as zero (Vulkan allocations are
+        // not guaranteed to be zero-initialized).
+        op_impl.ensureSparseDstClearedOnce(ctx, set_rows_node) catch |err| return mapOpError(err);
+
+        // Dispatch fused ROPE+SET_ROWS kernel
+        op_impl.opDispatchWithDescriptorBuffers(ctx, pipeline_ptr, &desc_tensors, pc_bytes, elements) catch |err| {
+            std.log.warn("ggml_vulkan: ROPE+SET_ROWS fusion dispatch failed: {}, falling back", .{err});
+            try dispatchRope(ctx, rope_node.src[0], rope_node.src[1], rope_node.src[2], rope_node);
+            try dispatchSetRows(ctx, view_node, set_rows_node.src[1], set_rows_node);
+            return;
+        };
+
+        if (ctx.trace_ops) {
+            std.log.info("✅ Fused rope_set_rows dispatched successfully (mode: {s})", .{@tagName(mode)});
+        }
+        return; // Success - skip fallback
+    }
+
+    // Fallback: dispatch separately with barrier between operations
+    try dispatchRope(ctx, rope_node.src[0], rope_node.src[1], rope_node.src[2], rope_node);
+
+    // Barrier: ROPE output -> SET_ROWS input
+    try insertComputeBarrier(ctx);
+
+    // VIEW is effectively a no-op - just changes tensor shape/stride interpretation
+    try dispatchSetRows(ctx, view_node, set_rows_node.src[1], set_rows_node);
+
+    // Mark that we've consumed 3 nodes (ROPE + VIEW + SET_ROWS)
+    // Graph traversal handles skip via num_additional_fused_ops
+}
+
+fn dispatchSum(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchSum(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchArgsort(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchArgsort(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchMulMat(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchMulMat(ctx, src0, src1, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchMulMatFused(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, node_idx: usize) GraphComputeError!void {
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: MUL_MAT+ADD/MUL fusion
+    // Fuses matrix multiplication with subsequent ADD or MUL operation
+
+    const mm_ptr = cgraph.getNode(node_idx) orelse return GraphComputeError.InvalidGraph;
+    const mm_node: *GgmlTensor = @ptrCast(@alignCast(mm_ptr));
+
+    if (ctx.num_additional_fused_ops == 0) {
+        // No fusion, just regular matmul
+        return dispatchMulMat(ctx, mm_node.src[0], mm_node.src[1], mm_node);
+    }
+
+    // Fused op is at node_idx + 1 (typically ADD or MUL after matmul)
+    const fused_ptr = cgraph.getNode(node_idx + 1) orelse return GraphComputeError.InvalidGraph;
+    const fused_node: *GgmlTensor = @ptrCast(@alignCast(fused_ptr));
+
+    const fusion_type = if (@intFromEnum(fused_node.op) == @intFromEnum(types.ggml_op.ADD))
+        "ADD"
+    else if (@intFromEnum(fused_node.op) == @intFromEnum(types.ggml_op.MUL))
+        "MUL"
+    else
+        "UNKNOWN";
+
+    if (ctx.trace_ops) {
+        std.log.debug("ggml_vulkan: MUL_MAT+{s} fusion executing", .{fusion_type});
+    }
+
+    // Determine which tensor from the fused op is the bias/scale (not the matmul output)
+    const fused_src0 = fused_node.src[0];
+    const fused_src1 = fused_node.src[1];
+    const bias_or_scale = if (fused_src0 == mm_node) fused_src1 else fused_src0;
+
+    // TODO: Fused matmul pipelines not yet implemented
+    // Get fused matmul pipeline (basic fusion, variant selection would be based on matrix size)
+    // const dev = ctx.device orelse return GraphComputeError.NoDevice;
+    // const registry = &dev.pipeline_registry;
+    // const fused_pipeline = if (@intFromEnum(fused_node.op) == @intFromEnum(types.ggml_op.ADD))
+    //     registry.pipeline_mul_mat_add // MATMUL + ADD (bias)
+    // else if (@intFromEnum(fused_node.op) == @intFromEnum(types.ggml_op.MUL))
+    //     registry.pipeline_mul_mat_mul // MATMUL + MUL (scale)
+    // else
+    //     null;
+
+    // Fallback: dispatch separate ops until fused pipelines are implemented
+    try dispatchMulMat(ctx, mm_node.src[0], mm_node.src[1], mm_node);
+
+    // Barrier: MUL_MAT output -> ADD/MUL input
+    try insertComputeBarrier(ctx);
+
+    if (@intFromEnum(fused_node.op) == @intFromEnum(types.ggml_op.ADD)) {
+        try dispatchAdd(ctx, mm_node, bias_or_scale, fused_node);
+    } else if (@intFromEnum(fused_node.op) == @intFromEnum(types.ggml_op.MUL)) {
+        try dispatchMul(ctx, mm_node, bias_or_scale, fused_node);
+    }
+    // Mark that we've consumed the fused node
+    // Graph traversal handles skip via num_additional_fused_ops
+}
+
+fn dispatchMulMatId(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, src2: ?*GgmlTensor, src3: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchMulMatId(ctx, src0, src1, src2, src3, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchFlashAttn(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, src2: ?*GgmlTensor, src3: ?*GgmlTensor, src4: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchFlashAttn(ctx, src0, src1, src2, src3, src4, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchIm2Col(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchIm2Col(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchTimestepEmbedding(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchTimestepEmbedding(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchPool(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchPool(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchLeakyRelu(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchLeakyRelu(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchRwkvWkv6(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, src2: ?*GgmlTensor, src3: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchRwkvWkv6(ctx, src0, src1, src2, src3, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchRwkvWkv7(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, src2: ?*GgmlTensor, src3: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchRwkvWkv7(ctx, src0, src1, src2, src3, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchSsmConv(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchSsmConv(ctx, src0, src1, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchSsmScan(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, src2: ?*GgmlTensor, src3: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchSsmScan(ctx, src0, src1, src2, src3, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchArange(ctx: *GraphComputeContext, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchArange(ctx, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchFill(ctx: *GraphComputeContext, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchFill(ctx, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchTopK(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchTopK(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchTri(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchTri(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+// ============================================================================
+// Graph Compute Entry Point
+// ============================================================================
+
+/// Main entry point for executing a computation graph
+/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_graph_compute` (line 13007)
+pub fn graphCompute(
+    ctx: *GraphComputeContext,
+    cgraph: *const ComputationGraph,
+) GraphComputeError!void {
+    if (ctx.device == null) {
+        return GraphComputeError.NoDevice;
+    }
+
+    // Reset context for new graph
+    try ctx.reset(cgraph.n_nodes);
+
+    // Find last non-empty node
+    var last_node: usize = cgraph.n_nodes;
+    while (last_node > 0) {
+        last_node -= 1;
+        const node_ptr = cgraph.getNode(last_node);
+        if (node_ptr != null) {
+            const node: *GgmlTensor = @ptrCast(@alignCast(node_ptr.?));
+            if (!node.isEmpty() and !isOpEmpty(node.op)) {
+                break;
+            }
+        }
+    }
+
+    // Process each node
+    var submit_node_idx: usize = 0;
+    var first_node_in_batch = true;
+    var submitted_nodes: usize = 0;
+    const nodes_per_submit: usize = 100;
+
+    var i: usize = 0;
+    while (i < cgraph.n_nodes) : (i += 1) {
+        if (first_node_in_batch) {
+            submit_node_idx = i;
+        }
+
+        // Detect operation fusion opportunities (placeholder)
+        ctx.num_additional_fused_ops = 0;
+        ctx.fused_ops_write_mask = 1 << @as(u5, @intCast(ctx.num_additional_fused_ops));
+
+        // Check if we should submit
+        const almost_ready = (cgraph.n_nodes - i) < cgraph.n_nodes / 5;
+        const do_submit = (submitted_nodes >= nodes_per_submit) or
+            (i + @as(usize, @intCast(ctx.num_additional_fused_ops)) >= last_node) or
+            (almost_ready and !ctx.almost_ready_fence_pending);
+
+        // Build and enqueue operations for this node
+        const enqueued = buildGraph(
+            ctx,
+            cgraph,
+            i,
+            cgraph.getNode(submit_node_idx),
+            submit_node_idx,
+            i + @as(usize, @intCast(ctx.num_additional_fused_ops)) >= last_node,
+            almost_ready,
+            do_submit,
+        ) catch |err| {
+            if (err == GraphComputeError.UnsupportedOp) {
+                // Skip unsupported ops
+                continue;
+            }
+            return err;
+        };
+
+        if (enqueued) {
+            submitted_nodes += 1;
+            if (first_node_in_batch) {
+                first_node_in_batch = false;
+            }
+        }
+
+        if (do_submit and enqueued) {
+            first_node_in_batch = true;
+            submitted_nodes = 0;
+        }
+
+        // Skip fused ops
+        i += @as(usize, @intCast(ctx.num_additional_fused_ops));
+    }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "GraphComputeContext init/deinit" {
+    const allocator = std.testing.allocator;
+    var ctx = GraphComputeContext.init(allocator);
+    defer ctx.deinit();
+
+    try ctx.reset(10);
+    try std.testing.expectEqual(@as(usize, 10), ctx.tensor_ctxs.items.len);
+}
+
+test "graph: reset clears counters and transient flags" {
+    const allocator = std.testing.allocator;
+    var ctx = GraphComputeContext.init(allocator);
+    defer ctx.deinit();
+
+    ctx.num_additional_fused_ops = 3;
+    ctx.fused_ops_write_mask = 9;
+    ctx.descriptor_set_idx = 7;
+    ctx.semaphore_idx = 5;
+    ctx.almost_ready_fence_pending = true;
+    ctx.unsynced_nodes_written_active = 4;
+    ctx.unsynced_nodes_read_active = 2;
+    ctx.unsynced_nodes_written_range_count = 11;
+    ctx.unsynced_nodes_read_range_count = 6;
+
+    try ctx.reset(2);
+
+    try std.testing.expectEqual(@as(usize, 2), ctx.tensor_ctxs.items.len);
+    try std.testing.expectEqual(@as(i32, 0), ctx.num_additional_fused_ops);
+    try std.testing.expectEqual(@as(u32, 0), ctx.fused_ops_write_mask);
+    try std.testing.expectEqual(@as(u32, 0), ctx.descriptor_set_idx);
+    try std.testing.expectEqual(@as(u32, 0), ctx.semaphore_idx);
+    try std.testing.expect(!ctx.almost_ready_fence_pending);
+    try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_written_active);
+    try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_read_active);
+    try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_written_range_count);
+    try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_read_range_count);
+}
+
+test "isOpSupported" {
+    // Create a dummy device for testing
+    var dummy_device: device_mod.VkDevice = undefined;
+
+    try std.testing.expect(isOpSupported(.add, &dummy_device));
+    try std.testing.expect(isOpSupported(.mul_mat, &dummy_device));
+    try std.testing.expect(!isOpSupported(.map_custom1, &dummy_device));
+}
+
+test "isOpEmpty" {
+    try std.testing.expect(isOpEmpty(.none));
+    try std.testing.expect(isOpEmpty(.view));
+    try std.testing.expect(isOpEmpty(.reshape));
+    try std.testing.expect(!isOpEmpty(.add));
+    try std.testing.expect(!isOpEmpty(.mul_mat));
+}

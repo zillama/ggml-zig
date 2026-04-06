@@ -1,0 +1,3305 @@
+// Buffer Context - Tensor to VkBuffer Mapping
+//
+// Manages the mapping between GGML tensors and Vulkan buffers.
+// This is the integration layer that connects GGML's tensor abstraction
+// with the Vulkan backend's buffer management.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const ggml = @import("../../../ggml.zig");
+const utils = @import("../utils.zig");
+const buffer = @import("buffer.zig");
+const device_mod = @import("../device/device.zig");
+const device_init = @import("../device/device_init.zig");
+const instance = @import("../device/instance.zig");
+const memory = @import("memory.zig");
+const env = @import("../env.zig");
+const vk_mod = @import("../core/vk.zig");
+const vk = vk_mod.vk;
+const layer_split = @import("../core/layer_split.zig");
+const autotune_gpu_mem = @import("../core/autotune_gpu_mem.zig");
+const device_bench = @import("../core/device_bench.zig");
+
+// C library declarations for environment variable manipulation in tests
+extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern fn unsetenv(name: [*:0]const u8) c_int;
+
+fn getDeviceMemory(dev_idx: usize, free: *u64, total: *u64) void {
+    // Ported from src/ggml/backends/vulkan/backend.zig: `getDeviceMemory`
+    // Kept local to avoid import cycles (backend.zig depends on buffer_context.zig).
+    free.* = 0;
+    total.* = 0;
+
+    if (!instance.isInitialized() or dev_idx >= instance.getDeviceCount()) {
+        return;
+    }
+
+    const inst = instance.getInstance() orelse return;
+    const vki = inst.vki orelse return;
+    const phys = instance.getPhysicalDevice(dev_idx) orelse return;
+
+    // The auto-split planner runs before all logical devices are necessarily initialized
+    // (e.g. when the second GPU is only brought up after the first allocation fallback).
+    // Query physical-device memory properties directly via the Vulkan instance, instead
+    // of relying on `device_mod.getDevice(dev_idx)` being available.
+    const maybe_dev = device_mod.getDevice(dev_idx);
+    const membudget_supported = if (maybe_dev) |dev| dev.memory_budget_supported else blk: {
+        if (dev_idx < inst.device_supports_membudget.items.len) break :blk inst.device_supports_membudget.items[dev_idx];
+        break :blk false;
+    };
+
+    // Prefer VK_EXT_memory_budget if available (cached in device_init).
+    if (membudget_supported) {
+        // Query fresh budgets/usages each time; cached values from device init become stale
+        // once allocations begin, and would make autosplit/reserve calculations ineffective.
+        var mem_props2: vk.PhysicalDeviceMemoryProperties2 = std.mem.zeroes(vk.PhysicalDeviceMemoryProperties2);
+        mem_props2.s_type = .physical_device_memory_properties_2;
+        var membudget_props: vk.PhysicalDeviceMemoryBudgetPropertiesEXT = std.mem.zeroes(vk.PhysicalDeviceMemoryBudgetPropertiesEXT);
+        membudget_props.s_type = .physical_device_memory_budget_properties_ext;
+        membudget_props.p_next = null;
+        mem_props2.p_next = &membudget_props;
+
+        if (vki.dispatch.vkGetPhysicalDeviceMemoryProperties2) |f| {
+            f(phys, &mem_props2);
+        } else if (vki.dispatch.vkGetPhysicalDeviceMemoryProperties2KHR) |f| {
+            f(phys, &mem_props2);
+        } else {
+            return;
+        }
+
+        const mem_props = mem_props2.memory_properties;
+        const heap_count: usize = @as(usize, mem_props.memory_heap_count);
+        var i: usize = 0;
+        while (i < heap_count and i < membudget_props.heap_budget.len) : (i += 1) {
+            const heap = mem_props.memory_heaps[i];
+            if (!heap.flags.device_local_bit) continue;
+
+            const b = membudget_props.heap_budget[i];
+            const u = membudget_props.heap_usage[i];
+            total.* += b;
+            if (b > u) free.* += (b - u);
+        }
+        return;
+    }
+
+    const mem_props = vki.getPhysicalDeviceMemoryProperties(phys);
+
+    for (mem_props.memory_heaps[0..mem_props.memory_heap_count]) |heap| {
+        if (heap.flags.device_local_bit) {
+            total.* += heap.size;
+            // Without VK_EXT_memory_budget, assume all is free.
+            free.* += heap.size;
+        }
+    }
+}
+
+const LayerAutoOrder = enum { bench, visible, vram };
+
+fn autoLayerSplitEnabled() bool {
+    // Default-on: match llama.cpp "auto tensor split" behavior when multiple devices are present.
+    return env.getBoolValue(env.Vars.LAYER_AUTO_SPLIT, true);
+}
+
+const AutoSplitPolicy = enum { fit, vram, bench };
+
+fn parseAutoSplitPolicy() AutoSplitPolicy {
+    // Default: llama.cpp-like "fit-first" strategy (keeps layers on the preferred device
+    // unless VRAM/headroom pressure forces a tail range to move).
+    const raw = env.getString(env.Vars.LAYER_AUTO_SPLIT_POLICY) orelse return .fit;
+    if (std.ascii.eqlIgnoreCase(raw, "fit")) return .fit;
+    if (std.ascii.eqlIgnoreCase(raw, "vram")) return .vram;
+    if (std.ascii.eqlIgnoreCase(raw, "bench")) return .bench;
+    return .fit;
+}
+
+fn parseLayerAutoOrder() LayerAutoOrder {
+    const raw = env.getString(env.Vars.LAYER_AUTO_ORDER) orelse {
+        // If the user explicitly provided an ordered visible-device list, default
+        // to respecting it for layer placement.
+        if (env.isSet(env.Vars.VISIBLE_DEVICES)) return .visible;
+        return .bench;
+    };
+    if (std.ascii.eqlIgnoreCase(raw, "visible")) return .visible;
+    if (std.ascii.eqlIgnoreCase(raw, "vram")) return .vram;
+    if (std.ascii.eqlIgnoreCase(raw, "bench")) return .bench;
+    // Back-compat alias: treat the old "discrete" value as "bench".
+    if (std.ascii.eqlIgnoreCase(raw, "discrete")) return .bench;
+    if (std.ascii.eqlIgnoreCase(raw, "discrete-first")) return .bench;
+    return .bench;
+}
+
+fn pickDeviceOrderByVisible(allocator: std.mem.Allocator) ?[]usize {
+    if (!instance.isInitialized()) return null;
+    const n = instance.getDeviceCount();
+    if (n == 0) return null;
+    const order = allocator.alloc(usize, n) catch return null;
+    for (order, 0..) |*dst, i| dst.* = i;
+    return order;
+}
+
+fn pickDeviceOrderByVram(allocator: std.mem.Allocator) ?[]usize {
+    if (!instance.isInitialized()) return null;
+    const n = instance.getDeviceCount();
+    if (n == 0) return null;
+
+    const order = allocator.alloc(usize, n) catch return null;
+    errdefer allocator.free(order);
+    const totals = allocator.alloc(u64, n) catch {
+        allocator.free(order);
+        return null;
+    };
+    defer allocator.free(totals);
+
+    for (order, 0..) |*dst, i| dst.* = i;
+    for (totals, 0..) |*dst, i| {
+        var free: u64 = 0;
+        var total: u64 = 0;
+        getDeviceMemory(i, &free, &total);
+        dst.* = total;
+    }
+
+    const Ctx = struct {
+        totals: []const u64,
+        fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+            // Descending totals: "larger total" sorts first.
+            return ctx.totals[a] > ctx.totals[b];
+        }
+    };
+
+    std.sort.heap(usize, order, Ctx{ .totals = totals }, Ctx.lessThan);
+    return order;
+}
+
+fn copyCachedBenchOrder(allocator: std.mem.Allocator) ?[]usize {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        if (!contexts.bench_order_ready) return null;
+        if (contexts.bench_order.items.len == 0) return null;
+        return allocator.dupe(usize, contexts.bench_order.items) catch null;
+    }
+    return null;
+}
+
+fn cacheBenchOrder(order: []const usize) void {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        contexts.bench_order.deinit(contexts.allocator);
+        contexts.bench_order = .empty;
+        contexts.bench_order.appendSlice(contexts.allocator, order) catch {
+            contexts.bench_order_ready = false;
+            return;
+        };
+        contexts.bench_order_ready = true;
+    }
+}
+
+fn cacheBenchScore(device_idx: usize, score: u64) void {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        contexts.bench_score_ns.put(device_idx, score) catch {};
+    }
+}
+
+fn tryMarkBenchLogged() bool {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+    if (global_contexts) |*contexts| {
+        if (contexts.bench_logged) return false;
+        contexts.bench_logged = true;
+        return true;
+    }
+    return false;
+}
+
+fn warnOnceIfNonActiveAllocation(target_idx: usize, tensor_name: []const u8) void {
+    var active_idx: ?usize = null;
+    var should_warn = false;
+
+    std.Io.Threaded.mutexLock(&global_mutex);
+    if (global_contexts) |*contexts| {
+        active_idx = contexts.active_device_idx;
+        if (!contexts.non_active_alloc_warned) {
+            if (active_idx != null and active_idx.? != target_idx) {
+                contexts.non_active_alloc_warned = true;
+                should_warn = true;
+            }
+        }
+    }
+    std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (should_warn) {
+        // This is expected when using layer splits: allocations during model load may
+        // occur on a different device than the current "active" backend context.
+        //
+        // Graph execution can still succeed (it may switch devices and/or migrate
+        // tensors host-staged), but this can increase migration overhead.
+        std.log.info(
+            "multi-GPU layer placement allocated tensor '{s}' on device {} while active device is {}; this may increase cross-device migration overhead",
+            .{ tensor_name, target_idx, active_idx.? },
+        );
+    }
+}
+
+fn pickDeviceOrderByBench(allocator: std.mem.Allocator) ?[]usize {
+    if (copyCachedBenchOrder(allocator)) |cached| return cached;
+
+    if (!instance.isInitialized()) return null;
+    const n = instance.getDeviceCount();
+    if (n == 0) return null;
+
+    const order = allocator.alloc(usize, n) catch return null;
+    errdefer allocator.free(order);
+
+    const totals = allocator.alloc(u64, n) catch {
+        allocator.free(order);
+        return null;
+    };
+    defer allocator.free(totals);
+
+    const scores = allocator.alloc(u64, n) catch {
+        allocator.free(order);
+        return null;
+    };
+    defer allocator.free(scores);
+
+    const avg_ns = allocator.alloc(u64, n) catch {
+        allocator.free(order);
+        return null;
+    };
+    defer allocator.free(avg_ns);
+
+    for (order, 0..) |*dst, i| dst.* = i;
+    for (totals, 0..) |*dst, i| {
+        var free: u64 = 0;
+        var total: u64 = 0;
+        getDeviceMemory(i, &free, &total);
+        dst.* = total;
+    }
+
+    // Best-effort: temporarily switch active device so any command buffers / pools
+    // are tied to the right logical device context.
+    const prev_active: ?usize = blk: {
+        std.Io.Threaded.mutexLock(&global_mutex);
+        defer std.Io.Threaded.mutexUnlock(&global_mutex);
+        if (global_contexts) |*contexts| break :blk contexts.active_device_idx;
+        break :blk null;
+    };
+    defer if (prev_active) |idx| {
+        _ = setActiveDevice(idx);
+    };
+
+    for (scores, 0..) |*dst, i| {
+        avg_ns[i] = 0;
+
+        // Make sure the device context exists.
+        _ = ensureGlobalContextForDevice(allocator, i) orelse {
+            dst.* = 0;
+            continue;
+        };
+        _ = setActiveDevice(i);
+
+        const dev = device_mod.getDevice(i) orelse {
+            dst.* = 0;
+            continue;
+        };
+
+        // Primary: compute-based benchmark (matmul dispatch timing).
+        if (device_bench.benchDeviceMatmul(dev, allocator)) |res| {
+            dst.* = res.score;
+            avg_ns[i] = res.avg_ns;
+            cacheBenchScore(i, res.score);
+            continue;
+        }
+
+        // Fallback: GPU-side transfer microbench.
+        // Higher bandwidth => "faster".
+        if (autotune_gpu_mem.autotune(dev, allocator)) |tune| {
+            const bw = @max(tune.device_copy_bw_Bps, @max(tune.upload_bw_Bps, tune.readback_bw_Bps));
+            const score: u64 = if (bw > 0) @intFromFloat(bw) else 0;
+            dst.* = score;
+            cacheBenchScore(i, score);
+        } else {
+            dst.* = 0;
+        }
+    }
+
+    const Ctx = struct {
+        totals: []const u64,
+        scores: []const u64,
+        fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+            // Descending score, then descending VRAM.
+            if (ctx.scores[a] != ctx.scores[b]) return ctx.scores[a] > ctx.scores[b];
+            if (ctx.totals[a] != ctx.totals[b]) return ctx.totals[a] > ctx.totals[b];
+            return a < b; // stable fallback (visible order)
+        }
+    };
+
+    std.sort.heap(usize, order, Ctx{ .totals = totals, .scores = scores }, Ctx.lessThan);
+
+    if (tryMarkBenchLogged()) {
+        std.log.info("multi-GPU layer placement device bench results (higher score is better):", .{});
+        for (order) |dev_idx| {
+            const dev = device_mod.getDevice(dev_idx);
+            const name = if (dev) |d| d.getName() else "<unknown>";
+            std.log.info(
+                "  device {} '{s}': score={} avg_ns={} vram_total={}",
+                .{ dev_idx, name, scores[dev_idx], avg_ns[dev_idx], totals[dev_idx] },
+            );
+        }
+        std.log.info("multi-GPU layer placement bench order: {any}", .{order});
+    }
+
+    // Cache (best-effort) using the global allocator.
+    cacheBenchOrder(order);
+    return order;
+}
+
+fn pickDeviceOrder(allocator: std.mem.Allocator) ?[]usize {
+    return switch (parseLayerAutoOrder()) {
+        .visible => pickDeviceOrderByVisible(allocator),
+        .vram => pickDeviceOrderByVram(allocator),
+        .bench => pickDeviceOrderByBench(allocator),
+    };
+}
+
+fn pickPreferredDeviceIdx(allocator: std.mem.Allocator) ?usize {
+    const order = pickDeviceOrder(allocator) orelse return null;
+    defer allocator.free(order);
+    if (order.len == 0) return null;
+    return order[0];
+}
+
+fn pickPreferredDeviceIdxAvoiding(allocator: std.mem.Allocator) ?usize {
+    const order = pickDeviceOrder(allocator) orelse return null;
+    defer allocator.free(order);
+    if (order.len == 0) return null;
+
+    const mask = snapshotDeviceSkipMask();
+    for (order) |idx| {
+        if (idx < mask.len and mask[idx]) continue;
+        return idx;
+    }
+    return order[0];
+}
+
+fn pickNextDeviceIdx(allocator: std.mem.Allocator, current: usize) ?usize {
+    const order = pickDeviceOrder(allocator) orelse return null;
+    defer allocator.free(order);
+
+    for (order, 0..) |idx, pos| {
+        if (idx == current) {
+            if (pos + 1 < order.len) return order[pos + 1];
+            return null;
+        }
+    }
+    return null;
+}
+
+fn pickNextDeviceIdxAvoiding(allocator: std.mem.Allocator, current: usize) ?usize {
+    const order = pickDeviceOrder(allocator) orelse return null;
+    defer allocator.free(order);
+
+    const mask = snapshotDeviceSkipMask();
+
+    var seen_current = false;
+    for (order) |idx| {
+        if (!seen_current) {
+            if (idx == current) seen_current = true;
+            continue;
+        }
+        if (idx < mask.len and mask[idx]) continue;
+        return idx;
+    }
+    return null;
+}
+
+fn pickBestFallbackDeviceIdx(allocator: std.mem.Allocator, avoid: usize) ?usize {
+    const order = pickDeviceOrder(allocator) orelse return null;
+    defer allocator.free(order);
+
+    const mask = snapshotDeviceSkipMask();
+    for (order) |idx| {
+        if (idx == avoid) continue;
+        if (idx < mask.len and mask[idx]) continue;
+        return idx;
+    }
+    return null;
+}
+
+fn snapshotAutoLayerAvoidMask() [instance.GGML_VK_MAX_DEVICES]bool {
+    var mask: [instance.GGML_VK_MAX_DEVICES]bool = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
+    std.Io.Threaded.mutexLock(&global_mutex);
+    if (global_contexts) |*contexts| {
+        mask = contexts.auto_layer_avoid;
+    }
+    std.Io.Threaded.mutexUnlock(&global_mutex);
+    return mask;
+}
+
+fn snapshotDeviceDisabledMask() [instance.GGML_VK_MAX_DEVICES]bool {
+    var mask: [instance.GGML_VK_MAX_DEVICES]bool = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
+    std.Io.Threaded.mutexLock(&global_mutex);
+    if (global_contexts) |*contexts| {
+        mask = contexts.device_disabled;
+    }
+    std.Io.Threaded.mutexUnlock(&global_mutex);
+    return mask;
+}
+
+fn snapshotDeviceSkipMask() [instance.GGML_VK_MAX_DEVICES]bool {
+    var mask = snapshotAutoLayerAvoidMask();
+    const disabled = snapshotDeviceDisabledMask();
+    for (0..mask.len) |i| {
+        mask[i] = mask[i] or disabled[i];
+    }
+    return mask;
+}
+
+fn noteDeviceDisabled(device_idx: usize, err: anyerror) void {
+    if (device_idx >= instance.GGML_VK_MAX_DEVICES) return;
+
+    var should_log = false;
+    std.Io.Threaded.mutexLock(&global_mutex);
+    if (global_contexts) |*contexts| {
+        contexts.device_disabled[device_idx] = true;
+        if (!contexts.device_disabled_logged[device_idx]) {
+            contexts.device_disabled_logged[device_idx] = true;
+            should_log = true;
+        }
+
+        // Force recompute of auto plans so disabled devices are excluded.
+        if (contexts.auto_split_plan) |*plan| {
+            plan.deinit(contexts.allocator);
+        }
+        contexts.auto_split_plan = null;
+        contexts.auto_split_n_devices = 0;
+
+        invalidateWeightsSplitCache(contexts);
+    }
+    std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (should_log) {
+        std.log.warn("vk device {}: failed to initialize Vulkan backend context ({}); disabling device for layer placement", .{ device_idx, err });
+    }
+}
+
+fn noteAutoLayerAvoidDevice(allocator: std.mem.Allocator, avoid_idx: usize) void {
+    if (avoid_idx >= instance.GGML_VK_MAX_DEVICES) return;
+
+    // Only treat "non-device-local allocations" as a hard signal for discrete GPUs.
+    // On UMA/integrated devices, "device-local" heaps often map to system memory and
+    // this signal can be misleading (and would incorrectly exclude the iGPU).
+    if (device_mod.getDevice(avoid_idx)) |dev| {
+        if (dev.uma or dev.properties.device_type != .discrete_gpu) return;
+    }
+
+    var should_log = false;
+    std.Io.Threaded.mutexLock(&global_mutex);
+    if (global_contexts) |*contexts| {
+        contexts.auto_layer_avoid[avoid_idx] = true;
+        if (!contexts.auto_layer_avoid_logged[avoid_idx]) {
+            contexts.auto_layer_avoid_logged[avoid_idx] = true;
+            should_log = true;
+        }
+
+        // Force a recompute of the auto-split plan so it can exclude this device.
+        if (contexts.auto_split_plan) |*plan| {
+            plan.deinit(contexts.allocator);
+        }
+        contexts.auto_split_plan = null;
+        contexts.auto_split_n_devices = 0;
+    }
+    std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (!should_log) return;
+
+    // Best-effort: suggest the next preferred device after excluding avoided ones.
+    const order = pickDeviceOrder(allocator) orelse {
+        std.log.warn(
+            "vk layer placement: device {} is spilling allocations into non-device-local memory; avoiding it for newly assigned layers",
+            .{avoid_idx},
+        );
+        return;
+    };
+    defer allocator.free(order);
+
+    const mask = snapshotAutoLayerAvoidMask();
+    for (order) |idx| {
+        if (idx == avoid_idx) continue;
+        if (idx < mask.len and mask[idx]) continue;
+        std.log.warn(
+            "vk layer placement: device {} is spilling allocations into non-device-local memory; avoiding it for newly assigned layers (next preferred device {})",
+            .{ avoid_idx, idx },
+        );
+        return;
+    }
+
+    std.log.warn(
+        "vk layer placement: device {} is spilling allocations into non-device-local memory; avoiding it for newly assigned layers",
+        .{avoid_idx},
+    );
+}
+
+// Graph execution currently uses `tensor.buffer != null` as the indicator that a
+// tensor is backed by a GPU buffer. We don't yet have a fully-fledged
+// ggml_backend_buffer implementation on the Zig side, so we use a shared
+// non-null tag pointer.
+var global_backend_buffer_tag: ggml.ggml_backend_buffer_struct = .{};
+
+pub const BufferContextError = error{
+    TensorNotFound,
+    BufferAlreadyExists,
+    AllocationFailed,
+    InvalidTensor,
+    OutOfMemory,
+};
+
+// Refactor: multi-device execution helpers for ggml's Vulkan backend.
+// No direct vendor equivalent; used to support cross-device tensor migration.
+pub const MultiDeviceError = error{
+    TensorNotFound,
+    AllocationFailed,
+    TransferFailed,
+};
+
+/// Best-effort batched upload of host-backed tensors to their assigned device buffers.
+///
+/// This is primarily used during model/graph buffer allocation to reduce the number of
+/// transfer queue submissions when uploading many weight tensors.
+///
+/// Refactor: no vendor equivalent.
+pub fn uploadHostTensorsBatch(
+    allocator: std.mem.Allocator,
+    tensors: []const *ggml.ggml_tensor_struct,
+) !void {
+    if (tensors.len == 0) return;
+
+    var per_dev = std.AutoHashMap(usize, std.ArrayList(*ggml.ggml_tensor_struct)).init(allocator);
+    defer {
+        var it = per_dev.valueIterator();
+        while (it.next()) |list| {
+            list.deinit(allocator);
+        }
+        per_dev.deinit();
+    }
+
+    for (tensors) |t| {
+        if (t.data == null) continue;
+        const dev_idx = getTensorDeviceIdx(t) orelse continue;
+        const gop = try per_dev.getOrPut(dev_idx);
+        if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(*ggml.ggml_tensor_struct).empty;
+        try gop.value_ptr.append(allocator, t);
+    }
+
+    var it = per_dev.iterator();
+    while (it.next()) |entry| {
+        const dev_idx = entry.key_ptr.*;
+        const list = entry.value_ptr.*;
+        if (list.items.len == 0) continue;
+
+        // Ensure the buffer context exists so we can resolve offsets/buffers.
+        const ctx = ensureGlobalContextForDevice(allocator, dev_idx) orelse continue;
+
+        // Build write regions.
+        var regions = try std.ArrayList(buffer.BufferWriteRegion).initCapacity(allocator, list.items.len);
+        defer regions.deinit(allocator);
+
+        // Track which cacheable host-backed tensors we actually upload in this batch so we can mark them
+        // as uploaded and skip re-uploads on subsequent graph builds.
+        var uploaded_params = try std.ArrayList(*ggml.ggml_tensor_struct).initCapacity(allocator, list.items.len);
+        defer uploaded_params.deinit(allocator);
+
+        for (list.items) |t| {
+            if (t.data == null) continue;
+            if (BufferContext.isCacheableHostUpload(t) and ctx.wasParamUploaded(t)) continue;
+            const dst_buf = ctx.getTensorBuffer(t) orelse continue;
+
+            const size: u64 = @as(u64, @intCast(t.nbytes()));
+            if (size == 0) continue;
+            const base: u64 = ctx.getTensorOffset(t) + @as(u64, @intCast(t.view_offs));
+            const src_ptr: [*]const u8 = @ptrCast(t.data.?);
+
+            regions.appendAssumeCapacity(.{
+                .dst = dst_buf,
+                .dst_offset = base,
+                .src = src_ptr,
+                .size = size,
+            });
+
+            if (BufferContext.isCacheableHostUpload(t)) {
+                uploaded_params.appendAssumeCapacity(t);
+            }
+        }
+
+        if (regions.items.len == 0) continue;
+
+        // Model-load optimization: pipeline staging submits so we don't serialize every
+        // batch on a single staging buffer + fence.
+        const log_times = env.getString("GGML_VK_LOG_LOAD_TIMES") != null;
+        var timer = if (log_times) utils.Timer.start() else null;
+        const res = try buffer.bufferWriteManySyncPipelined(regions.items);
+        for (uploaded_params.items) |t| ctx.markParamUploaded(t);
+        if (timer) |*t| {
+            const ns = t.read();
+            const ms: f64 = @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+            const gib: f64 = @as(f64, @floatFromInt(res.bytes)) / (1024.0 * 1024.0 * 1024.0);
+            const gib_s: f64 = if (ns == 0) 0 else gib / (@as(f64, @floatFromInt(ns)) / 1_000_000_000.0);
+            std.log.info(
+                "vk load: upload device_idx={} tensors={} bytes={} ({d:.2} GiB) submits={} time_ms={d:.2} bw={d:.2} GiB/s",
+                .{ dev_idx, regions.items.len, res.bytes, gib, res.submits, ms, gib_s },
+            );
+        }
+    }
+}
+
+/// Ensures a set of tensors exist on `device_idx`, batching any host->device uploads.
+///
+/// For tensors without a host pointer, falls back to per-tensor host-staged migration.
+///
+/// Refactor: helper for ggml multi-device scheduling (no vendor equivalent).
+pub fn ensureTensorsOnDeviceBatch(
+    allocator: std.mem.Allocator,
+    tensors: []const *ggml.ggml_tensor_struct,
+    device_idx: usize,
+) MultiDeviceError!void {
+    if (tensors.len == 0) return;
+    const target_ctx = ensureGlobalContextForDevice(allocator, device_idx) orelse return MultiDeviceError.AllocationFailed;
+
+    var regions = std.ArrayList(buffer.BufferWriteRegion).empty;
+    defer regions.deinit(allocator);
+
+    var per_src = std.AutoHashMap(usize, std.ArrayList(buffer.HostStagedCopyRegion)).init(allocator);
+    defer {
+        var it = per_src.valueIterator();
+        while (it.next()) |list| {
+            list.deinit(allocator);
+        }
+        per_src.deinit();
+    }
+
+    var migrated = std.ArrayList(*ggml.ggml_tensor_struct).empty;
+    defer migrated.deinit(allocator);
+
+    // First pass: allocate destinations and collect host-backed uploads.
+    for (tensors) |t| {
+        const base = tensorBaseGlobal(t);
+
+        const src_idx = getTensorDeviceIdx(base);
+        const already_on_target = (src_idx != null and src_idx.? == device_idx and target_ctx.hasTensorBuffer(base));
+
+        // Runtime-updated host inputs (e.g. token/pos tensors) must be uploaded on *every*
+        // graph build, even if they already have a buffer on this device. Otherwise, the
+        // first upload "sticks" and other devices will see stale values (incorrect logits).
+        const is_runtime_host_input = blk: {
+            if (base.data == null) break :blk false;
+            const flags: i32 = base.flags;
+            if ((flags & @intFromEnum(ggml.ggml_tensor_flag.INPUT)) != 0) break :blk true;
+            // Some callers don't mark all runtime scalars as INPUT; treat I32 host data as dynamic.
+            if (base.type_ == .I32) break :blk true;
+            break :blk false;
+        };
+        if (already_on_target and !is_runtime_host_input) continue;
+
+        if (base.data != null) {
+            const dst_buf = target_ctx.getTensorBuffer(base) orelse
+                (target_ctx.allocateForTensorImpl(base) catch return MultiDeviceError.AllocationFailed);
+
+            const size: u64 = @as(u64, @intCast(base.nbytes()));
+            if (size == 0) continue;
+            const base_off: u64 = target_ctx.getTensorOffset(base) + @as(u64, @intCast(base.view_offs));
+            const src_ptr: [*]const u8 = @ptrCast(base.data.?);
+
+            regions.append(allocator, .{
+                .dst = dst_buf,
+                .dst_offset = base_off,
+                .src = src_ptr,
+                .size = size,
+            }) catch return MultiDeviceError.AllocationFailed;
+            continue;
+        }
+
+        // No host pointer: try to batch device-local migrations by source device.
+        if (src_idx != null and src_idx.? != device_idx) {
+            const src_ctx = getContextByDeviceIdx(src_idx.?) orelse return MultiDeviceError.TensorNotFound;
+            const src_buf = src_ctx.getTensorBuffer(base) orelse return MultiDeviceError.TensorNotFound;
+
+            const dst_buf = target_ctx.getTensorBuffer(base) orelse
+                (target_ctx.allocateForTensorImpl(base) catch return MultiDeviceError.AllocationFailed);
+
+            // If either side is host-visible, defer to the per-tensor helper (it handles
+            // all combinations and uses the cheapest path).
+            if (src_buf.isHostVisible() or dst_buf.isHostVisible()) {
+                try ensureTensorOnDevice(allocator, base, device_idx);
+                continue;
+            }
+
+            const size: u64 = @as(u64, @intCast(base.nbytes()));
+            if (size == 0) {
+                recordTensorOwnerGlobal(base, device_idx);
+                continue;
+            }
+
+            const src_base: u64 = src_ctx.getTensorOffset(base) + @as(u64, @intCast(base.view_offs));
+            const dst_base: u64 = target_ctx.getTensorOffset(base) + @as(u64, @intCast(base.view_offs));
+
+            const gop = per_src.getOrPut(src_idx.?) catch return MultiDeviceError.AllocationFailed;
+            if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(buffer.HostStagedCopyRegion).empty;
+            gop.value_ptr.append(allocator, .{
+                .src = src_buf,
+                .src_offset = src_base,
+                .dst = dst_buf,
+                .dst_offset = dst_base,
+                .size = size,
+            }) catch return MultiDeviceError.AllocationFailed;
+            migrated.append(allocator, base) catch return MultiDeviceError.AllocationFailed;
+            continue;
+        }
+
+        // Fallback: handle per tensor (device->host->device) or allocate+upload from host pointer.
+        try ensureTensorOnDevice(allocator, base, device_idx);
+    }
+
+    if (regions.items.len != 0) {
+        const res = buffer.bufferWriteManySyncPipelined(regions.items) catch return MultiDeviceError.TransferFailed;
+
+        // Stats: count bytes moved regardless of whether host-visible shortcuts applied.
+        recordTransferBytes(device_idx, res.bytes);
+        if (res.submits != 0) {
+            var s: u32 = 0;
+            while (s < res.submits) : (s += 1) recordTransferSubmitOnly(device_idx);
+        }
+
+        for (tensors) |t| {
+            const base = tensorBaseGlobal(t);
+            if (base.data != null) recordTensorOwnerGlobal(base, device_idx);
+        }
+    }
+
+    // Second pass: batch device-local -> device-local migrations by source device.
+    if (per_src.count() != 0) {
+        const dst_dev = device_mod.getDevice(device_idx) orelse return MultiDeviceError.AllocationFailed;
+        const max_chunk_mib: u64 = @max(1, env.getU64("GGML_VK_MIGRATION_MAX_CHUNK_MIB", 256));
+        const max_batch_bytes: u64 = max_chunk_mib * 1024 * 1024;
+
+        var it = per_src.iterator();
+        while (it.next()) |entry| {
+            const src_idx = entry.key_ptr.*;
+            const list = entry.value_ptr.*;
+            if (list.items.len == 0) continue;
+
+            const src_dev = device_mod.getDevice(src_idx) orelse return MultiDeviceError.TensorNotFound;
+
+            var timer = utils.Timer.start();
+            const res = buffer.bufferCopyHostStagedManySyncPipelined(src_dev, dst_dev, list.items, max_batch_bytes) catch
+                return MultiDeviceError.TransferFailed;
+            const elapsed_ns: u64 = if (timer) |*t| t.read() else 0;
+            recordMigrationStats(res.bytes, elapsed_ns);
+
+            // Stats: count bytes moved on both devices.
+            recordTransferBytes(src_idx, res.bytes);
+            recordTransferBytes(device_idx, res.bytes);
+
+            var s: u32 = 0;
+            while (s < res.src_submits) : (s += 1) recordTransferSubmitOnly(src_idx);
+            s = 0;
+            while (s < res.dst_submits) : (s += 1) recordTransferSubmitOnly(device_idx);
+        }
+
+        for (migrated.items) |t| {
+            recordTensorOwnerGlobal(t, device_idx);
+        }
+    }
+}
+
+const HostScratchKey = struct {
+    thread_id: usize,
+};
+
+const HostScratchCache = struct {
+    allocator: std.mem.Allocator,
+    mutex: std.Io.Mutex = .init,
+    map: std.AutoHashMap(HostScratchKey, std.ArrayList(u8)),
+
+    fn init(allocator: std.mem.Allocator) HostScratchCache {
+        return .{ .allocator = allocator, .map = std.AutoHashMap(HostScratchKey, std.ArrayList(u8)).init(allocator) };
+    }
+
+    fn deinit(self: *HostScratchCache) void {
+        var it = self.map.valueIterator();
+        while (it.next()) |list| {
+            list.deinit(self.allocator);
+        }
+        self.map.deinit();
+    }
+
+    fn getSlice(self: *HostScratchCache, size: usize) ![]u8 {
+        const key = HostScratchKey{ .thread_id = @intCast(std.Thread.getCurrentId()) };
+
+        std.Io.Threaded.mutexLock(&self.mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.mutex);
+
+        const gop = try self.map.getOrPut(key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = std.ArrayList(u8).empty;
+        }
+
+        try gop.value_ptr.ensureTotalCapacity(self.allocator, size);
+        gop.value_ptr.items.len = size;
+        return gop.value_ptr.items;
+    }
+};
+
+var global_host_scratch_cache: ?HostScratchCache = null;
+
+fn getGlobalHostScratch(allocator: std.mem.Allocator) *HostScratchCache {
+    if (global_host_scratch_cache == null) {
+        global_host_scratch_cache = HostScratchCache.init(allocator);
+    }
+    return &global_host_scratch_cache.?;
+}
+
+fn deinitGlobalHostScratch() void {
+    if (global_host_scratch_cache) |*cache| {
+        cache.deinit();
+        global_host_scratch_cache = null;
+    }
+}
+
+/// Global buffer context that maps GGML tensors to Vulkan buffers
+pub const BufferContext = struct {
+    /// Map from tensor pointer to VkBuffer
+    buffers: std.AutoHashMap(*ggml.ggml_tensor_struct, *buffer.VkBuffer),
+
+    /// Map from tensor pointer to offset within buffer (for suballocated buffers)
+    offsets: std.AutoHashMap(*ggml.ggml_tensor_struct, u64),
+
+    /// Device used for buffer allocation
+    device: *device_mod.VkDevice,
+
+    /// Allocator for internal structures
+    allocator: std.mem.Allocator,
+
+    /// Default memory allocation strategy
+    default_strategy: memory.MemoryAllocationStrategy,
+
+    /// Total allocated memory
+    total_allocated: u64 = 0,
+
+    /// Buffers removed from the tensor maps but kept alive until a backend sync.
+    /// This prevents destroying VkBuffer/VkDeviceMemory while commands that reference them
+    /// are still in-flight on the GPU (or even still being recorded for a later submit).
+    deferred_destroy: std.ArrayList(*buffer.VkBuffer) = .empty,
+
+    /// Newly allocated buffers that should be zero-filled before first use.
+    ///
+    /// Rationale: doing `vkCmdFillBuffer` + fence wait per tensor is extremely slow for
+    /// workloads that allocate thousands of tensors at startup (KV cache, intermediates).
+    /// We batch fills and wait once per device by flushing this queue.
+    ///
+    /// Items are *base* tensor pointers (not VkBuffer pointers) to avoid:
+    /// - use-after-free when a just-allocated VkBuffer is immediately destroyed/reallocated
+    ///   during layer placement fallback, and
+    /// - dereferencing freed tensor headers during shutdown (we only use these pointers as
+    ///   hash-map keys).
+    deferred_zero: std.ArrayList(*ggml.ggml_tensor_struct) = .empty,
+
+    /// Tracks which PARAM tensors (weights) have been uploaded at least once to this
+    /// device context.
+    ///
+    /// This avoids re-uploading many GiB of weights when building additional graphs
+    /// (e.g. prompt prefill variants) that reference the same model parameters.
+    uploaded_params: std.AutoHashMap(*ggml.ggml_tensor_struct, void),
+
+    pub fn init(allocator: std.mem.Allocator, dev: *device_mod.VkDevice) BufferContext {
+        // Ported behavior: pick a fallback chain based on device/env toggles.
+        const caps = memory.DeviceMemoryCapabilities{
+            .uma = dev.uma,
+            .prefer_host_memory = dev.prefer_host_memory,
+            .disable_host_visible_vidmem = dev.disable_host_visible_vidmem,
+            .allow_sysmem_fallback = dev.allow_sysmem_fallback,
+        };
+        const default_strategy = memory.buildDeviceMemoryStrategy(&caps);
+        return .{
+            .buffers = std.AutoHashMap(*ggml.ggml_tensor_struct, *buffer.VkBuffer).init(allocator),
+            .offsets = std.AutoHashMap(*ggml.ggml_tensor_struct, u64).init(allocator),
+            .device = dev,
+            .allocator = allocator,
+            .default_strategy = default_strategy,
+            .deferred_destroy = .empty,
+            .deferred_zero = .empty,
+            .uploaded_params = std.AutoHashMap(*ggml.ggml_tensor_struct, void).init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *BufferContext) void {
+        self.flushDeferredZeros() catch {};
+        self.flushDeferredDestroys();
+
+        // Free all buffers
+        var it = self.buffers.valueIterator();
+        while (it.next()) |buf| {
+            buffer.destroyBuffer(self.allocator, buf.*);
+        }
+
+        self.buffers.deinit();
+        self.offsets.deinit();
+        self.deferred_destroy.deinit(self.allocator);
+        self.deferred_zero.deinit(self.allocator);
+        self.uploaded_params.deinit();
+    }
+
+    /// Flush any queued zero-fills for this device.
+    pub fn flushDeferredZeros(self: *BufferContext) !void {
+        if (self.deferred_zero.items.len == 0) return;
+        // Convert queued base tensors to current buffers. We intentionally store base
+        // tensor pointers (not VkBuffer pointers) to avoid use-after-free when a just-
+        // allocated VkBuffer is immediately destroyed/reallocated during layer placement
+        // fallback, and to avoid touching freed tensor headers during shutdown.
+        var bufs = try std.ArrayList(*buffer.VkBuffer).initCapacity(self.allocator, self.deferred_zero.items.len);
+        defer bufs.deinit(self.allocator);
+
+        const log_times = env.getString("GGML_VK_LOG_LOAD_TIMES") != null;
+        var timer = if (log_times) utils.Timer.start() else null;
+        var total_bytes: u64 = 0;
+
+        for (self.deferred_zero.items) |base| {
+            const b = self.buffers.get(base) orelse continue;
+            // Best-effort: only memset buffers owned by this context's device.
+            if (b.device == null or b.device.?.idx != self.device.idx) continue;
+            total_bytes +|= b.size;
+            bufs.appendAssumeCapacity(b);
+        }
+
+        try buffer.bufferMemsetMany(bufs.items, 0);
+
+        if (timer) |*t| {
+            const ns = t.read();
+            const ms: f64 = @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+            const gib: f64 = @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0 * 1024.0);
+            const gib_s: f64 = if (ns == 0) 0 else gib / (@as(f64, @floatFromInt(ns)) / 1_000_000_000.0);
+            std.log.info(
+                "vk load: zero device_idx={} buffers={} bytes={} ({d:.2} GiB) time_ms={d:.2} bw={d:.2} GiB/s",
+                .{ self.device.idx, bufs.items.len, total_bytes, gib, ms, gib_s },
+            );
+        }
+
+        self.deferred_zero.clearRetainingCapacity();
+    }
+
+    fn isCacheableHostUpload(tensor: *ggml.ggml_tensor_struct) bool {
+        if (tensor.data == null) return false;
+        // Avoid caching for runtime-updated input tensors (token/pos/etc.) which are I32.
+        if (tensor.type_ == .I32) return false;
+
+        // Only cache sufficiently large host uploads. This is targeted at model weights
+        // to avoid re-uploading many GiB when building additional graphs (prefill variants).
+        const min_kib: u64 = env.getU64("GGML_VK_UPLOAD_CACHE_MIN_KIB", 256);
+        const min_bytes: u64 = min_kib * 1024;
+        const nbytes: u64 = @as(u64, @intCast(tensor.nbytes()));
+        return nbytes >= min_bytes;
+    }
+
+    fn wasParamUploaded(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) bool {
+        const base = tensorBase(tensor);
+        return self.uploaded_params.contains(base);
+    }
+
+    fn markParamUploaded(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) void {
+        const base = tensorBase(tensor);
+        _ = self.uploaded_params.put(base, {}) catch {};
+    }
+
+    fn clearParamUploaded(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) void {
+        const base = tensorBase(tensor);
+        _ = self.uploaded_params.remove(base);
+    }
+
+    /// Get VkBuffer for a tensor, allocating if necessary
+    pub fn getOrAllocate(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) !*buffer.VkBuffer {
+        // Check if buffer already exists (including view tensors).
+        if (self.getTensorBuffer(tensor)) |buf| return buf;
+
+        // Allocate new buffer for tensor
+        return try self.allocateForTensor(tensor);
+    }
+
+    /// Get existing VkBuffer for a tensor (returns null if not allocated)
+    pub fn getTensorBuffer(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) ?*buffer.VkBuffer {
+        const base = tensorBase(tensor);
+        return self.buffers.get(base);
+    }
+
+    /// Get offset of tensor within its buffer
+    pub fn getTensorOffset(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) u64 {
+        // NOTE: callers are responsible for adding the *current* tensor's `view_offs`.
+        // However, ggml views can chain (view -> view -> base), and in that case
+        // the current tensor's `view_offs` is relative to its `view_src`'s data.
+        // We therefore include all *ancestor* view offsets here so that
+        // `getTensorOffset(t) + t.view_offs` yields the correct absolute byte
+        // offset within the underlying Vulkan buffer.
+        //
+        // Vendor reference (conceptual parity):
+        // vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `vk_tensor_offset` + `t->view_offs`
+        // where `vk_tensor_offset(view)` returns `view_src->data - vk_ptr_base`.
+        var ancestor_view_offs: u64 = 0;
+        var cur = tensor;
+        while (cur.view_src) |src| {
+            ancestor_view_offs += @as(u64, @intCast(src.view_offs));
+            cur = src;
+        }
+
+        const base = cur;
+        const base_off = self.offsets.get(base) orelse 0;
+        return base_off + ancestor_view_offs;
+    }
+
+    fn tensorBase(tensor: *ggml.ggml_tensor_struct) *ggml.ggml_tensor_struct {
+        // Views may chain (view -> view -> base). Normalize consistently.
+        var cur = tensor;
+        while (cur.view_src) |src| cur = src;
+        return cur;
+    }
+
+    fn allocateForTensorImpl(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) !*buffer.VkBuffer {
+        const base = tensorBase(tensor);
+
+        // Safety/idempotency: avoid overwriting an existing buffer entry.
+        // Overwrites would leak the old VkBuffer allocation and desync `total_allocated`.
+        if (self.buffers.get(base)) |existing| return existing;
+
+        // Test hook: allow deterministic simulation of allocation failure on a specific
+        // device index to exercise fallback paths without requiring actual VRAM pressure.
+        if (builtin.is_test) {
+            if (env.getString("GGML_VK_TEST_FORCE_ALLOC_FAIL_DEVICE_IDX")) |raw| {
+                const forced_idx = std.fmt.parseInt(usize, raw[0..raw.len], 10) catch null;
+                if (forced_idx != null and forced_idx.? == self.device.idx) {
+                    return BufferContextError.AllocationFailed;
+                }
+            }
+        }
+
+        // Allocate based on ggml's computed byte size.
+        // This is critical for quantized types like Q4_K/Q6_K, where a naive
+        // element-size calculation can over-allocate by orders of magnitude.
+        const raw_size: u64 = @as(u64, @intCast(tensor.nbytes()));
+        if (raw_size == 0) return BufferContextError.InvalidTensor;
+        const tensor_size: u64 = std.mem.alignForward(u64, raw_size, 16);
+
+        // Allocate buffer
+        const buf = buffer.createBuffer(
+            self.allocator,
+            self.device,
+            tensor_size,
+            &self.default_strategy,
+        ) catch return BufferContextError.AllocationFailed;
+
+        // Correctness: Vulkan does not guarantee freshly allocated memory is zeroed.
+        //
+        // Performance: clearing *every* allocation synchronously is extremely expensive during
+        // model load (especially per-layer KV cache). We therefore:
+        // - always clear buffers that do not have host data (`tensor.data == null`) so unwritten
+        //   regions behave as zero (e.g. sparse KV-cache updates)
+        // - skip clearing for host-uploaded tensors by default (weights), unless forced
+        //
+        // Opt-out: set `GGML_VK_DISABLE_ALLOC_ZERO=1`.
+        // Force: `GGML_ZERO_NEW_BUFFERS=1` clears everything (including weights).
+        const force_zero = env.getString("GGML_ZERO_NEW_BUFFERS") != null;
+        const zero_enabled = (env.getString("GGML_VK_DISABLE_ALLOC_ZERO") == null) or force_zero;
+        const should_zero = zero_enabled and (force_zero or (tensor.data == null));
+        if (should_zero) {
+            // Batch fills and wait once per device by deferring.
+            self.deferred_zero.append(self.allocator, base) catch {};
+        }
+
+        // Register buffer
+        try self.buffers.put(base, buf);
+        try self.offsets.put(base, 0); // Offset 0 for dedicated buffer
+
+        // Ensure the tensor is marked as having a backend buffer so the Vulkan
+        // graph compute path doesn't skip it.
+        if (base.buffer == null) {
+            base.buffer = &global_backend_buffer_tag;
+        }
+
+        self.total_allocated += tensor_size;
+
+        return buf;
+    }
+
+    fn tensorNameSlice(tensor: *const ggml.ggml_tensor_struct) []const u8 {
+        // ggml tensor names are fixed-size arrays; treat them as C strings when possible.
+        const n = std.mem.indexOfScalar(u8, tensor.name[0..], 0) orelse tensor.name.len;
+        return tensor.name[0..n];
+    }
+
+    fn isKvTensorName(name: []const u8) bool {
+        return std.mem.endsWith(u8, name, ".k_cache") or std.mem.endsWith(u8, name, ".v_cache");
+    }
+
+    fn explicitSplitDeviceIdx(self: *BufferContext, tensor: *const ggml.ggml_tensor_struct) ?usize {
+        const spec = env.getString(env.LAYER_SPLIT) orelse return null;
+
+        if (!instance.isInitialized()) return null;
+        const n_devices = instance.getDeviceCount();
+        if (n_devices == 0) return null;
+
+        const layer_idx = layer_split.parseLayerIndexFromTensorName(tensorNameSlice(tensor)) orelse return null;
+
+        // If a layer was already overridden (e.g. due to allocation fallback), honor it.
+        if (getAssignedLayerDevice(layer_idx)) |idx| return idx;
+
+        // Weights split: requires n_layers during load. If available, compute once and cache.
+        if (getOrComputeWeightsSplitPlan(self.allocator, spec, n_devices)) |ranges| {
+            if (deviceForLayerFromRanges(ranges, layer_idx)) |idx| return idx;
+        }
+
+        // Counts split: doesn't require knowing total n_layers.
+        var parsed = layer_split.parseFixedSplitSpec(self.allocator, spec, n_devices) catch return null;
+        defer parsed.deinit(self.allocator);
+        switch (parsed) {
+            .counts => |counts| return layer_split.deviceForLayerFromCounts(counts, layer_idx),
+            .weights => return null,
+        }
+    }
+
+    fn recordLayerTensor(layer_idx: u32, tensor: *ggml.ggml_tensor_struct) void {
+        std.Io.Threaded.mutexLock(&global_mutex);
+        defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+        if (global_contexts) |*contexts| {
+            const gpa = contexts.allocator;
+            const gop = contexts.layer_tensors.getOrPut(layer_idx) catch return;
+            if (!gop.found_existing) {
+                gop.value_ptr.* = std.ArrayList(*ggml.ggml_tensor_struct).initCapacity(gpa, 0) catch return;
+            }
+            gop.value_ptr.append(gpa, tensor) catch return;
+        }
+    }
+
+    fn noteKvTensorAllocated(device_idx: usize, tensor_bytes: u64) void {
+        std.Io.Threaded.mutexLock(&global_mutex);
+        defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+        if (global_contexts) |*contexts| {
+            if (contexts.kv_bytes_per_layer == 0) return;
+            if (device_idx >= contexts.kv_future_bytes.len) return;
+            contexts.kv_future_bytes[device_idx] = contexts.kv_future_bytes[device_idx] -| tensor_bytes;
+        }
+    }
+
+    fn shouldSwitchLayerForHeadroom(allocator: std.mem.Allocator, device_idx: usize, next_alloc_bytes: u64) bool {
+        _ = allocator;
+
+        if (!instance.isInitialized()) return false;
+
+        var free: u64 = 0;
+        var total: u64 = 0;
+        getDeviceMemory(device_idx, &free, &total);
+
+        const reserve_mib: u64 = env.getU64(env.Vars.LAYER_AUTO_SPLIT_RESERVE_MIB, 1024);
+        const reserve_bytes: u64 = reserve_mib * 1024 * 1024;
+
+        var kv_future: u64 = 0;
+        std.Io.Threaded.mutexLock(&global_mutex);
+        if (global_contexts) |*contexts| {
+            // Best-effort: destroying deferred buffers improves budget accuracy.
+            if (contexts.contexts.get(device_idx)) |ctx_ptr| {
+                ctx_ptr.flushDeferredDestroys();
+            }
+
+            if (device_idx < contexts.kv_future_bytes.len) {
+                kv_future = contexts.kv_future_bytes[device_idx];
+            }
+        }
+        std.Io.Threaded.mutexUnlock(&global_mutex);
+
+        const headroom: u64 = reserve_bytes + kv_future;
+        return free < (next_alloc_bytes + headroom);
+    }
+
+    fn setLayerDeviceLocked(contexts: *GlobalContexts, layer_idx: u32, device_idx: usize) void {
+        setLayerDeviceLockedGlobal(contexts, layer_idx, device_idx);
+    }
+
+    fn getOrAssignAutoLayerDevice(allocator: std.mem.Allocator, layer_idx: u32) ?usize {
+        // Two-phase lock to avoid doing allocations / Vulkan queries under the mutex.
+        std.Io.Threaded.mutexLock(&global_mutex);
+        const existing = if (global_contexts) |*contexts| contexts.layer_device.get(layer_idx) else null;
+        std.Io.Threaded.mutexUnlock(&global_mutex);
+        if (existing) |idx| return idx;
+
+        if (!instance.isInitialized()) return null;
+        const n_devices = instance.getDeviceCount();
+        if (n_devices > 1 and env.getString(env.LAYER_SPLIT) == null) {
+            if (getOrComputeAutoSplitPlan(allocator, n_devices)) |ranges| {
+                if (deviceForLayerFromRanges(ranges, layer_idx)) |auto_idx| {
+                    std.Io.Threaded.mutexLock(&global_mutex);
+                    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+                    if (global_contexts) |*contexts| {
+                        if (contexts.layer_device.get(layer_idx)) |idx| return idx;
+                        setLayerDeviceLocked(contexts, layer_idx, auto_idx);
+                        return auto_idx;
+                    }
+                    return auto_idx;
+                }
+            }
+        }
+
+        const preferred = pickPreferredDeviceIdxAvoiding(allocator) orelse 0;
+
+        std.Io.Threaded.mutexLock(&global_mutex);
+        defer std.Io.Threaded.mutexUnlock(&global_mutex);
+        if (global_contexts) |*contexts| {
+            if (contexts.layer_device.get(layer_idx)) |idx| return idx;
+            setLayerDeviceLocked(contexts, layer_idx, preferred);
+            return preferred;
+        }
+        return null;
+    }
+
+    fn setAutoLayerDevice(layer_idx: u32, device_idx: usize) void {
+        std.Io.Threaded.mutexLock(&global_mutex);
+        defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+        if (global_contexts) |*contexts| {
+            setLayerDeviceLocked(contexts, layer_idx, device_idx);
+        }
+    }
+
+    fn setAutoLayerDeviceRangeFrom(layer_idx: u32, device_idx: usize) void {
+        if (!autoLayerSplitEnabled()) {
+            setAutoLayerDevice(layer_idx, device_idx);
+            return;
+        }
+        if (parseAutoSplitPolicy() != .fit) {
+            // Proportional planners manage split ranges globally; do not cascade tail changes.
+            setAutoLayerDevice(layer_idx, device_idx);
+            return;
+        }
+        if (!instance.isInitialized()) {
+            setAutoLayerDevice(layer_idx, device_idx);
+            return;
+        }
+        if (env.getString(env.LAYER_SPLIT) != null) {
+            // Explicit split spec present: do not override ranges.
+            setAutoLayerDevice(layer_idx, device_idx);
+            return;
+        }
+
+        const n_devices = instance.getDeviceCount();
+        if (n_devices < 2) {
+            setAutoLayerDevice(layer_idx, device_idx);
+            return;
+        }
+
+        std.Io.Threaded.mutexLock(&global_mutex);
+        defer std.Io.Threaded.mutexUnlock(&global_mutex);
+        if (global_contexts) |*contexts| {
+            const n_layers = contexts.model_n_layers orelse return;
+            setAutoLayerDeviceRangeFromLocked(contexts, layer_idx, device_idx, n_layers, n_devices);
+        }
+    }
+
+    fn migrateLayerToDevice(self: *BufferContext, layer_idx: u32, from_device_idx: usize, to_device_idx: usize) bool {
+        if (from_device_idx == to_device_idx) return true;
+
+        // Snapshot the list of tensors allocated for this layer so far.
+        var snapshot = std.ArrayList(*ggml.ggml_tensor_struct).initCapacity(self.allocator, 0) catch return false;
+        defer snapshot.deinit(self.allocator);
+
+        std.Io.Threaded.mutexLock(&global_mutex);
+        const got_list = if (global_contexts) |*contexts| contexts.layer_tensors.get(layer_idx) else null;
+        if (got_list) |list| {
+            snapshot.appendSlice(self.allocator, list.items) catch {
+                std.Io.Threaded.mutexUnlock(&global_mutex);
+                return false;
+            };
+            std.Io.Threaded.mutexUnlock(&global_mutex);
+        } else {
+            std.Io.Threaded.mutexUnlock(&global_mutex);
+            // Nothing recorded yet; still update assignment so future allocations land on the new device.
+            setAutoLayerDevice(layer_idx, to_device_idx);
+            return true;
+        }
+
+        const from_ctx = getContextByDeviceIdx(from_device_idx) orelse return false;
+        _ = ensureGlobalContextForDevice(self.allocator, to_device_idx) orelse return false;
+
+        // Transactional-ish best-effort migration:
+        // - Ensure tensor contents exist on the destination device (host-staged copy if needed)
+        // - Only then free the old device allocation
+        //
+        // If any individual tensor can't be migrated, we leave it on the source device; the
+        // multi-device scheduler can still migrate it later at execution time.
+        for (snapshot.items) |t| {
+            ensureTensorOnDevice(self.allocator, t, to_device_idx) catch continue;
+            from_ctx.freeTensorBuffer(t);
+        }
+
+        setAutoLayerDevice(layer_idx, to_device_idx);
+        return true;
+    }
+
+    /// Allocate a new VkBuffer for a tensor.
+    ///
+    /// If GGML_VK_LAYER_SPLIT is set to an explicit per-device layer-count list,
+    /// tensors with llama.cpp-style names like "blk.<n>.…" will be allocated on
+    /// the device owning that layer index.
+    pub fn allocateForTensor(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) !*buffer.VkBuffer {
+        // Idempotency: if already allocated (including via a view chain), reuse.
+        if (self.getTensorBuffer(tensor)) |buf| {
+            if (tensor.buffer == null) {
+                tensor.buffer = &global_backend_buffer_tag;
+            }
+            return buf;
+        }
+
+        // ggml views alias their source storage. Allocate only the source tensor.
+        if (tensor.view_src) |src| {
+            // Ensure the tensor is marked as having a backend buffer so the Vulkan
+            // graph compute path doesn't skip it.
+            if (tensor.buffer == null) {
+                tensor.buffer = &global_backend_buffer_tag;
+            }
+            return try self.allocateForTensor(src);
+        }
+
+        const name = tensorNameSlice(tensor);
+        const layer_idx = layer_split.parseLayerIndexFromTensorName(name);
+
+        // 1) Explicit split (counts) if provided.
+        if (self.explicitSplitDeviceIdx(tensor)) |target_idx| {
+            if (target_idx == self.device.idx) {
+                const buf = try self.allocateForTensorImpl(tensor);
+                if (layer_idx) |li| recordLayerTensor(li, tensor);
+                return buf;
+            }
+
+            const target_ctx = ensureGlobalContextForDevice(self.allocator, target_idx) orelse blk: {
+                // If the split-assigned device can't even initialize, treat it as unavailable
+                // and fall back to the next-best visible device.
+                const li = layer_idx orelse return BufferContextError.AllocationFailed;
+                const fallback_idx = pickBestFallbackDeviceIdx(self.allocator, target_idx) orelse return BufferContextError.AllocationFailed;
+                std.log.warn(
+                    "vk layer placement: device {} could not be initialized for tensor '{s}' (layer {}); falling back to device {}",
+                    .{ target_idx, name, li, fallback_idx },
+                );
+                setAutoLayerDevice(li, fallback_idx);
+                _ = migrateLayerToDevice(self, li, target_idx, fallback_idx);
+                break :blk (ensureGlobalContextForDevice(self.allocator, fallback_idx) orelse return BufferContextError.AllocationFailed);
+            };
+            const buf = target_ctx.allocateForTensorImpl(tensor) catch |err| {
+                if (err != BufferContextError.AllocationFailed) return err;
+
+                // Soft-fallback: if the split-assigned device can't allocate this layer
+                // tensor (most commonly VRAM pressure), pick the next-best visible device
+                // and override placement for this repeating layer index.
+                const li = layer_idx orelse return BufferContextError.AllocationFailed;
+                const fallback_idx = pickBestFallbackDeviceIdx(self.allocator, target_idx) orelse return BufferContextError.AllocationFailed;
+
+                std.log.warn(
+                    "vk layer placement: device {} failed to allocate tensor '{s}' (layer {}); falling back to device {}",
+                    .{ target_idx, name, li, fallback_idx },
+                );
+
+                // Override prediction + future allocations for this layer.
+                setAutoLayerDevice(li, fallback_idx);
+
+                // Best-effort: migrate any already-allocated tensors for this layer off
+                // the failing device (reduces future cross-device migrations).
+                _ = migrateLayerToDevice(self, li, target_idx, fallback_idx);
+
+                const fallback_ctx = ensureGlobalContextForDevice(self.allocator, fallback_idx) orelse return BufferContextError.AllocationFailed;
+                return try fallback_ctx.allocateForTensorImpl(tensor);
+            };
+            if (buf.device) |dev| {
+                warnOnceIfNonActiveAllocation(dev.idx, name);
+            } else {
+                warnOnceIfNonActiveAllocation(target_idx, name);
+            }
+            if (layer_idx) |li| recordLayerTensor(li, tensor);
+            return buf;
+        }
+
+        // 2) Default: fit-first by VRAM, layer-granularity.
+        if (layer_idx) |li| {
+            const preferred_idx = getOrAssignAutoLayerDevice(self.allocator, li) orelse self.device.idx;
+
+            var cur_idx = preferred_idx;
+            while (true) {
+                const cur_ctx = blk: {
+                    if (cur_idx == self.device.idx) break :blk self;
+                    if (ensureGlobalContextForDevice(self.allocator, cur_idx)) |ctx| break :blk ctx;
+
+                    // Device couldn't be initialized; try the next-best device and pin
+                    // this repeating layer to it to avoid repeated failures.
+                    const next_idx =
+                        pickNextDeviceIdxAvoiding(self.allocator, cur_idx) orelse
+                        pickNextDeviceIdx(self.allocator, cur_idx) orelse
+                        return BufferContextError.AllocationFailed;
+                    setAutoLayerDeviceRangeFrom(li, next_idx);
+                    cur_idx = next_idx;
+                    continue;
+                };
+
+                if (cur_idx != self.device.idx) {
+                    warnOnceIfNonActiveAllocation(cur_idx, name);
+                }
+
+                // Preemptive headroom check: when auto-placing weights, avoid dipping below
+                // (reserve + expected KV bytes) on a device. This helps prevent "weights fit,
+                // KV cache OOM" scenarios and avoids falling back into non-device-local memory.
+                if (tensor.data != null) {
+                    const raw: u64 = @as(u64, @intCast(tensor.nbytes()));
+                    if (raw == 0) return BufferContextError.InvalidTensor;
+                    const alloc_size: u64 = std.mem.alignForward(u64, raw, 16);
+                    if (shouldSwitchLayerForHeadroom(self.allocator, cur_idx, alloc_size)) {
+                        const next_idx =
+                            pickNextDeviceIdxAvoiding(self.allocator, cur_idx) orelse
+                            pickNextDeviceIdx(self.allocator, cur_idx) orelse
+                            return BufferContextError.AllocationFailed;
+
+                        noteAutoLayerAvoidDevice(self.allocator, cur_idx);
+                        setAutoLayerDeviceRangeFrom(li, next_idx);
+                        _ = migrateLayerToDevice(self, li, cur_idx, next_idx);
+                        cur_idx = next_idx;
+                        continue;
+                    }
+                }
+
+                const buf2 = cur_ctx.allocateForTensorImpl(tensor) catch |err| {
+                    if (err != BufferContextError.AllocationFailed) return err;
+
+                    const next_idx =
+                        pickNextDeviceIdxAvoiding(self.allocator, cur_idx) orelse
+                        pickNextDeviceIdx(self.allocator, cur_idx) orelse
+                        return BufferContextError.AllocationFailed;
+
+                    setAutoLayerDeviceRangeFrom(li, next_idx);
+                    // Migrate already-allocated tensors for this layer, then retry on next device.
+                    if (!migrateLayerToDevice(self, li, cur_idx, next_idx)) {
+                        return BufferContextError.AllocationFailed;
+                    }
+                    cur_idx = next_idx;
+                    continue;
+                };
+
+                // If we landed in system memory on a discrete GPU, prefer moving the entire
+                // layer to another visible device (when available) instead of continuing
+                // with a PCIe-hosted allocation that is typically extremely slow.
+                //
+                // This is intentionally *only* for auto placement (no explicit split spec).
+                // Explicit layer splits are treated as user intent and are not overridden.
+                if (!cur_ctx.device.uma and buf2.isHostVisible() and !buf2.isDeviceLocal()) {
+                    if (pickNextDeviceIdxAvoiding(self.allocator, cur_idx)) |next_idx| {
+                        // This allocation likely landed in system memory. That's usually an
+                        // extremely slow path on discrete GPUs, so treat it as a signal that
+                        // this device is "effectively out of VRAM" for new layer weights.
+                        noteAutoLayerAvoidDevice(self.allocator, cur_idx);
+
+                        if (env.getString("GGML_VK_TRACE_LAYER_PLACEMENT") != null) {
+                            std.log.info(
+                                "vk layer placement: moving repeating layer {} tensor '{s}' from device {} -> device {} due to non-device-local allocation",
+                                .{ li, name, cur_idx, next_idx },
+                            );
+                        }
+
+                        // Undo this allocation and shift the layer to the next device.
+                        cur_ctx.freeTensorBuffer(tensor);
+                        setAutoLayerDeviceRangeFrom(li, next_idx);
+                        _ = migrateLayerToDevice(self, li, cur_idx, next_idx);
+                        cur_idx = next_idx;
+                        continue;
+                    }
+                }
+
+                recordLayerTensor(li, tensor);
+                if (isKvTensorName(name)) {
+                    noteKvTensorAllocated(cur_idx, buf2.size);
+                }
+                return buf2;
+            }
+        }
+
+        // 3) Non-layer tensors: allocate on current context.
+        return self.allocateForTensorImpl(tensor);
+    }
+
+    /// Allocate buffer and copy tensor data to it
+    pub fn allocateAndUpload(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) !*buffer.VkBuffer {
+        const buf = try self.allocateForTensor(tensor);
+
+        // Upload initial contents when provided.
+        // Note: we intentionally use ggml's `nbytes()` here (not `calculateTensorSize`)
+        // because allocation size may include padding/alignment that doesn't exist
+        // in the host-provided backing memory.
+        if (tensor.data != null) {
+            const size: u64 = @as(u64, @intCast(tensor.nbytes()));
+            if (size != 0) {
+                // Compute the base offset using the owning context. This matters if the
+                // tensor was allocated on a different device (e.g. layer splits).
+                var base_ctx: *BufferContext = self;
+                if (buf.device) |dev| {
+                    if (dev.idx != self.device.idx) {
+                        if (getContextByDeviceIdx(dev.idx)) |ctx| base_ctx = ctx;
+                    }
+                }
+                const base: u64 = base_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs));
+                const src_ptr: [*]const u8 = @ptrCast(tensor.data.?);
+
+                // Debug trace for token upload
+                if (tensor.type_ == .I32 and size == 4 and env.getString("GGML_TRACE_UPLOAD") != null) {
+                    const val: *const i32 = @ptrCast(@alignCast(src_ptr));
+                    std.debug.print("[UPLOAD] I32 tensor: buf={x} base={} size={} value={} host_visible={} tensor_ptr={x}\n", .{
+                        @intFromEnum(buf.buffer), base, size, val.*, buf.isHostVisible(), @intFromPtr(tensor),
+                    });
+                }
+
+                buffer.bufferWrite(buf, base, src_ptr, size) catch return BufferContextError.AllocationFailed;
+                if (buf.device) |dev| {
+                    recordTensorOwnerGlobal(tensor, dev.idx);
+                    if (BufferContext.isCacheableHostUpload(tensor)) {
+                        if (getContextByDeviceIdx(dev.idx)) |owner_ctx| {
+                            owner_ctx.markParamUploaded(tensor);
+                        } else {
+                            self.markParamUploaded(tensor);
+                        }
+                    }
+                } else {
+                    recordTensorOwnerGlobal(tensor, self.device.idx);
+                    if (BufferContext.isCacheableHostUpload(tensor)) {
+                        self.markParamUploaded(tensor);
+                    }
+                }
+            }
+        }
+
+        return buf;
+    }
+
+    /// Free buffer associated with a tensor
+    pub fn freeTensorBuffer(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) void {
+        const base = tensorBase(tensor);
+        if (self.buffers.fetchRemove(base)) |entry| {
+            const buf = entry.value;
+            self.total_allocated -= buf.size;
+            buffer.destroyBuffer(self.allocator, buf);
+        }
+        _ = self.offsets.remove(base);
+        self.clearParamUploaded(base);
+    }
+
+    /// Remove a tensor's buffer mapping but defer the VkBuffer destruction until after
+    /// the backend synchronizes (queue idle / fence wait).
+    ///
+    /// This is required for short-lived "scratch" tensors used during graph execution:
+    /// command buffers are often recorded long before they are submitted, so immediate
+    /// buffer destruction can turn into a use-after-free on the GPU.
+    pub fn deferFreeTensorBuffer(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) void {
+        const base = tensorBase(tensor);
+        if (self.buffers.fetchRemove(base)) |entry| {
+            const buf = entry.value;
+            self.total_allocated -= buf.size;
+            self.deferred_destroy.append(self.allocator, buf) catch {
+                // If we can't queue the destroy, fall back to immediate destroy to avoid leaks.
+                buffer.destroyBuffer(self.allocator, buf);
+            };
+        }
+        _ = self.offsets.remove(base);
+        self.clearParamUploaded(base);
+    }
+
+    pub fn flushDeferredDestroys(self: *BufferContext) void {
+        for (self.deferred_destroy.items) |buf| {
+            buffer.destroyBuffer(self.allocator, buf);
+        }
+        self.deferred_destroy.clearRetainingCapacity();
+    }
+
+    /// Calculate total size needed for a tensor (including padding)
+    fn calculateTensorSize(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) u64 {
+        _ = self;
+
+        // Get element size based on type
+        const type_size: u64 = switch (tensor.type_) {
+            .F32 => 4,
+            .F16 => 2,
+            .Q4_0, .Q4_1 => 18, // Block size for quantized types
+            .Q5_0, .Q5_1 => 22,
+            .Q8_0, .Q8_1 => 34,
+            .I8 => 1,
+            .I16 => 2,
+            .I32 => 4,
+            else => 4, // Default to f32 size
+        };
+
+        // Calculate total elements
+        const ne0: u64 = @intCast(tensor.dims[0]);
+        const ne1: u64 = @intCast(tensor.dims[1]);
+        const ne2: u64 = @intCast(tensor.dims[2]);
+        const ne3: u64 = @intCast(tensor.dims[3]);
+
+        const total_elements = ne0 * ne1 * ne2 * ne3;
+
+        // For quantized types, adjust for block structure
+        const size = switch (tensor.type_) {
+            .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q8_0, .Q8_1 => blk: {
+                const block_size: u64 = 32; // QK in vendor code
+                const num_blocks = (total_elements + block_size - 1) / block_size;
+                break :blk num_blocks * type_size;
+            },
+            else => total_elements * type_size,
+        };
+
+        // Align to 16 bytes for GPU access
+        return std.mem.alignForward(u64, size, 16);
+    }
+
+    /// Check if tensor has an allocated buffer
+    pub fn hasTensorBuffer(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) bool {
+        const base = tensorBase(tensor);
+        return self.buffers.contains(base);
+    }
+
+    /// Get statistics about allocated buffers
+    pub fn getStats(self: *BufferContext) struct {
+        buffer_count: usize,
+        total_allocated: u64,
+    } {
+        return .{
+            .buffer_count = self.buffers.count(),
+            .total_allocated = self.total_allocated,
+        };
+    }
+};
+
+// Global buffer context instance (initialized when backend is initialized)
+const GlobalContexts = struct {
+    allocator: std.mem.Allocator,
+    contexts: std.AutoHashMap(usize, *BufferContext),
+    active_device_idx: ?usize = null,
+
+    // Tensor ownership for multi-device execution.
+    // Key: tensor pointer
+    // Value: device idx considered authoritative for contents.
+    tensor_owner: std.AutoHashMap(*ggml.ggml_tensor_struct, usize),
+
+    // Total repeating layer count for the currently-loading model, if known.
+    // This enables weight-based layer splits.
+    model_n_layers: ?u32 = null,
+
+    // Expected KV cache bytes (K+V) per repeating layer, used for autosplit headroom.
+    kv_bytes_per_layer: u64 = 0,
+    // Per-device "future KV" reservation budget. This is adjusted when layers are
+    // assigned/migrated and decremented as KV tensors are actually allocated.
+    kv_future_bytes: [instance.GGML_VK_MAX_DEVICES]u64 = [_]u64{0} ** instance.GGML_VK_MAX_DEVICES,
+
+    // Layer placement state (model-load time).
+    // Key: repeating layer index (0-based)
+    // Value: device idx chosen for that layer.
+    layer_device: std.AutoHashMap(u32, usize),
+    // Key: repeating layer index
+    // Value: tensors already allocated for this layer (used for best-effort migration).
+    layer_tensors: std.AutoHashMap(u32, std.ArrayList(*ggml.ggml_tensor_struct)),
+
+    // Cached per-device benchmark ordering (fastest-first).
+    // Populated on demand when GGML_VK_LAYER_AUTO_ORDER=bench (or default).
+    bench_order: std.ArrayList(usize),
+    bench_order_ready: bool = false,
+    // Raw score used for ranking (higher is better). This may be matmul-based or bandwidth-derived.
+    bench_score_ns: std.AutoHashMap(usize, u64),
+
+    // One-time logging / warnings.
+    bench_logged: bool = false,
+    non_active_alloc_warned: bool = false,
+    // Once we observe a discrete device spilling allocations into non-device-local memory
+    // (typically system RAM), avoid assigning new auto-placed layers to that device.
+    auto_layer_avoid: [instance.GGML_VK_MAX_DEVICES]bool = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
+    auto_layer_avoid_logged: [instance.GGML_VK_MAX_DEVICES]bool = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
+    // If a device fails to initialize (device creation / queues / etc.), exclude it from
+    // layer placement and split planning to avoid repeated allocation failures.
+    device_disabled: [instance.GGML_VK_MAX_DEVICES]bool = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
+    device_disabled_logged: [instance.GGML_VK_MAX_DEVICES]bool = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
+
+    // Multi-device execution stats (best-effort observability).
+    // These are reset per run when requested by the scheduler.
+    md_migration_count: u64 = 0,
+    md_migration_bytes: u64 = 0,
+    md_migration_time_ns: u64 = 0,
+    md_compute_submit_count: std.AutoHashMap(usize, u64),
+    md_transfer_submit_count: std.AutoHashMap(usize, u64),
+    md_transfer_bytes: std.AutoHashMap(usize, u64),
+
+    // Cached weights-based layer split plan.
+    weights_split_spec: ?[]const u8 = null,
+    weights_split_n_devices: usize = 0,
+    weights_split_plan: ?layer_split.LayerSplitPlan = null,
+
+    // Cached automatic (VRAM-derived) layer split plan when GGML_VK_LAYER_SPLIT is not set.
+    auto_split_n_devices: usize = 0,
+    auto_split_plan: ?layer_split.LayerSplitPlan = null,
+    auto_split_logged: bool = false,
+    auto_split_revision: u32 = 0,
+
+    fn init(allocator: std.mem.Allocator) GlobalContexts {
+        return .{
+            .allocator = allocator,
+            .contexts = std.AutoHashMap(usize, *BufferContext).init(allocator),
+            .active_device_idx = null,
+            .tensor_owner = std.AutoHashMap(*ggml.ggml_tensor_struct, usize).init(allocator),
+            .model_n_layers = null,
+            .kv_bytes_per_layer = 0,
+            .kv_future_bytes = [_]u64{0} ** instance.GGML_VK_MAX_DEVICES,
+            .layer_device = std.AutoHashMap(u32, usize).init(allocator),
+            .layer_tensors = std.AutoHashMap(u32, std.ArrayList(*ggml.ggml_tensor_struct)).init(allocator),
+            .bench_order = .empty,
+            .bench_order_ready = false,
+            .bench_score_ns = std.AutoHashMap(usize, u64).init(allocator),
+            .bench_logged = false,
+            .non_active_alloc_warned = false,
+            .auto_layer_avoid = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
+            .auto_layer_avoid_logged = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
+            .device_disabled = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
+            .device_disabled_logged = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
+            .md_migration_count = 0,
+            .md_migration_bytes = 0,
+            .md_migration_time_ns = 0,
+            .md_compute_submit_count = std.AutoHashMap(usize, u64).init(allocator),
+            .md_transfer_submit_count = std.AutoHashMap(usize, u64).init(allocator),
+            .md_transfer_bytes = std.AutoHashMap(usize, u64).init(allocator),
+            .weights_split_spec = null,
+            .weights_split_n_devices = 0,
+            .weights_split_plan = null,
+            .auto_split_n_devices = 0,
+            .auto_split_plan = null,
+            .auto_split_logged = false,
+            .auto_split_revision = 0,
+        };
+    }
+
+    fn deinit(self: *GlobalContexts) void {
+        var it = self.contexts.valueIterator();
+        while (it.next()) |ctx_ptr| {
+            ctx_ptr.*.deinit();
+            self.allocator.destroy(ctx_ptr.*);
+        }
+        self.contexts.deinit();
+
+        self.tensor_owner.deinit();
+
+        // Free per-layer tensor lists.
+        var lt_it = self.layer_tensors.valueIterator();
+        while (lt_it.next()) |list| {
+            list.deinit(self.allocator);
+        }
+        self.layer_tensors.deinit();
+        self.layer_device.deinit();
+
+        self.bench_order.deinit(self.allocator);
+        self.bench_score_ns.deinit();
+        self.bench_order_ready = false;
+        self.bench_logged = false;
+        self.non_active_alloc_warned = false;
+        self.auto_layer_avoid = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
+        self.auto_layer_avoid_logged = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
+        self.device_disabled = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
+        self.device_disabled_logged = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
+
+        self.md_compute_submit_count.deinit();
+        self.md_transfer_submit_count.deinit();
+        self.md_transfer_bytes.deinit();
+        self.md_migration_count = 0;
+        self.md_migration_bytes = 0;
+        self.md_migration_time_ns = 0;
+
+        if (self.weights_split_plan) |*plan| {
+            plan.deinit(self.allocator);
+        }
+        self.weights_split_plan = null;
+        self.weights_split_spec = null;
+        self.weights_split_n_devices = 0;
+
+        if (self.auto_split_plan) |*plan| {
+            plan.deinit(self.allocator);
+        }
+        self.auto_split_plan = null;
+        self.auto_split_n_devices = 0;
+        self.auto_split_logged = false;
+        self.auto_split_revision = 0;
+        self.model_n_layers = null;
+
+        self.active_device_idx = null;
+    }
+};
+
+fn resetMultiDeviceStatsGlobal(contexts: *GlobalContexts) void {
+    contexts.md_migration_count = 0;
+    contexts.md_migration_bytes = 0;
+    contexts.md_migration_time_ns = 0;
+    contexts.md_compute_submit_count.clearRetainingCapacity();
+    contexts.md_transfer_submit_count.clearRetainingCapacity();
+    contexts.md_transfer_bytes.clearRetainingCapacity();
+}
+
+pub fn resetMultiDeviceStats() void {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        resetMultiDeviceStatsGlobal(contexts);
+    }
+}
+
+fn recordMigrationStats(bytes: u64, elapsed_ns: u64) void {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        contexts.md_migration_count += 1;
+        contexts.md_migration_bytes += bytes;
+        contexts.md_migration_time_ns += elapsed_ns;
+    }
+}
+
+pub fn recordComputeSubmit(device_idx: usize) void {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        const gop = contexts.md_compute_submit_count.getOrPut(device_idx) catch return;
+        if (!gop.found_existing) gop.value_ptr.* = 0;
+        gop.value_ptr.* += 1;
+    }
+}
+
+pub fn recordTransferSubmit(device_idx: usize, bytes: u64) void {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        const gop_submits = contexts.md_transfer_submit_count.getOrPut(device_idx) catch return;
+        if (!gop_submits.found_existing) gop_submits.value_ptr.* = 0;
+        gop_submits.value_ptr.* += 1;
+
+        const gop_bytes = contexts.md_transfer_bytes.getOrPut(device_idx) catch return;
+        if (!gop_bytes.found_existing) gop_bytes.value_ptr.* = 0;
+        gop_bytes.value_ptr.* += bytes;
+    }
+}
+
+pub fn recordTransferBytes(device_idx: usize, bytes: u64) void {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        const gop_bytes = contexts.md_transfer_bytes.getOrPut(device_idx) catch return;
+        if (!gop_bytes.found_existing) gop_bytes.value_ptr.* = 0;
+        gop_bytes.value_ptr.* += bytes;
+    }
+}
+
+pub fn recordTransferSubmitOnly(device_idx: usize) void {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        const gop_submits = contexts.md_transfer_submit_count.getOrPut(device_idx) catch return;
+        if (!gop_submits.found_existing) gop_submits.value_ptr.* = 0;
+        gop_submits.value_ptr.* += 1;
+    }
+}
+
+pub fn logMultiDeviceStatsIfEnabled() void {
+    // Default-on for tests (so `zig build test-e2e` shows this), opt-in for normal runs.
+    // Opt-out supported via `GGML_VK_MULTI_DEVICE_STATS=0`.
+    const default_enabled = builtin.is_test;
+    if (!env.getBoolValue("GGML_VK_MULTI_DEVICE_STATS", default_enabled)) return;
+
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    const contexts = global_contexts orelse return;
+
+    const bytes = contexts.md_migration_bytes;
+    const time_ns = contexts.md_migration_time_ns;
+
+    const mib: f64 = @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0);
+    const ms: f64 = @as(f64, @floatFromInt(time_ns)) / 1_000_000.0;
+    const gib_s: f64 = if (time_ns == 0)
+        0
+    else
+        (@as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0 * 1024.0)) / (@as(f64, @floatFromInt(time_ns)) / 1_000_000_000.0);
+
+    // NOTE: The repo's simple test runner clamps log output to `warn`.
+    // Emit at warn level so `zig build test-e2e` shows this without changing global log config.
+    std.log.warn(
+        "vk multi-device: migrations={} bytes={} ({d:.2} MiB) time_ns={} ({d:.2} ms) approx={d:.2} GiB/s",
+        .{ contexts.md_migration_count, bytes, mib, time_ns, ms, gib_s },
+    );
+
+    // For clarity, report all visible devices (including those with 0 submits).
+    const visible_count: usize = if (instance.isInitialized()) instance.getDeviceCount() else 0;
+    if (visible_count == 0) return;
+
+    for (0..visible_count) |dev_idx| {
+        var dev_name: []const u8 = "<unknown>";
+        var dev_tag: []const u8 = "";
+        var tag_buf: [128]u8 = undefined;
+        if (device_mod.getDevice(dev_idx)) |dev| {
+            dev_name = std.mem.sliceTo(&dev.properties.device_name, 0);
+            dev_tag = dev.formatIdentityTag(&tag_buf);
+        }
+
+        const submits: u64 = contexts.md_compute_submit_count.get(dev_idx) orelse 0;
+        const xfer_submits: u64 = contexts.md_transfer_submit_count.get(dev_idx) orelse 0;
+        const xfer_bytes: u64 = contexts.md_transfer_bytes.get(dev_idx) orelse 0;
+        const xfer_mib: f64 = @as(f64, @floatFromInt(xfer_bytes)) / (1024.0 * 1024.0);
+        std.log.warn(
+            "vk multi-device: device_idx={} device=\"{s}\" ({s}) compute_submits={} transfer_submits={} transfer={d:.2} MiB",
+            .{ dev_idx, dev_name, dev_tag, submits, xfer_submits, xfer_mib },
+        );
+    }
+}
+
+fn recordTensorOwnerGlobal(tensor: *ggml.ggml_tensor_struct, device_idx: usize) void {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        const base = tensorBaseGlobal(tensor);
+        contexts.tensor_owner.put(base, device_idx) catch {};
+    }
+}
+
+/// Mark `tensor`'s authoritative device.
+///
+/// Multi-device execution uses this as a best-effort "last-writer" hint when a
+/// tensor may exist on multiple devices.
+pub fn setTensorOwner(tensor: *ggml.ggml_tensor_struct, device_idx: usize) void {
+    recordTensorOwnerGlobal(tensor, device_idx);
+}
+
+fn clearLayerPlacementState(contexts: *GlobalContexts) void {
+    contexts.layer_device.clearRetainingCapacity();
+    contexts.auto_layer_avoid = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
+    contexts.auto_layer_avoid_logged = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
+    contexts.device_disabled = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
+    contexts.device_disabled_logged = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
+    contexts.auto_split_logged = false;
+    contexts.auto_split_revision = 0;
+    contexts.kv_future_bytes = [_]u64{0} ** instance.GGML_VK_MAX_DEVICES;
+
+    var lt_it = contexts.layer_tensors.valueIterator();
+    while (lt_it.next()) |list| {
+        list.deinit(contexts.allocator);
+    }
+    contexts.layer_tensors.clearRetainingCapacity();
+}
+
+fn invalidateWeightsSplitCache(contexts: *GlobalContexts) void {
+    if (contexts.weights_split_plan) |*plan| {
+        plan.deinit(contexts.allocator);
+    }
+    contexts.weights_split_plan = null;
+    contexts.weights_split_spec = null;
+    contexts.weights_split_n_devices = 0;
+
+    if (contexts.auto_split_plan) |*plan| {
+        plan.deinit(contexts.allocator);
+    }
+    contexts.auto_split_plan = null;
+    contexts.auto_split_n_devices = 0;
+}
+
+/// Inform the Vulkan layer-placement logic of the model's repeating layer count.
+///
+/// This is optional, but required for weight-based `GGML_VK_LAYER_SPLIT` specs.
+/// Call this once near the start of model load (before allocating layer tensors).
+pub fn setModelLayerCount(n_layers: u32) void {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        if (contexts.model_n_layers != null and contexts.model_n_layers.? == n_layers) return;
+        contexts.model_n_layers = n_layers;
+        invalidateWeightsSplitCache(contexts);
+        clearLayerPlacementState(contexts);
+    }
+}
+
+/// Provide an expected KV cache size (K+V) per repeating layer for autosplit headroom.
+///
+/// This is optional. When set, multi-GPU auto placement will keep additional device-local
+/// headroom for KV cache allocations that occur later during initialization.
+pub fn setExpectedKvBytesPerLayer(bytes: u64) void {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        contexts.kv_bytes_per_layer = bytes;
+        contexts.kv_future_bytes = [_]u64{0} ** instance.GGML_VK_MAX_DEVICES;
+
+        // If layers were already assigned (rare), reconstruct the reservation budget.
+        var it = contexts.layer_device.valueIterator();
+        while (it.next()) |dev_idx_ptr| {
+            const dev_idx = dev_idx_ptr.*;
+            if (dev_idx >= contexts.kv_future_bytes.len) continue;
+            contexts.kv_future_bytes[dev_idx] +|= bytes;
+        }
+    }
+}
+
+fn deviceForLayerFromRanges(ranges: []const layer_split.LayerSplitRange, layer_idx: u32) ?usize {
+    for (ranges) |r| {
+        if (layer_idx >= r.layer_start and layer_idx < r.layer_end) return r.device_idx;
+    }
+    return null;
+}
+
+fn getOrComputeWeightsSplitPlan(
+    allocator: std.mem.Allocator,
+    spec: []const u8,
+    n_devices: usize,
+) ?[]const layer_split.LayerSplitRange {
+    // Fast path: cached.
+    std.Io.Threaded.mutexLock(&global_mutex);
+    if (global_contexts) |*contexts| {
+        if (contexts.weights_split_plan) |plan| {
+            if (contexts.weights_split_spec != null and
+                std.mem.eql(u8, contexts.weights_split_spec.?, spec) and
+                contexts.weights_split_n_devices == n_devices)
+            {
+                const ranges = plan.ranges;
+                std.Io.Threaded.mutexUnlock(&global_mutex);
+                return ranges;
+            }
+        }
+    }
+    std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    // Need n_layers to compute a weights plan.
+    const n_layers: u32 = blk: {
+        std.Io.Threaded.mutexLock(&global_mutex);
+        defer std.Io.Threaded.mutexUnlock(&global_mutex);
+        if (global_contexts) |*contexts| {
+            break :blk contexts.model_n_layers orelse return null;
+        }
+        return null;
+    };
+
+    var parsed = layer_split.parseFixedSplitSpec(allocator, spec, n_devices) catch return null;
+    defer parsed.deinit(allocator);
+
+    const weights = switch (parsed) {
+        .weights => |w| w,
+        .counts => return null,
+    };
+
+    var plan = layer_split.planFromWeights(allocator, n_layers, weights) catch return null;
+    errdefer plan.deinit(allocator);
+
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+    if (global_contexts) |*contexts| {
+        invalidateWeightsSplitCache(contexts);
+        contexts.weights_split_spec = spec;
+        contexts.weights_split_n_devices = n_devices;
+        contexts.weights_split_plan = plan;
+        return contexts.weights_split_plan.?.ranges;
+    }
+
+    // No global context to cache into; clean up.
+    plan.deinit(allocator);
+    return null;
+}
+
+fn setLayerDeviceLockedGlobal(contexts: *GlobalContexts, layer_idx: u32, device_idx: usize) void {
+    const old = contexts.layer_device.get(layer_idx);
+    contexts.layer_device.put(layer_idx, device_idx) catch return;
+
+    const per = contexts.kv_bytes_per_layer;
+    if (per == 0) return;
+    if (device_idx >= contexts.kv_future_bytes.len) return;
+
+    if (old) |old_idx| {
+        if (old_idx == device_idx) return;
+        if (old_idx < contexts.kv_future_bytes.len) {
+            contexts.kv_future_bytes[old_idx] = contexts.kv_future_bytes[old_idx] -| per;
+        }
+        contexts.kv_future_bytes[device_idx] +|= per;
+        return;
+    }
+
+    contexts.kv_future_bytes[device_idx] +|= per;
+}
+
+fn rebuildAutoSplitPlanLocked(contexts: *GlobalContexts, n_layers: u32, n_devices: usize) void {
+    if (contexts.auto_split_plan) |*plan| {
+        plan.deinit(contexts.allocator);
+    }
+    contexts.auto_split_plan = null;
+    contexts.auto_split_n_devices = n_devices;
+
+    if (n_layers == 0) return;
+
+    var ranges = std.ArrayList(layer_split.LayerSplitRange).empty;
+    defer ranges.deinit(contexts.allocator);
+
+    var cur: u32 = 0;
+    while (cur < n_layers) {
+        const dev_idx = contexts.layer_device.get(cur) orelse 0;
+        var end: u32 = cur + 1;
+        while (end < n_layers) : (end += 1) {
+            const next_dev = contexts.layer_device.get(end) orelse dev_idx;
+            if (next_dev != dev_idx) break;
+        }
+
+        ranges.append(contexts.allocator, .{
+            .device_idx = dev_idx,
+            .layer_start = cur,
+            .layer_end = end,
+        }) catch return;
+        cur = end;
+    }
+
+    const owned = ranges.toOwnedSlice(contexts.allocator) catch return;
+    contexts.auto_split_plan = .{ .ranges = owned, .n_layers = n_layers };
+}
+
+fn logAutoSplitPlanLocked(contexts: *GlobalContexts, n_layers: u32, n_devices: usize, policy: AutoSplitPolicy) void {
+    const is_first = contexts.auto_split_revision == 1;
+    if (is_first) {
+        std.log.info(
+            "vk layer placement: auto-split enabled ({} layers across {} device(s), policy={s}, rev={})",
+            .{ n_layers, n_devices, @tagName(policy), contexts.auto_split_revision },
+        );
+    } else {
+        std.log.info(
+            "vk layer placement: auto-split updated ({} layers across {} device(s), policy={s}, rev={})",
+            .{ n_layers, n_devices, @tagName(policy), contexts.auto_split_revision },
+        );
+    }
+
+    const plan = contexts.auto_split_plan orelse return;
+    for (plan.ranges) |r| {
+        var free: u64 = 0;
+        var total: u64 = 0;
+        getDeviceMemory(r.device_idx, &free, &total);
+        std.log.info(
+            "  device {}: layers [{}..{}) free_vram={} total_vram={}",
+            .{ r.device_idx, r.layer_start, r.layer_end, free, total },
+        );
+    }
+}
+
+fn setAutoLayerDeviceRangeFromLocked(contexts: *GlobalContexts, layer_start: u32, device_idx: usize, n_layers: u32, n_devices: usize) void {
+    var li: u32 = layer_start;
+    while (li < n_layers) : (li += 1) {
+        setLayerDeviceLockedGlobal(contexts, li, device_idx);
+    }
+    rebuildAutoSplitPlanLocked(contexts, n_layers, n_devices);
+    contexts.auto_split_revision +|= 1;
+    contexts.auto_split_logged = true;
+    logAutoSplitPlanLocked(contexts, n_layers, n_devices, parseAutoSplitPolicy());
+}
+
+fn getOrComputeAutoSplitPlan(
+    allocator: std.mem.Allocator,
+    n_devices: usize,
+) ?[]const layer_split.LayerSplitRange {
+    if (!autoLayerSplitEnabled()) return null;
+    if (n_devices < 2) return null;
+    if (env.getString(env.LAYER_SPLIT) != null) return null;
+
+    const policy = parseAutoSplitPolicy();
+    if (policy == .fit) {
+        // Important: compute preferred device outside the global mutex.
+        // `pickPreferredDeviceIdxAvoiding()` consults global skip masks and will lock.
+        const preferred = pickPreferredDeviceIdxAvoiding(allocator) orelse 0;
+
+        std.Io.Threaded.mutexLock(&global_mutex);
+        defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+        if (global_contexts) |*contexts| {
+            const n_layers = contexts.model_n_layers orelse return null;
+
+            // Seed once per model load, then rely on allocation pressure to move tail ranges.
+            if (contexts.auto_split_plan == null or contexts.auto_split_n_devices != n_devices) {
+                invalidateWeightsSplitCache(contexts);
+                contexts.auto_split_revision = 0;
+                contexts.auto_split_logged = false;
+
+                setAutoLayerDeviceRangeFromLocked(contexts, 0, preferred, n_layers, n_devices);
+                return contexts.auto_split_plan.?.ranges;
+            }
+
+            return contexts.auto_split_plan.?.ranges;
+        }
+
+        return null;
+    }
+
+    // Proportional planner (legacy behavior): compute split ranges based on per-device budgets.
+    // This is still supported for experimentation, but is not the default because UMA devices can
+    // report very large "device-local" budgets and end up taking most layers even when a dGPU fits.
+
+    // Fast path: cached.
+    std.Io.Threaded.mutexLock(&global_mutex);
+    if (global_contexts) |*contexts| {
+        if (contexts.auto_split_plan) |plan| {
+            if (contexts.auto_split_n_devices == n_devices) {
+                const ranges = plan.ranges;
+                std.Io.Threaded.mutexUnlock(&global_mutex);
+                return ranges;
+            }
+        }
+    }
+    std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    // Need n_layers to compute a plan.
+    const n_layers: u32 = blk: {
+        std.Io.Threaded.mutexLock(&global_mutex);
+        defer std.Io.Threaded.mutexUnlock(&global_mutex);
+        if (global_contexts) |*contexts| {
+            break :blk contexts.model_n_layers orelse return null;
+        }
+        return null;
+    };
+
+    // Order determines which device gets the earliest (contiguous) layer range.
+    const order = pickDeviceOrder(allocator) orelse return null;
+    defer allocator.free(order);
+
+    if (policy == .bench) {
+        if (pickDeviceOrderByBench(allocator)) |bench_order| {
+            allocator.free(bench_order);
+        }
+    }
+
+    const weights = allocator.alloc(f64, n_devices) catch return null;
+    defer allocator.free(weights);
+    @memset(weights, 0);
+
+    const avoid_mask = snapshotDeviceSkipMask();
+
+    const reserve_mib: u64 = env.getU64(env.Vars.LAYER_AUTO_SPLIT_RESERVE_MIB, 1024);
+    const reserve_bytes: u64 = reserve_mib * 1024 * 1024;
+    var max_score: u64 = 0;
+    if (policy == .bench) {
+        std.Io.Threaded.mutexLock(&global_mutex);
+        if (global_contexts) |*contexts| {
+            for (0..n_devices) |i| {
+                const s = contexts.bench_score_ns.get(i) orelse 0;
+                if (s > max_score) max_score = s;
+            }
+        }
+        std.Io.Threaded.mutexUnlock(&global_mutex);
+    }
+
+    for (weights, 0..) |*w, i| {
+        if (i < avoid_mask.len and avoid_mask[i]) {
+            w.* = 0;
+            continue;
+        }
+
+        var free: u64 = 0;
+        var total: u64 = 0;
+        getDeviceMemory(i, &free, &total);
+        const usable = if (free > reserve_bytes) free - reserve_bytes else 0;
+        if (usable == 0) {
+            w.* = 0;
+            continue;
+        }
+
+        var factor: f64 = 1.0;
+        if (policy == .bench) {
+            var score: u64 = 0;
+            std.Io.Threaded.mutexLock(&global_mutex);
+            if (global_contexts) |*contexts| {
+                score = contexts.bench_score_ns.get(i) orelse 0;
+            }
+            std.Io.Threaded.mutexUnlock(&global_mutex);
+
+            const ratio: f64 = if (max_score > 0) @as(f64, @floatFromInt(score)) / @as(f64, @floatFromInt(max_score)) else 1.0;
+            factor = 0.25 + 0.75 * ratio;
+        }
+
+        w.* = @as(f64, @floatFromInt(usable)) * factor;
+    }
+
+    var plan = layer_split.planFromWeightsWithOrder(allocator, n_layers, order, weights) catch return null;
+    errdefer plan.deinit(allocator);
+
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+    if (global_contexts) |*contexts| {
+        invalidateWeightsSplitCache(contexts);
+        contexts.auto_split_n_devices = n_devices;
+        contexts.auto_split_plan = plan;
+        contexts.auto_split_revision +|= 1;
+
+        if (!contexts.auto_split_logged) {
+            contexts.auto_split_logged = true;
+            logAutoSplitPlanLocked(contexts, n_layers, n_devices, policy);
+        } else if (env.getBoolValue("GGML_VK_TRACE_LAYER_PLACEMENT", false)) {
+            logAutoSplitPlanLocked(contexts, n_layers, n_devices, policy);
+        }
+
+        return contexts.auto_split_plan.?.ranges;
+    }
+
+    plan.deinit(allocator);
+    return null;
+}
+
+var global_contexts: ?GlobalContexts = null;
+var global_mutex: std.Io.Mutex = .init;
+
+/// Initialize global buffer context
+pub fn initGlobalContext(allocator: std.mem.Allocator, dev: *device_mod.VkDevice) !void {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts == null) {
+        global_contexts = GlobalContexts.init(allocator);
+    }
+
+    var contexts = &global_contexts.?;
+    if (contexts.contexts.contains(dev.idx)) {
+        if (contexts.active_device_idx == null) {
+            contexts.active_device_idx = dev.idx;
+        }
+        return;
+    }
+
+    const ctx = try allocator.create(BufferContext);
+    ctx.* = BufferContext.init(allocator, dev);
+    try contexts.contexts.put(dev.idx, ctx);
+    if (contexts.active_device_idx == null) {
+        contexts.active_device_idx = dev.idx;
+    }
+}
+
+/// Get global buffer context
+pub fn getGlobalContext() ?*BufferContext {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        if (contexts.active_device_idx) |active_idx| {
+            return contexts.contexts.get(active_idx);
+        }
+        // Fallback: return any context (stable enough for single-device callers).
+        var it = contexts.contexts.valueIterator();
+        if (it.next()) |ctx_ptr| {
+            return ctx_ptr.*;
+        }
+        return null;
+    }
+    return null;
+}
+
+/// Get buffer context for a specific device by index
+///
+/// CRITICAL for multi-device: Use this instead of getGlobalContext() when you need
+/// a specific device's context (e.g., to get buffers for tensors allocated on device N).
+pub fn getContextForDevice(device_idx: usize) ?*BufferContext {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        return contexts.contexts.get(device_idx);
+    }
+    return null;
+}
+
+/// Flush queued zero-fills for every initialized device context.
+///
+/// Intended for model-load phases that allocate many CPU-uninitialized tensors
+/// (KV cache, intermediates). This is a best-effort correctness barrier before
+/// first graph execution.
+pub fn flushDeferredZerosAllDevices() !void {
+    var list: [instance.GGML_VK_MAX_DEVICES]?*BufferContext = [_]?*BufferContext{null} ** instance.GGML_VK_MAX_DEVICES;
+    var n: usize = 0;
+
+    std.Io.Threaded.mutexLock(&global_mutex);
+    if (global_contexts) |*contexts| {
+        var it = contexts.contexts.valueIterator();
+        while (it.next()) |ctx_ptr| {
+            if (n >= list.len) break;
+            list[n] = ctx_ptr.*;
+            n += 1;
+        }
+    }
+    std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const ctx = list[i] orelse continue;
+        try ctx.flushDeferredZeros();
+    }
+}
+
+fn tensorBaseGlobal(tensor: *ggml.ggml_tensor_struct) *ggml.ggml_tensor_struct {
+    var cur = tensor;
+    while (cur.view_src) |src| cur = src;
+    return cur;
+}
+
+/// Frees `tensor`'s Vulkan buffer from whichever global device context owns it.
+///
+/// This is primarily intended for shutdown / graph teardown helpers that do not
+/// know which device a tensor was allocated on (e.g. auto layer splits).
+pub fn freeTensorBufferGlobal(tensor: *ggml.ggml_tensor_struct) void {
+    const base = tensorBaseGlobal(tensor);
+
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        // Fast path: use cached owner.
+        if (contexts.tensor_owner.get(base)) |owner_idx| {
+            if (contexts.contexts.get(owner_idx)) |owner_ctx| {
+                owner_ctx.freeTensorBuffer(base);
+            }
+            _ = contexts.tensor_owner.remove(base);
+            return;
+        }
+
+        // Slow path: try all contexts.
+        var it = contexts.contexts.valueIterator();
+        while (it.next()) |ctx_ptr| {
+            ctx_ptr.*.freeTensorBuffer(base);
+        }
+        _ = contexts.tensor_owner.remove(base);
+    }
+}
+
+/// Destroy any buffers deferred via `BufferContext.deferFreeTensorBuffer`.
+///
+/// Call this only after GPU work that may reference those buffers has completed
+/// (e.g. after `backendSynchronize` returns).
+pub fn flushDeferredDestroys(device_idx: usize) void {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        if (contexts.contexts.get(device_idx)) |ctx_ptr| {
+            ctx_ptr.flushDeferredDestroys();
+        }
+    }
+}
+
+/// Returns the device index that currently owns `tensor`'s Vulkan buffer.
+///
+/// Refactor: helper for ggml multi-device scheduling (no vendor equivalent).
+pub fn getTensorDeviceIdx(tensor: *ggml.ggml_tensor_struct) ?usize {
+    const base = tensorBaseGlobal(tensor);
+
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        // Prefer the recorded owner if it's still valid.
+        if (contexts.tensor_owner.get(base)) |owner_idx| {
+            if (contexts.contexts.get(owner_idx)) |owner_ctx| {
+                if (owner_ctx.hasTensorBuffer(base)) return owner_idx;
+            }
+        }
+
+        var it = contexts.contexts.iterator();
+        while (it.next()) |entry| {
+            const dev_idx = entry.key_ptr.*;
+            const ctx_ptr = entry.value_ptr.*;
+            if (ctx_ptr.hasTensorBuffer(base)) {
+                // Best-effort: cache the discovered owner for future lookups.
+                contexts.tensor_owner.put(base, dev_idx) catch {};
+                return dev_idx;
+            }
+        }
+    }
+    return null;
+}
+
+/// Ensures `tensor` exists on `device_idx` with valid contents.
+///
+/// If the tensor currently exists on a different device, performs a synchronous
+/// host-staged migration: device A -> host -> device B.
+///
+/// Refactor: helper for ggml multi-device scheduling (no vendor equivalent).
+pub fn ensureTensorOnDevice(allocator: std.mem.Allocator, tensor: *ggml.ggml_tensor_struct, device_idx: usize) MultiDeviceError!void {
+    // DEBUG: Trace tensor uploads
+    if (env.getString("GGML_TRACE_ENSURE") != null) {
+        const name_slice = std.mem.sliceTo(&tensor.name, 0);
+        std.debug.print("[ENSURE] name={s} size={d} device={d}\n", .{
+            name_slice, tensor.nbytes(), device_idx,
+        });
+    }
+
+    const target_ctx = ensureGlobalContextForDevice(allocator, device_idx) orelse return MultiDeviceError.AllocationFailed;
+
+    const maybe_src_idx = getTensorDeviceIdx(tensor);
+
+    if (maybe_src_idx) |src_idx| {
+        if (src_idx != device_idx) {
+            // Optimization: if the tensor has a host pointer, treat it as the canonical
+            // source of truth and upload directly instead of doing a device->host readback.
+            //
+            // This notably speeds up multi-device execution for read-only weights and
+            // CPU-updated inputs (tokens/pos), and avoids extra work when the
+            // "authoritative" device is out of memory.
+            if (tensor.data != null) {
+                const dst_buf = target_ctx.getTensorBuffer(tensor) orelse
+                    (target_ctx.allocateForTensorImpl(tensor) catch return MultiDeviceError.AllocationFailed);
+
+                const size: u64 = @as(u64, @intCast(tensor.nbytes()));
+                if (size == 0) return;
+                const base: u64 = target_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs));
+                const src_ptr: [*]const u8 = @ptrCast(tensor.data.?);
+                const submitted = buffer.bufferWriteWithSubmitInfo(dst_buf, base, src_ptr, size) catch return MultiDeviceError.TransferFailed;
+                recordTransferBytes(device_idx, size);
+                if (submitted) recordTransferSubmitOnly(device_idx);
+                recordTensorOwnerGlobal(tensor, device_idx);
+                return;
+            }
+
+            // Migrate/overwrite from the authoritative source device.
+            const src_ctx = getContextByDeviceIdx(src_idx) orelse return MultiDeviceError.TensorNotFound;
+            const src_buf = src_ctx.getTensorBuffer(tensor) orelse return MultiDeviceError.TensorNotFound;
+
+            const dst_buf = target_ctx.getTensorBuffer(tensor) orelse
+                (target_ctx.allocateForTensorImpl(tensor) catch return MultiDeviceError.AllocationFailed);
+
+            const size: u64 = @as(u64, @intCast(tensor.nbytes()));
+            const src_base: u64 = src_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs));
+            const dst_base: u64 = target_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs));
+
+            // Chunked host-staged migration to cap temporary host buffer size.
+            // This reduces peak RAM usage and keeps staging caches bounded.
+            //
+            // NOTE: Each bufferRead/bufferWrite may submit+wait on a transfer queue.
+            // Using larger chunks reduces the number of submit+wait cycles.
+            var timer = utils.Timer.start();
+
+            // Prefer larger chunks to reduce per-migration submission overhead.
+            // Keep this capped to avoid unbounded host scratch / staging allocations.
+            //
+            // Tuning:
+            // - `GGML_VK_MIGRATION_MAX_CHUNK_MIB` controls the preferred max chunk size.
+            // - If allocation fails at that size, we fall back by halving down to 1 MiB.
+            const max_chunk_mib: u64 = @max(1, env.getU64("GGML_VK_MIGRATION_MAX_CHUNK_MIB", 256));
+            const preferred_max_chunk: u64 = max_chunk_mib * 1024 * 1024;
+
+            var transferred: u64 = 0;
+            while (transferred < size) {
+                const remain: u64 = size - transferred;
+                const chunk_u64: u64 = @min(remain, preferred_max_chunk);
+
+                const res = buffer.bufferCopyHostStagedSync(
+                    src_buf,
+                    src_base + transferred,
+                    dst_buf,
+                    dst_base + transferred,
+                    chunk_u64,
+                ) catch return MultiDeviceError.TransferFailed;
+
+                // Count bytes moved regardless of whether it required a GPU submit
+                // (e.g. host-visible allocations can be satisfied by CPU memcpy).
+                recordTransferBytes(src_idx, chunk_u64);
+                recordTransferBytes(device_idx, chunk_u64);
+
+                if (res.src_submitted) recordTransferSubmitOnly(src_idx);
+                if (res.dst_submitted) recordTransferSubmitOnly(device_idx);
+                transferred += chunk_u64;
+            }
+
+            const elapsed_ns: u64 = if (timer) |*t| t.read() else 0;
+            recordMigrationStats(size, elapsed_ns);
+            recordTensorOwnerGlobal(tensor, device_idx);
+            if (BufferContext.isCacheableHostUpload(tensor)) {
+                target_ctx.markParamUploaded(tensor);
+            }
+
+            // Memory hygiene: when migrating transient (non-parameter) tensors between devices,
+            // opportunistically drop the stale copy from the source device to avoid duplicated
+            // scratch allocations across devices.
+            //
+            // This is important for multi-device execution when a graph allocator (or a prior
+            // single-device run) pre-allocated intermediate buffers on the root device: once we
+            // start executing those ops on other devices, keeping the unused root-device copies
+            // can quickly exhaust VRAM.
+            //
+            // Safety:
+            // - We only evict tensors that are not marked INPUT/OUTPUT/PARAM and are not KV cache.
+            // - The scheduler already waits for the producing device fence before cross-device
+            //   migration, so the source-side buffer is not in flight.
+            //
+            // Refactor: no vendor equivalent.
+            const maybeEvict = struct {
+                fn call(src_device_idx: usize, t: *ggml.ggml_tensor_struct) void {
+                    // Never evict model parameters (weights) or externally-visible I/O.
+                    const flags: i32 = t.flags;
+                    if ((flags & @intFromEnum(ggml.ggml_tensor_flag.PARAM)) != 0) return;
+                    if ((flags & @intFromEnum(ggml.ggml_tensor_flag.INPUT)) != 0) return;
+                    if ((flags & @intFromEnum(ggml.ggml_tensor_flag.OUTPUT)) != 0) return;
+
+                    // Also avoid evicting large host-backed tensors (model weights) even if they are
+                    // not flagged as PARAM by the upstream graph builder.
+                    if (BufferContext.isCacheableHostUpload(t)) return;
+
+                    // Never evict KV cache tensors (persist across decode steps).
+                    const name = tensorNameSliceGlobal(t);
+                    if (std.mem.endsWith(u8, name, ".k_cache") or std.mem.endsWith(u8, name, ".v_cache")) return;
+
+                    const src_ctx_evict = getContextByDeviceIdx(src_device_idx) orelse return;
+                    if (!src_ctx_evict.hasTensorBuffer(t)) return;
+
+                    // Defer destruction to avoid GPU use-after-free if any driver still has
+                    // pending references (defensive).
+                    src_ctx_evict.deferFreeTensorBuffer(t);
+                }
+            }.call;
+
+            maybeEvict(src_idx, tensor);
+            return;
+        }
+
+        // Source says it's already on this device.
+        if (target_ctx.hasTensorBuffer(tensor)) return;
+    }
+
+    // Best-effort: allocate (or reuse) and upload from host pointer if available.
+    const dst_buf = target_ctx.getTensorBuffer(tensor) orelse
+        (target_ctx.allocateForTensorImpl(tensor) catch return MultiDeviceError.AllocationFailed);
+
+    if (tensor.data == null) return MultiDeviceError.TensorNotFound;
+    const size: u64 = @as(u64, @intCast(tensor.nbytes()));
+    if (size == 0) return;
+    const base: u64 = target_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs));
+    const src_ptr: [*]const u8 = @ptrCast(tensor.data.?);
+    const submitted = buffer.bufferWriteWithSubmitInfo(dst_buf, base, src_ptr, size) catch return MultiDeviceError.TransferFailed;
+    recordTransferBytes(device_idx, size);
+    if (submitted) recordTransferSubmitOnly(device_idx);
+    recordTensorOwnerGlobal(tensor, device_idx);
+    if (BufferContext.isCacheableHostUpload(tensor)) {
+        target_ctx.markParamUploaded(tensor);
+    }
+}
+
+/// Ensures `tensor` has a Vulkan buffer allocated on `device_idx`.
+///
+/// Unlike `ensureTensorOnDevice`, this does *not* require a host pointer (`tensor.data`)
+/// when the tensor has never been allocated before. This is used for destination/output
+/// tensors in multi-device scheduling, where the tensor will be written by the current
+/// device segment.
+pub fn ensureTensorAllocatedOnDevice(
+    allocator: std.mem.Allocator,
+    tensor: *ggml.ggml_tensor_struct,
+    device_idx: usize,
+) MultiDeviceError!void {
+    const target_ctx = ensureGlobalContextForDevice(allocator, device_idx) orelse return MultiDeviceError.AllocationFailed;
+
+    if (getTensorDeviceIdx(tensor)) |src_idx| {
+        if (src_idx == device_idx) {
+            if (target_ctx.hasTensorBuffer(tensor)) return;
+            // If ownership says it's here but buffer isn't found, treat as missing and reallocate.
+            _ = target_ctx.allocateForTensorImpl(tensor) catch return MultiDeviceError.AllocationFailed;
+            recordTensorOwnerGlobal(tensor, device_idx);
+            return;
+        }
+
+        // Exists elsewhere: migrate to keep contents consistent (best-effort).
+        try ensureTensorOnDevice(allocator, tensor, device_idx);
+        return;
+    }
+
+    // Not allocated anywhere: just allocate on the target device.
+    _ = target_ctx.getTensorBuffer(tensor) orelse
+        (target_ctx.allocateForTensorImpl(tensor) catch return MultiDeviceError.AllocationFailed);
+    recordTensorOwnerGlobal(tensor, device_idx);
+}
+
+fn tensorNameSliceGlobal(tensor: *const ggml.ggml_tensor_struct) []const u8 {
+    const n = std.mem.indexOfScalar(u8, tensor.name[0..], 0) orelse tensor.name.len;
+    return tensor.name[0..n];
+}
+
+fn getAssignedLayerDevice(layer_idx: u32) ?usize {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+    if (global_contexts) |*contexts| {
+        return contexts.layer_device.get(layer_idx);
+    }
+    return null;
+}
+
+fn getOrAssignAutoLayerDeviceGlobal(allocator: std.mem.Allocator, layer_idx: u32) ?usize {
+    if (getAssignedLayerDevice(layer_idx)) |idx| return idx;
+
+    if (!instance.isInitialized()) return null;
+    const n_devices = instance.getDeviceCount();
+    if (n_devices > 1 and env.getString(env.LAYER_SPLIT) == null) {
+        if (getOrComputeAutoSplitPlan(allocator, n_devices)) |ranges| {
+            if (deviceForLayerFromRanges(ranges, layer_idx)) |auto_idx| {
+                std.Io.Threaded.mutexLock(&global_mutex);
+                defer std.Io.Threaded.mutexUnlock(&global_mutex);
+                if (global_contexts) |*contexts| {
+                    if (contexts.layer_device.get(layer_idx)) |idx| return idx;
+                    contexts.layer_device.put(layer_idx, auto_idx) catch return null;
+                    return auto_idx;
+                }
+                return auto_idx;
+            }
+        }
+    }
+
+    const preferred = pickPreferredDeviceIdxAvoiding(allocator) orelse 0;
+
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+    if (global_contexts) |*contexts| {
+        if (contexts.layer_device.get(layer_idx)) |idx| return idx;
+        contexts.layer_device.put(layer_idx, preferred) catch return null;
+        return preferred;
+    }
+    return null;
+}
+
+/// Predict the device index that should execute/own `tensor`.
+///
+/// This is used by multi-device scheduling when the tensor hasn't been allocated
+/// yet (so `getTensorDeviceIdx` returns null).
+///
+/// Decision order:
+/// - If already allocated, return owning device.
+/// - If tensor name implies a repeating layer index, use explicit split (counts/weights)
+///   when configured; otherwise use cached/bench/visible auto layer assignment.
+pub fn predictDeviceForTensor(allocator: std.mem.Allocator, tensor: *const ggml.ggml_tensor_struct) ?usize {
+    if (getTensorDeviceIdx(@constCast(tensor))) |idx| return idx;
+
+    if (!instance.isInitialized()) return null;
+    const n_devices = instance.getDeviceCount();
+    if (n_devices == 0) return null;
+
+    const name = tensorNameSliceGlobal(tensor);
+    const layer_idx = layer_split.parseLayerIndexFromTensorName(name) orelse return null;
+
+    // If a layer was already assigned/overridden (e.g. due to allocation fallback),
+    // honor it for scheduling even when an explicit split spec is present.
+    if (getAssignedLayerDevice(layer_idx)) |idx| return idx;
+
+    if (env.getString(env.LAYER_SPLIT)) |spec| {
+        // Weights split (requires model layer count).
+        if (getOrComputeWeightsSplitPlan(allocator, spec, n_devices)) |ranges| {
+            if (deviceForLayerFromRanges(ranges, layer_idx)) |idx| return idx;
+        }
+
+        // Counts split.
+        var parsed = layer_split.parseFixedSplitSpec(allocator, spec, n_devices) catch return null;
+        defer parsed.deinit(allocator);
+        switch (parsed) {
+            .counts => |counts| return layer_split.deviceForLayerFromCounts(counts, layer_idx),
+            .weights => {},
+        }
+    }
+
+    return getOrAssignAutoLayerDeviceGlobal(allocator, layer_idx);
+}
+
+// Refactor: extracted layer-based scheduling hints from `predictDeviceForTensor`
+// Reason: multi-device graph scheduling needs the *planned* layer device even when a tensor is currently allocated on another device
+// Diff: `predictDeviceForLayer`/`predictDeviceForTensorByName` ignore current buffer ownership and consult split/auto assignment
+
+// Ported conceptually from vendor/llama.cpp/src/llama-model.cpp: `llama_model::load_tensors` (layer->device assignment)
+/// Predict the device index that should execute/own a repeating-layer index.
+///
+/// Unlike `predictDeviceForTensor`, this does *not* consult the current owning device of any tensor.
+/// It is intended for scheduling decisions, where the graph may temporarily contain tensors that
+/// still reside on the previous device and will be migrated to the layer's assigned device.
+pub fn predictDeviceForLayer(allocator: std.mem.Allocator, layer_idx: u32) ?usize {
+    if (getAssignedLayerDevice(layer_idx)) |idx| return idx;
+
+    if (!instance.isInitialized()) return null;
+    const n_devices = instance.getDeviceCount();
+    if (n_devices == 0) return null;
+
+    if (env.getString(env.LAYER_SPLIT)) |spec| {
+        // Weights split (requires model layer count).
+        if (getOrComputeWeightsSplitPlan(allocator, spec, n_devices)) |ranges| {
+            if (deviceForLayerFromRanges(ranges, layer_idx)) |idx| return idx;
+        }
+
+        // Counts split.
+        var parsed = layer_split.parseFixedSplitSpec(allocator, spec, n_devices) catch return null;
+        defer parsed.deinit(allocator);
+        switch (parsed) {
+            .counts => |counts| return layer_split.deviceForLayerFromCounts(counts, layer_idx),
+            .weights => {},
+        }
+    }
+
+    return getOrAssignAutoLayerDeviceGlobal(allocator, layer_idx);
+}
+
+// Ported conceptually from vendor/llama.cpp/src/llama-model.cpp: `llama_model::load_tensors` (tensor-name layer mapping and device assignment)
+/// Predict device index using only tensor name -> repeating-layer mapping.
+///
+/// This is a scheduling helper: it ignores the tensor's current owning device and uses
+/// the configured layer split / auto-split assignment.
+pub fn predictDeviceForTensorByName(allocator: std.mem.Allocator, tensor: *const ggml.ggml_tensor_struct) ?usize {
+    if (!instance.isInitialized()) return null;
+    if (instance.getDeviceCount() == 0) return null;
+
+    const name = tensorNameSliceGlobal(tensor);
+    const layer_idx = layer_split.parseLayerIndexFromTensorName(name) orelse return null;
+    return predictDeviceForLayer(allocator, layer_idx);
+}
+
+fn getContextByDeviceIdx(device_idx: usize) ?*BufferContext {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |contexts| {
+        return contexts.contexts.get(device_idx);
+    }
+    return null;
+}
+
+fn ensureGlobalContextForDevice(allocator: std.mem.Allocator, device_idx: usize) ?*BufferContext {
+    if (getContextByDeviceIdx(device_idx)) |ctx| return ctx;
+    const dev = device_init.getDevice(allocator, device_idx) catch |err| {
+        noteDeviceDisabled(device_idx, err);
+        return null;
+    };
+    initGlobalContext(allocator, dev) catch |err| {
+        noteDeviceDisabled(device_idx, err);
+        return null;
+    };
+    return getContextByDeviceIdx(device_idx);
+}
+
+/// Select which device's global BufferContext is returned by `getGlobalContext()`.
+///
+/// This is required for multi-device execution in a single process, since most
+/// of the compute path currently queries `getGlobalContext()` without passing a
+/// device handle.
+pub fn setActiveDevice(device_idx: usize) bool {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        if (!contexts.contexts.contains(device_idx)) return false;
+        contexts.active_device_idx = device_idx;
+        return true;
+    }
+    return false;
+}
+
+/// Deinitialize global buffer context
+pub fn deinitGlobalContext(allocator: std.mem.Allocator) void {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        if (env.getBoolValue("GGML_VK_TRACE_OPS", false)) {
+            var total_buffers: usize = 0;
+            var total_bytes: u64 = 0;
+            var it = contexts.contexts.iterator();
+            while (it.next()) |entry| {
+                const dev_idx = entry.key_ptr.*;
+                const ctx_ptr = entry.value_ptr.*;
+                const stats = ctx_ptr.getStats();
+                total_buffers += stats.buffer_count;
+                total_bytes += stats.total_allocated;
+                std.debug.print("[vk] global ctx dev {}: {} buffers ({} bytes)\n", .{ dev_idx, stats.buffer_count, stats.total_allocated });
+            }
+            std.debug.print("[vk] global ctx total: {} buffers ({} bytes)\n", .{ total_buffers, total_bytes });
+        }
+
+        // Prefer the allocator that created the map/contexts.
+        _ = allocator;
+        contexts.deinit();
+        global_contexts = null;
+    }
+
+    deinitGlobalHostScratch();
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+fn requireTestDevice(allocator: std.mem.Allocator, idx: usize) !*device_mod.VkDevice {
+    return device_init.getDevice(allocator, idx) catch return error.SkipZigTest;
+}
+
+fn requireTestGlobalContext(allocator: std.mem.Allocator, idx: usize) !*BufferContext {
+    const dev = try requireTestDevice(allocator, idx);
+    try initGlobalContext(allocator, dev);
+    if (!setActiveDevice(idx)) return error.SkipZigTest;
+    return getContextByDeviceIdx(idx) orelse return error.SkipZigTest;
+}
+
+test "buffer_context: basic allocation" {
+    const allocator = std.testing.allocator;
+    const instance_mod = @import("../device/instance.zig");
+
+    try instance_mod.instanceInit(allocator);
+    defer instance_mod.instanceDeinit();
+
+    const dev = try requireTestDevice(allocator, 0);
+
+    var ctx = BufferContext.init(allocator, dev);
+    defer ctx.deinit();
+
+    // Create a simple test tensor
+    var test_tensor = ggml.ggml_tensor_struct{
+        .type_ = .F32,
+        .buffer = null,
+        .dims = .{ 16, 16, 1, 1 },
+        .strides = .{ 4, 64, 1024, 1024 },
+        .op = .NONE,
+        .op_params = undefined,
+        .flags = 0,
+        .src = undefined,
+        .view_src = null,
+        .view_offs = 0,
+        .data = null,
+        .name = undefined,
+        .extra = null,
+        .padding = undefined,
+    };
+
+    // Allocate buffer for tensor
+    const buf = try ctx.allocateForTensor(&test_tensor);
+    try std.testing.expect(buf.size > 0);
+
+    // Verify it's registered
+    try std.testing.expect(ctx.hasTensorBuffer(&test_tensor));
+
+    // Get stats
+    const stats = ctx.getStats();
+    try std.testing.expect(stats.buffer_count == 1);
+    try std.testing.expect(stats.total_allocated > 0);
+}
+
+test "buffer_context: tensor size calculation" {
+    const allocator = std.testing.allocator;
+    const instance_mod = @import("../device/instance.zig");
+
+    try instance_mod.instanceInit(allocator);
+    defer instance_mod.instanceDeinit();
+
+    const dev = try requireTestDevice(allocator, 0);
+
+    var ctx = BufferContext.init(allocator, dev);
+    defer ctx.deinit();
+
+    // Test F32 tensor: 16x16 = 256 elements * 4 bytes = 1024 bytes (aligned to 1024)
+    var f32_tensor = ggml.ggml_tensor_struct{
+        .type_ = .F32,
+        .buffer = null,
+        .dims = .{ 16, 16, 1, 1 },
+        .strides = .{ 4, 64, 1024, 1024 },
+        .op = .NONE,
+        .op_params = undefined,
+        .flags = 0,
+        .src = undefined,
+        .view_src = null,
+        .view_offs = 0,
+        .data = null,
+        .name = undefined,
+        .extra = null,
+        .padding = undefined,
+    };
+
+    const size = ctx.calculateTensorSize(&f32_tensor);
+    try std.testing.expect(size >= 1024);
+    try std.testing.expect(size % 16 == 0); // Should be 16-byte aligned
+}
+
+test "buffer_context: ensureTensorAllocatedOnDevice allocates without host data" {
+    const allocator = std.testing.allocator;
+    const instance_mod = @import("../device/instance.zig");
+
+    try instance_mod.instanceInit(allocator);
+    defer instance_mod.instanceDeinit();
+
+    const dev0 = try requireTestDevice(allocator, 0);
+
+    try initGlobalContext(allocator, dev0);
+    defer deinitGlobalContext(allocator);
+
+    if (!setActiveDevice(0)) return error.SkipZigTest;
+
+    var t = ggml.ggml_tensor_struct{
+        .type_ = .F32,
+        .buffer = null,
+        .dims = .{ 16, 16, 1, 1 },
+        .strides = .{ 4, 64, 1024, 1024 },
+        .op = .NONE,
+        .op_params = undefined,
+        .flags = 0,
+        .src = undefined,
+        .view_src = null,
+        .view_offs = 0,
+        .data = null, // output tensors often have no host pointer
+        .name = undefined,
+        .extra = null,
+        .padding = undefined,
+    };
+
+    const nm = "tmp.output";
+    @memcpy(t.name[0..nm.len], nm);
+    t.name[nm.len] = 0;
+
+    try ensureTensorAllocatedOnDevice(allocator, &t, 0);
+
+    const ctx0 = getContextByDeviceIdx(0) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ctx0.hasTensorBuffer(&t));
+    try std.testing.expectEqual(@as(usize, 0), getTensorDeviceIdx(&t).?);
+
+    ctx0.freeTensorBuffer(&t);
+}
+
+test "buffer_context: view tensors alias source buffer" {
+    const allocator = std.testing.allocator;
+    const instance_mod = @import("../device/instance.zig");
+
+    try instance_mod.instanceInit(allocator);
+    defer instance_mod.instanceDeinit();
+
+    const dev = try requireTestDevice(allocator, 0);
+
+    var ctx = BufferContext.init(allocator, dev);
+    defer ctx.deinit();
+
+    var base_tensor = ggml.ggml_tensor_struct{
+        .type_ = .F32,
+        .buffer = null,
+        .dims = .{ 16, 16, 1, 1 },
+        .strides = .{ 4, 64, 1024, 1024 },
+        .op = .NONE,
+        .op_params = undefined,
+        .flags = 0,
+        .src = undefined,
+        .view_src = null,
+        .view_offs = 0,
+        .data = null,
+        .name = undefined,
+        .extra = null,
+        .padding = undefined,
+    };
+
+    const base_buf = try ctx.allocateForTensor(&base_tensor);
+    try std.testing.expect(ctx.hasTensorBuffer(&base_tensor));
+
+    var view_tensor = ggml.ggml_tensor_struct{
+        .type_ = .F32,
+        .buffer = null,
+        .dims = .{ 8, 16, 1, 1 },
+        .strides = .{ 4, 64, 1024, 1024 },
+        .op = .NONE,
+        .op_params = undefined,
+        .flags = 0,
+        .src = undefined,
+        .view_src = &base_tensor,
+        .view_offs = 16,
+        .data = null,
+        .name = undefined,
+        .extra = null,
+        .padding = undefined,
+    };
+
+    const view_buf = try ctx.getOrAllocate(&view_tensor);
+    try std.testing.expect(view_buf == base_buf);
+    try std.testing.expect(ctx.hasTensorBuffer(&view_tensor));
+    try std.testing.expect(ctx.getTensorBuffer(&view_tensor).? == base_buf);
+    try std.testing.expect(ctx.getTensorOffset(&view_tensor) == ctx.getTensorOffset(&base_tensor));
+}
+
+test "buffer_context: chained view offsets accumulate" {
+    const allocator = std.testing.allocator;
+    const instance_mod = @import("../device/instance.zig");
+
+    try instance_mod.instanceInit(allocator);
+    defer instance_mod.instanceDeinit();
+
+    const ctx = try requireTestGlobalContext(allocator, 0);
+    defer deinitGlobalContext(allocator);
+
+    var base_tensor = ggml.ggml_tensor_struct{
+        .type_ = ggml.ggml_type.F32,
+        .dims = .{ 128, 1, 1, 1 },
+        .strides = .{ 4, 4 * 128, 4 * 128, 4 * 128 },
+        .op = .NONE,
+        .op_params = std.mem.zeroes([ggml.GGML_MAX_OP_PARAMS / @sizeOf(i32)]i32),
+        .flags = 0,
+        .src = .{ null, null, null, null, null, null, null, null, null, null },
+        .data = @as(*anyopaque, @ptrFromInt(0x2000)),
+        .view_src = null,
+        .view_offs = 0,
+        .name = std.mem.zeroes([ggml.GGML_MAX_NAME]u8),
+        .extra = null,
+        .padding = undefined,
+        .buffer = null,
+    };
+
+    _ = try ctx.allocateForTensor(&base_tensor);
+    const base_off = ctx.getTensorOffset(&base_tensor);
+
+    var view1 = base_tensor;
+    view1.view_src = &base_tensor;
+    view1.view_offs = 64;
+
+    var view2 = base_tensor;
+    view2.view_src = &view1;
+    view2.view_offs = 16;
+
+    // With chained views, the correct absolute offset is base_off + view1.view_offs + view2.view_offs.
+    const abs2 = ctx.getTensorOffset(&view2) + @as(u64, @intCast(view2.view_offs));
+    try std.testing.expectEqual(base_off + 64 + 16, abs2);
+}
+
+// Regression test for layer placement allocation behavior.
+// Ensures that when the active device matches the preferred device order (visible order),
+// the allocation stays on the active device and does not emit a non-active allocation warning.
+test "buffer_context: layer allocation stays on active preferred device" {
+    const allocator = std.testing.allocator;
+    const instance_mod = @import("../device/instance.zig");
+
+    // This regression test requires at least 2 physical devices. On single-device
+    // systems, setting GGML_VK_VISIBLE_DEVICES to include "1" would fail instance
+    // init before we can skip.
+    //
+    // First, init once without forcing GGML_VK_VISIBLE_DEVICES to detect device
+    // count safely, then re-init with the forced visible order.
+    try instance_mod.instanceInit(allocator);
+    const device_count = instance_mod.getDeviceCount();
+    instance_mod.instanceDeinit();
+
+    if (device_count < 2) return error.SkipZigTest;
+
+    // Force visible device order to prefer device 1 over device 0.
+    _ = setenv("GGML_VK_VISIBLE_DEVICES", "1,0", 1);
+    defer _ = unsetenv("GGML_VK_VISIBLE_DEVICES");
+
+    try instance_mod.instanceInit(allocator);
+    defer instance_mod.instanceDeinit();
+
+    const dev0 = try requireTestDevice(allocator, 0);
+    const dev1 = try requireTestDevice(allocator, 1);
+
+    // Initialize global contexts for both devices
+    try initGlobalContext(allocator, dev0);
+    try initGlobalContext(allocator, dev1);
+    defer deinitGlobalContext(allocator);
+
+    // Set active device to 0
+    if (!setActiveDevice(0)) return error.SkipZigTest;
+
+    // Create a layer tensor name that parses to layer 0
+    var t = ggml.ggml_tensor_struct{
+        .type_ = .F32,
+        .buffer = null,
+        .dims = .{ 4, 4, 1, 1 },
+        .strides = .{ 4, 16, 64, 64 },
+        .op = .NONE,
+        .op_params = undefined,
+        .flags = 0,
+        .src = undefined,
+        .view_src = null,
+        .view_offs = 0,
+        .data = null,
+        .name = undefined,
+        .extra = null,
+        .padding = undefined,
+    };
+
+    // Write C-string name "blk.0.weight" into tensor.name
+    const nm = "blk.0.weight";
+    @memcpy(t.name[0..nm.len], nm);
+    t.name[nm.len] = 0; // null-terminate
+
+    // Allocate via active device's BufferContext
+    const ctx = getContextByDeviceIdx(0) orelse return error.SkipZigTest;
+
+    const buf = try ctx.allocateForTensor(&t);
+
+    // Expect buffer to be on the active device (conservative behavior)
+    try std.testing.expect(buf.device.?.idx == 0);
+
+    // No non-active allocation warning should have been emitted
+    if (global_contexts) |*gc| {
+        try std.testing.expect(!gc.non_active_alloc_warned);
+    }
+
+    // Cleanup
+    ctx.freeTensorBuffer(&t);
+}
+
+test "buffer_context: explicit layer split falls back on allocation failure" {
+    const allocator = std.testing.allocator;
+    const instance_mod = @import("../device/instance.zig");
+
+    // Determine whether we can run (requires 2+ devices).
+    try instance_mod.instanceInit(allocator);
+    const device_count = instance_mod.getDeviceCount();
+    instance_mod.instanceDeinit();
+    if (device_count < 2) return error.SkipZigTest;
+
+    // Force all layers onto device 1, then force buffer allocation to fail on device 1.
+    _ = setenv("GGML_VK_LAYER_SPLIT", "0,999", 1);
+    defer _ = unsetenv("GGML_VK_LAYER_SPLIT");
+    _ = setenv("GGML_VK_TEST_FORCE_ALLOC_FAIL_DEVICE_IDX", "1", 1);
+    defer _ = unsetenv("GGML_VK_TEST_FORCE_ALLOC_FAIL_DEVICE_IDX");
+
+    try instance_mod.instanceInit(allocator);
+    defer instance_mod.instanceDeinit();
+
+    const dev0 = try requireTestDevice(allocator, 0);
+    const dev1 = try requireTestDevice(allocator, 1);
+
+    try initGlobalContext(allocator, dev0);
+    try initGlobalContext(allocator, dev1);
+    defer deinitGlobalContext(allocator);
+
+    if (!setActiveDevice(0)) return error.SkipZigTest;
+
+    var t = ggml.ggml_tensor_struct{
+        .type_ = .F32,
+        .buffer = null,
+        .dims = .{ 4, 4, 1, 1 },
+        .strides = .{ 4, 16, 64, 64 },
+        .op = .NONE,
+        .op_params = undefined,
+        .flags = 0,
+        .src = undefined,
+        .view_src = null,
+        .view_offs = 0,
+        .data = null,
+        .name = undefined,
+        .extra = null,
+        .padding = undefined,
+    };
+
+    const nm = "blk.0.weight";
+    @memcpy(t.name[0..nm.len], nm);
+    t.name[nm.len] = 0;
+
+    const ctx = getContextByDeviceIdx(0) orelse return error.SkipZigTest;
+    const buf = try ctx.allocateForTensor(&t);
+    try std.testing.expectEqual(@as(usize, 0), buf.device.?.idx);
+
+    // Ensure scheduling honors the per-layer override even with the split spec set.
+    const predicted = predictDeviceForTensor(allocator, &t) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), predicted);
+
+    ctx.freeTensorBuffer(&t);
+}

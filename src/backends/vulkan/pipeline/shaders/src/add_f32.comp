@@ -1,0 +1,31 @@
+// Minimal add shader (F32) that matches the vendor-style push-constant ABI.
+//
+// Note: This is used by the minimal shader config and must compile without
+// external -D flags.
+
+#version 450
+
+#define RMS_NORM_ROPE_FUSION 0
+
+// Keep this shader standalone-compilable (no external -D flags required).
+#define A_TYPE float
+#define B_TYPE float
+#define D_TYPE float
+
+#include "generic_binary_head.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint idx = get_idx();
+    if (idx >= p.ne) {
+        return;
+    }
+
+    uint i00, i01, i02, i03;
+    get_indices(idx, i00, i01, i02, i03);
+
+    const float a = data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)];
+    const float b = data_b[get_boffset() + src1_idx(i00, i01, i02, i03)];
+    data_d[get_doffset() + dst_idx(i00, i01, i02, i03)] = a + b;
+}

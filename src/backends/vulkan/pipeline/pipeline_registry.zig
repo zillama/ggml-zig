@@ -1,0 +1,3220 @@
+// Pipeline Registry Module
+//
+// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+// This module manages the mapping from GGML operations to Vulkan compute pipelines.
+//
+// Key vendor functions ported:
+// - ggml_vk_create_pipeline (line 1909) - pipeline creation
+// - ggml_vk_load_shaders (line 3330) - shader loading into pipelines
+// - Pipeline lookup patterns in ggml_vk_build_graph (line 8500+)
+
+const std = @import("std");
+const env = @import("../env.zig");
+const vk_mod = @import("../core/vk.zig");
+const vk = vk_mod.vk;
+
+const ops = @import("../compute/ops.zig");
+const constants = @import("../core/constants.zig");
+const pipeline = @import("pipeline.zig");
+const registry_fields = @import("pipeline_registry_fields.zig");
+const pipeline_specs = @import("pipeline_specs.zig");
+const shader = @import("shader.zig");
+const push_constants = @import("push_constants.zig");
+const descriptor = @import("descriptor.zig");
+const device_mod = @import("../device/device.zig");
+const graph = @import("../compute/graph.zig");
+const embedded = @import("shaders/embedded.zig");
+
+const StaticPipelineSpecialization = pipeline_specs.StaticPipelineSpecialization;
+const StaticPipelineSpec = pipeline_specs.StaticPipelineSpec;
+const ResolvedShaderNames = pipeline_specs.ResolvedShaderNames;
+const ResolvedDevicePipelineSpec = pipeline_specs.ResolvedDevicePipelineSpec;
+const FixedOpLookupSpec = pipeline_specs.FixedOpLookupSpec;
+const TypePipelineLookupSpec = pipeline_specs.TypePipelineLookupSpec;
+const MatmulLoadSpec = pipeline_specs.MatmulLoadSpec;
+const TypedMatmulLoadSpec = pipeline_specs.TypedMatmulLoadSpec;
+const CopyPipelineSpec = pipeline_specs.CopyPipelineSpec;
+const PipelineLoadCondition = pipeline_specs.PipelineLoadCondition;
+const PipelineLoadGroup = pipeline_specs.PipelineLoadGroup;
+const Pipelines = registry_fields.Pipelines;
+const DynamicPipelines = registry_fields.DynamicPipelines;
+const MatmulPipelines = registry_fields.MatmulPipelines;
+const opToName = pipeline_specs.opToName;
+const typeToName = pipeline_specs.typeToName;
+const supportedTypeName = pipeline_specs.supportedTypeName;
+
+const binary_pipeline_lookup_specs = pipeline_specs.binary_pipeline_lookup_specs;
+const unary_pipeline_lookup_specs = pipeline_specs.unary_pipeline_lookup_specs;
+const norm_pipeline_lookup_specs = pipeline_specs.norm_pipeline_lookup_specs;
+const attention_pipeline_lookup_specs = pipeline_specs.attention_pipeline_lookup_specs;
+const flash_attn_pipeline_lookup_specs = pipeline_specs.flash_attn_pipeline_lookup_specs;
+const general_op_pipeline_lookup_specs = pipeline_specs.general_op_pipeline_lookup_specs;
+const matmul_f16_load_specs = pipeline_specs.matmul_f16_load_specs;
+const matmul_f32_load_specs = pipeline_specs.matmul_f32_load_specs;
+const matmul_bf16_load_specs = pipeline_specs.matmul_bf16_load_specs;
+const matmul_f32_input_load_specs = pipeline_specs.matmul_f32_input_load_specs;
+const matmul_q8_1_input_load_specs = pipeline_specs.matmul_q8_1_input_load_specs;
+const matmul_id_f32_input_load_specs = pipeline_specs.matmul_id_f32_input_load_specs;
+const matmul_id_f16_input_load_specs = pipeline_specs.matmul_id_f16_input_load_specs;
+const matmul_id_bf16_input_load_specs = pipeline_specs.matmul_id_bf16_input_load_specs;
+const matmul_id_q8_1_input_load_specs = pipeline_specs.matmul_id_q8_1_input_load_specs;
+const copy_pipeline_specs = pipeline_specs.copy_pipeline_specs;
+
+const all_static_pipeline_specs = pipeline_specs.all_static_pipeline_specs;
+const resolved_device_pipeline_specs = pipeline_specs.resolved_device_pipeline_specs;
+const load_groups = pipeline_specs.load_groups;
+const runtime_destroy_pipeline_specs = registry_fields.runtime_destroy_pipeline_specs;
+const matmul_pipeline_field_specs = registry_fields.matmul_pipeline_field_specs;
+const dynamic_pipeline_map_field_specs = registry_fields.dynamic_pipeline_map_field_specs;
+const matmulVariantWgDenoms = pipeline_specs.matmulVariantWgDenoms;
+const matmulVariantAlignment = pipeline_specs.matmulVariantAlignment;
+
+const DynamicPipelineCreateError = error{
+    OutOfMemory,
+    ShaderNotFound,
+    NameGenerationFailed,
+    PipelineCreationFailed,
+};
+
+const DynamicPipelineConfig = struct {
+    pipeline_name: []const u8,
+    shader_name: []const u8,
+    push_constant_size: u32,
+    parameter_count: u32,
+    wg_denoms: [3]u32,
+    alignment: u32 = 1,
+    disable_robustness: bool = false,
+    require_full_subgroups: bool = false,
+    required_subgroup_size: u32 = 0,
+};
+
+const ResolvedDynamicBinaryShader = struct {
+    name: []const u8,
+    used_rte: u64,
+};
+
+fn dynamicName(buf: []u8, comptime fmt: []const u8, args: anytype) DynamicPipelineCreateError![]const u8 {
+    return std.fmt.bufPrint(buf, fmt, args) catch error.NameGenerationFailed;
+}
+
+fn hashedDynamicPipelineKey(value: anytype, shader_name: []const u8) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(std.mem.asBytes(&value));
+    hasher.update(shader_name);
+    return hasher.final();
+}
+
+// ============================================================================
+// Pipeline Name Generation
+// ============================================================================
+
+/// Generate pipeline name for binary operations
+/// Ported from vendor pattern: "add_f32_f32", "mul_f16_f32", etc.
+pub fn binaryOpPipelineName(
+    buf: []u8,
+    op: ops.GgmlOp,
+    src0_type: ops.GgmlType,
+    src1_type: ops.GgmlType,
+    dst_type: ops.GgmlType,
+) []const u8 {
+    const op_name = opToName(op);
+    const src0_name = typeToName(src0_type);
+    const src1_name = typeToName(src1_type);
+    const dst_name = typeToName(dst_type);
+
+    // Vendor naming uses explicit src0/src1/dst suffixes (see vendor ggml-vulkan.cpp CREATE_BINARY).
+    return std.fmt.bufPrint(buf, "{s}_{s}_{s}_{s}", .{ op_name, src0_name, src1_name, dst_name }) catch "";
+}
+
+/// Generate pipeline name for unary operations
+pub fn unaryOpPipelineName(
+    buf: []u8,
+    op: ops.GgmlOp,
+    src_type: ops.GgmlType,
+    dst_type: ops.GgmlType,
+) []const u8 {
+    const op_name = opToName(op);
+    const src_name = typeToName(src_type);
+    const dst_name = typeToName(dst_type);
+
+    if (src_type == dst_type) {
+        return std.fmt.bufPrint(buf, "{s}_{s}", .{ op_name, src_name }) catch "";
+    } else {
+        return std.fmt.bufPrint(buf, "{s}_{s}_{s}", .{ op_name, src_name, dst_name }) catch "";
+    }
+}
+
+fn mulMatVecPipelineName(
+    buf: []u8,
+    src0_type: ops.GgmlType,
+    src1_type: ops.GgmlType,
+    dst_type: ops.GgmlType,
+) DynamicPipelineCreateError!?[]const u8 {
+    // Vendor naming patterns present in vendored shader pack:
+    //   mul_mat_vec_<src0>_<src1>_<dst>
+    // Examples:
+    //   mul_mat_vec_f16_f32_f32
+    //   mul_mat_vec_q4_k_f16_f32
+    //   mul_mat_vec_q4_k_q8_1_f32
+    const s0 = supportedTypeName(src0_type) orelse return null;
+    const s1 = supportedTypeName(src1_type) orelse return null;
+    const sd = supportedTypeName(dst_type) orelse return null;
+    return try dynamicName(buf, "mul_mat_vec_{s}_{s}_{s}", .{ s0, s1, sd });
+}
+
+fn mulMatVecIdPipelineName(
+    buf: []u8,
+    src0_type: ops.GgmlType,
+    src1_type: ops.GgmlType,
+    dst_type: ops.GgmlType,
+) DynamicPipelineCreateError!?[]const u8 {
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
+    // `pipeline_dequant_mul_mat_vec_id_*` shader naming.
+    const s0 = supportedTypeName(src0_type) orelse return null;
+    const s1 = supportedTypeName(src1_type) orelse return null;
+    const sd = supportedTypeName(dst_type) orelse return null;
+    return try dynamicName(buf, "mul_mat_vec_id_{s}_{s}_{s}", .{ s0, s1, sd });
+}
+
+fn supportsQ8_1MatVecSrcType(src0_type: ops.GgmlType) bool {
+    return switch (src0_type) {
+        .q4_0,
+        .q4_1,
+        .q5_0,
+        .q5_1,
+        .q8_0,
+        .q2_k,
+        .q3_k,
+        .q4_k,
+        .q5_k,
+        .q6_k,
+        => true,
+        else => false,
+    };
+}
+
+fn setRowsPipelineName(
+    buf: []u8,
+    dst_type: ops.GgmlType,
+    idx_type: ops.GgmlType,
+    rte: bool,
+) DynamicPipelineCreateError!?[]const u8 {
+    // Vendor naming patterns present in vendored shader pack:
+    //   set_rows_<dst>_<idx>
+    // Optional: _rte suffix when float controls are enabled.
+    const dt = supportedTypeName(dst_type) orelse return null;
+    const it = supportedTypeName(idx_type) orelse return null;
+    if (rte) {
+        return try dynamicName(buf, "set_rows_{s}_{s}_rte", .{ dt, it });
+    }
+    return try dynamicName(buf, "set_rows_{s}_{s}", .{ dt, it });
+}
+
+fn resolveBinaryElementwiseShaderName(
+    dev: *const device_mod.VkDevice,
+    op: ops.GgmlOp,
+    src0_type: ops.GgmlType,
+    src1_type: ops.GgmlType,
+    dst_type: ops.GgmlType,
+    base_buf: []u8,
+    rte_buf: []u8,
+) ?ResolvedDynamicBinaryShader {
+    const base_name = binaryOpPipelineName(base_buf, op, src0_type, src1_type, dst_type);
+    if (base_name.len == 0) return null;
+
+    const want_rte = dev.float_controls_rte_fp16 and
+        (src0_type == .f16 or src1_type == .f16 or dst_type == .f16);
+
+    if (want_rte) {
+        const rte_name = std.fmt.bufPrint(rte_buf, "{s}_rte", .{base_name}) catch return null;
+        if (dev.getShader(rte_name) != null) {
+            return .{ .name = rte_name, .used_rte = 1 };
+        }
+    }
+
+    if (dev.getShader(base_name) != null) {
+        return .{ .name = base_name, .used_rte = 0 };
+    }
+
+    return null;
+}
+
+// ============================================================================
+// Pipeline Registry
+// ============================================================================
+
+/// Registry for all compute pipelines used by the Vulkan backend
+/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: vk_device struct pipeline fields (line 955+)
+pub const PipelineRegistry = struct {
+    allocator: std.mem.Allocator,
+    device: ?*device_mod.VkDevice,
+
+    // Shader registry for SPIR-V bytecode
+    shaders: shader.ShaderRegistry,
+
+    // Pipeline cache for compiled pipelines
+    cache: shader.PipelineCache,
+
+    // Fixed optional pipeline slots generated from the registry field metadata.
+    pipelines: Pipelines = .{},
+
+    // Dynamically-created pipeline caches grouped by operation family.
+    dynamic_pipelines: DynamicPipelines = .{},
+
+    // Matrix ops (L/M/S variants) grouped by source type.
+    matmul_pipelines: MatmulPipelines = .{},
+    matmul_pipelines_q8_1: MatmulPipelines = .{},
+
+    // Dedicated mul_mat_id families use four descriptors and separate shader families.
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
+    // `pipeline_matmul_id_*` / `pipeline_dequant_mul_mat_mat_id[*]`.
+    matmul_id_pipelines: MatmulPipelines = .{},
+    matmul_id_pipelines_f16: MatmulPipelines = .{},
+    matmul_id_pipelines_q8_1: MatmulPipelines = .{},
+    matmul_id_pipelines_bf16: MatmulPipelines = .{},
+
+    // Mul-mat variant selection thresholds.
+    // FIXED: Match vendor ggml-vulkan.cpp:6369-6375 (non-coopmat2 path)
+    // Vendor uses: small if m<=32||n<=32, medium if m<=64||n<=64, large otherwise
+    mul_mat_threshold_l: u32 = 64, // medium/large boundary
+    mul_mat_threshold_m: u32 = 32, // small/medium boundary
+    mul_mat_thresholds_autotuned: bool = false,
+
+    // State
+    initialized: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator, dev: ?*device_mod.VkDevice) PipelineRegistry {
+        return PipelineRegistry{
+            .allocator = allocator,
+            .device = dev,
+            .shaders = shader.ShaderRegistry.init(allocator),
+            .cache = shader.PipelineCache.init(allocator),
+            .dynamic_pipelines = blk: {
+                var dynamic_pipelines: DynamicPipelines = .{};
+
+                inline for (dynamic_pipeline_map_field_specs) |spec| {
+                    @field(dynamic_pipelines, spec.field_name) = std.AutoHashMap(spec.key_type, *pipeline.VkPipeline).init(allocator);
+                }
+
+                break :blk dynamic_pipelines;
+            },
+        };
+    }
+
+    pub fn deinit(self: *PipelineRegistry) void {
+        self.shaders.deinit();
+        self.cache.deinit();
+
+        // Destroy all allocated pipelines
+        self.destroyPipelines();
+
+        self.deinitDynamicPipelineMapFieldSpecs(dynamic_pipeline_map_field_specs);
+    }
+
+    pub fn clearMulMatVecDynamic(self: *PipelineRegistry) void {
+        self.destroyDynamicPipelineMap(self.device, &self.dynamic_pipelines.mul_mat_vec);
+        self.destroyDynamicPipelineMap(self.device, &self.dynamic_pipelines.mul_mat_vec_id);
+    }
+
+    fn getEnsuredPipeline(
+        self: *PipelineRegistry,
+        comptime ensure_fn: anytype,
+        ensure_args: anytype,
+        comptime warn_fmt: []const u8,
+        warn_args: anytype,
+    ) ?*pipeline.VkPipeline {
+        const dev = self.device orelse return null;
+
+        return @call(.auto, ensure_fn, .{ self, dev } ++ ensure_args) catch |err| {
+            std.log.warn(warn_fmt, warn_args ++ .{err});
+            return null;
+        };
+    }
+
+    fn destroyPipelinePtr(self: *PipelineRegistry, dev: ?*device_mod.VkDevice, pp: *?*pipeline.VkPipeline) void {
+        if (pp.*) |p| {
+            p.deinit(dev, self.allocator);
+            pp.* = null;
+        }
+    }
+
+    fn destroyDynamicPipelineMap(
+        self: *PipelineRegistry,
+        dev: ?*device_mod.VkDevice,
+        map: anytype,
+    ) void {
+        var it = map.iterator();
+        while (it.next()) |entry| {
+            const p = entry.value_ptr.*;
+            p.deinit(dev, self.allocator);
+        }
+        map.clearRetainingCapacity();
+    }
+
+    fn createPipelinePtr(
+        self: *PipelineRegistry,
+        pipeline_name: []const u8,
+        push_constant_size: u32,
+        parameter_count: u32,
+        wg_denoms: [3]u32,
+        alignment: u32,
+    ) DynamicPipelineCreateError!*pipeline.VkPipeline {
+        const pipeline_name_owned = self.allocator.dupe(u8, pipeline_name) catch return error.OutOfMemory;
+        errdefer self.allocator.free(pipeline_name_owned);
+
+        const pipeline_ptr = self.allocator.create(pipeline.VkPipeline) catch return error.OutOfMemory;
+        errdefer self.allocator.destroy(pipeline_ptr);
+
+        pipeline_ptr.* = .{
+            .name = pipeline_name_owned,
+            .push_constant_size = push_constant_size,
+            .parameter_count = parameter_count,
+            .wg_denoms = wg_denoms,
+            .alignment = alignment,
+        };
+
+        return pipeline_ptr;
+    }
+
+    fn createPipelineByNamePtr(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        config: DynamicPipelineConfig,
+        spec: shader.SpecializationConstants,
+    ) DynamicPipelineCreateError!*pipeline.VkPipeline {
+        const pipeline_ptr = try self.createPipelinePtr(
+            config.pipeline_name,
+            config.push_constant_size,
+            config.parameter_count,
+            config.wg_denoms,
+            config.alignment,
+        );
+        errdefer pipeline_ptr.deinit(dev, self.allocator);
+
+        pipeline.create_pipeline_by_name(
+            dev,
+            pipeline_ptr,
+            config.shader_name,
+            config.parameter_count,
+            config.push_constant_size,
+            config.wg_denoms,
+            spec,
+            config.alignment,
+            config.disable_robustness,
+            config.require_full_subgroups,
+            config.required_subgroup_size,
+            self.allocator,
+        ) catch return error.PipelineCreationFailed;
+
+        if (!pipeline_ptr.initialized or pipeline_ptr.pipeline == .null_handle) {
+            return error.PipelineCreationFailed;
+        }
+
+        return pipeline_ptr;
+    }
+
+    fn destroyPipelineFieldSpecs(
+        self: *PipelineRegistry,
+        dev: ?*device_mod.VkDevice,
+        comptime specs: anytype,
+    ) void {
+        inline for (specs) |spec| {
+            self.destroyPipelinePtr(dev, &@field(self.pipelines, spec.slot_field));
+        }
+    }
+
+    fn destroyMatmulPipelineFieldSpecs(
+        self: *PipelineRegistry,
+        dev: ?*device_mod.VkDevice,
+        comptime specs: anytype,
+        comptime group_field: []const u8,
+    ) void {
+        inline for (specs) |spec| {
+            const groups = &@field(self, group_field);
+            const mp = &@field(groups.*, spec.slot_field);
+            mp.deinit(dev, self.allocator);
+        }
+    }
+
+    fn destroyDynamicPipelineMapFieldSpecs(
+        self: *PipelineRegistry,
+        dev: ?*device_mod.VkDevice,
+        comptime specs: anytype,
+    ) void {
+        inline for (specs) |spec| {
+            self.destroyDynamicPipelineMap(dev, &@field(self.dynamic_pipelines, spec.field_name));
+        }
+    }
+
+    fn deinitDynamicPipelineMapFieldSpecs(
+        self: *PipelineRegistry,
+        comptime specs: anytype,
+    ) void {
+        inline for (specs) |spec| {
+            @field(self.dynamic_pipelines, spec.field_name).deinit();
+        }
+    }
+
+    fn lookupFixedPipeline(
+        self: *const PipelineRegistry,
+        op: ops.GgmlOp,
+        comptime specs: []const FixedOpLookupSpec,
+    ) ?*pipeline.VkPipeline {
+        inline for (specs) |spec| {
+            if (op == spec.op) {
+                return @field(self.pipelines, spec.slot_field);
+            }
+        }
+
+        return null;
+    }
+
+    fn lookupBinaryPipeline(
+        self: *const PipelineRegistry,
+        op: ops.GgmlOp,
+        pipeline_type: ops.GgmlType,
+    ) ?*pipeline.VkPipeline {
+        inline for (binary_pipeline_lookup_specs) |spec| {
+            if (op == spec.op) {
+                return switch (pipeline_type) {
+                    .f32 => @field(self.pipelines, spec.f32_slot_field),
+                    .f16 => if (spec.f16_slot_field) |field| @field(self.pipelines, field) else null,
+                    else => null,
+                };
+            }
+        }
+
+        return null;
+    }
+
+    fn lookupTypedPipeline(
+        self: *const PipelineRegistry,
+        pipeline_type: ops.GgmlType,
+        comptime specs: []const TypePipelineLookupSpec,
+    ) ?*pipeline.VkPipeline {
+        inline for (specs) |spec| {
+            if (pipeline_type == spec.pipeline_type) {
+                return @field(self.pipelines, spec.slot_field);
+            }
+        }
+
+        return null;
+    }
+
+    fn destroyPipelines(self: *PipelineRegistry) void {
+        const dev = self.device;
+
+        self.destroyPipelineFieldSpecs(dev, all_static_pipeline_specs);
+        self.destroyPipelineFieldSpecs(dev, resolved_device_pipeline_specs);
+
+        self.destroyPipelineFieldSpecs(dev, runtime_destroy_pipeline_specs);
+        self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_pipelines");
+        self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_pipelines_q8_1");
+        self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_id_pipelines");
+        self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_id_pipelines_f16");
+        self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_id_pipelines_q8_1");
+        self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_id_pipelines_bf16");
+        self.destroyDynamicPipelineMapFieldSpecs(dev, dynamic_pipeline_map_field_specs);
+    }
+
+    // ========================================================================
+    // Pipeline Lookup Functions
+    // ========================================================================
+
+    /// Get pipeline for binary operation
+    /// Ported from vendor pattern in ggml_vk_build_graph (line 8500+)
+    pub fn getPipelineForBinaryOp(
+        self: *PipelineRegistry,
+        op: ops.GgmlOp,
+        src0_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+    ) ?*pipeline.VkPipeline {
+        const all_f32 = src0_type == .f32 and src1_type == .f32 and dst_type == .f32;
+        const all_f16 = src0_type == .f16 and src1_type == .f16 and dst_type == .f16;
+
+        if (all_f32) {
+            return self.lookupBinaryPipeline(op, .f32);
+        }
+        if (all_f16) {
+            return self.lookupBinaryPipeline(op, .f16);
+        }
+
+        return self.getEnsuredPipeline(
+            ensureBinaryElementwisePipeline,
+            .{ op, src0_type, src1_type, dst_type },
+            "Failed to ensure mixed binary pipeline {s} for {s}/{s}->{s}: {}",
+            .{ opToName(op), typeToName(src0_type), typeToName(src1_type), typeToName(dst_type) },
+        );
+    }
+
+    fn ensureBinaryElementwisePipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        op: ops.GgmlOp,
+        src0_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        const valid_src0 = src0_type == .f32 or src0_type == .f16;
+        const valid_src1 = src1_type == .f32 or src1_type == .f16;
+        const valid_dst = dst_type == .f32 or dst_type == .f16;
+        if (!valid_src0 or !valid_src1 or !valid_dst) return null;
+
+        if ((src0_type == .f32 and src1_type == .f32 and dst_type == .f32) or
+            (src0_type == .f16 and src1_type == .f16 and dst_type == .f16))
+        {
+            return null;
+        }
+
+        var base_buf: [96]u8 = undefined;
+        var rte_buf: [112]u8 = undefined;
+        const resolved = resolveBinaryElementwiseShaderName(
+            dev,
+            op,
+            src0_type,
+            src1_type,
+            dst_type,
+            base_buf[0..],
+            rte_buf[0..],
+        ) orelse return null;
+
+        const key: u64 = (@as(u64, @intFromEnum(op)) << 32) |
+            (@as(u64, @intFromEnum(src0_type)) << 24) |
+            (@as(u64, @intFromEnum(src1_type)) << 16) |
+            (@as(u64, @intFromEnum(dst_type)) << 8) |
+            resolved.used_rte;
+
+        if (self.dynamic_pipelines.binary_elementwise.get(key)) |pipeline_ptr| {
+            return pipeline_ptr;
+        }
+
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+        try spec.append(@as(u32, 0));
+
+        return try self.ensureCachedDynamicPipeline(
+            dev,
+            &self.dynamic_pipelines.binary_elementwise,
+            key,
+            .{
+                .pipeline_name = resolved.name,
+                .shader_name = resolved.name,
+                .push_constant_size = @sizeOf(push_constants.OpBinaryPushConstants),
+                .parameter_count = 3,
+                .wg_denoms = .{ 512, 1, 1 },
+                .alignment = 1,
+            },
+            spec,
+        );
+    }
+
+    /// Get pipeline for unary operation
+    pub fn getPipelineForUnaryOp(
+        self: *const PipelineRegistry,
+        op: ops.GgmlOp,
+        src_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+    ) ?*pipeline.VkPipeline {
+        _ = dst_type;
+
+        if (src_type != .f32) return null;
+
+        return self.lookupFixedPipeline(op, unary_pipeline_lookup_specs[0..]);
+    }
+
+    /// Get pipeline for normalization operation
+    pub fn getPipelineForNormOp(
+        self: *const PipelineRegistry,
+        op: ops.GgmlOp,
+        src_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+    ) ?*pipeline.VkPipeline {
+        // Matches vendor Vulkan backend: norm-family ops are wired for f32->f32.
+        if (src_type != .f32 or dst_type != .f32) return null;
+
+        return self.lookupFixedPipeline(op, norm_pipeline_lookup_specs[0..]);
+    }
+
+    /// Get pipeline for matrix multiplication
+    /// Ported from vendor pattern: select L/M/S variant based on matrix dimensions
+    pub fn getPipelineForMulMat(
+        self: *const PipelineRegistry,
+        src_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) ?*pipeline.VkPipeline {
+        const groups = switch (src1_type) {
+            .q8_1 => &self.matmul_pipelines_q8_1,
+            else => &self.matmul_pipelines,
+        };
+        const mp = getMatmulPipelineGroup(groups, src_type) orelse return null;
+
+        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
+        // ggml_vk_guess_matmul_pipeline() + aligned selection in ggml_vk_mul_mat().
+        // Vendor picks the size family from M/N and only uses the aligned variant when
+        // K is already padded for that family and the problem is not tiny.
+        if ((mp.s != null and (m <= self.mul_mat_threshold_m or n <= self.mul_mat_threshold_m)) or
+            (mp.m == null and mp.l == null))
+        {
+            return selectMatmulPipelineOrder(mp, .small, .medium, .large, m, n, k);
+        }
+
+        if ((mp.m != null and (m <= self.mul_mat_threshold_l or n <= self.mul_mat_threshold_l)) or
+            mp.l == null)
+        {
+            return selectMatmulPipelineOrder(mp, .medium, .small, .large, m, n, k);
+        }
+
+        return selectMatmulPipelineOrder(mp, .large, .medium, .small, m, n, k);
+    }
+
+    pub fn getPipelineForMulMatId(
+        self: *const PipelineRegistry,
+        src_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) ?*pipeline.VkPipeline {
+        const groups = switch (src1_type) {
+            .f32 => &self.matmul_id_pipelines,
+            .f16 => &self.matmul_id_pipelines_f16,
+            .q8_1 => &self.matmul_id_pipelines_q8_1,
+            .bf16 => &self.matmul_id_pipelines_bf16,
+            else => return null,
+        };
+
+        const mp = getMatmulPipelineGroup(groups, src_type) orelse return null;
+
+        if (self.device) |dev| {
+            const src_type_index: usize = @intFromEnum(src_type);
+            if (src_type_index < dev.mul_mat_id_l.len) {
+                const supports_large = dev.mul_mat_id_l[src_type_index];
+                const supports_medium = dev.mul_mat_id_m[src_type_index];
+                const supports_small = dev.mul_mat_id_s[src_type_index];
+
+                if (dev.coopmat2) {
+                    const crossover_large: u32 = if (mp.m) |medium| medium.wg_denoms[1] else 64;
+                    if ((supports_large and n > crossover_large) or (!supports_medium and !supports_small)) {
+                        return selectMatmulPipelineOrder(mp, .large, .medium, .small, m, n, k);
+                    }
+
+                    const crossover_medium: u32 = if (mp.s) |small| small.wg_denoms[1] else 32;
+                    if ((supports_medium and n > crossover_medium) or !supports_small) {
+                        return selectMatmulPipelineOrder(mp, .medium, .small, .large, m, n, k);
+                    }
+
+                    return selectMatmulPipelineOrder(mp, .small, .medium, .large, m, n, k);
+                }
+
+                if ((supports_small and (m <= 32 or n <= 32)) or (!supports_medium and !supports_large)) {
+                    return selectMatmulPipelineOrder(mp, .small, .medium, .large, m, n, k);
+                }
+
+                if ((supports_medium and (m <= 64 or n <= 64)) or !supports_large) {
+                    return selectMatmulPipelineOrder(mp, .medium, .small, .large, m, n, k);
+                }
+
+                return selectMatmulPipelineOrder(mp, .large, .medium, .small, m, n, k);
+            }
+        }
+
+        if (m <= 32 or n <= 32) {
+            return selectMatmulPipelineOrder(mp, .small, .medium, .large, m, n, k);
+        }
+        if (m <= 64 or n <= 64) {
+            return selectMatmulPipelineOrder(mp, .medium, .small, .large, m, n, k);
+        }
+
+        return selectMatmulPipelineOrder(mp, .large, .medium, .small, m, n, k);
+    }
+
+    const MatmulSizeFamily = enum {
+        small,
+        medium,
+        large,
+    };
+
+    fn getMatmulPipelineGroup(
+        groups: *const MatmulPipelines,
+        src_type: ops.GgmlType,
+    ) ?*const pipeline.VkMatmulPipeline {
+        return switch (src_type) {
+            .f32 => &groups.f32,
+            .f16 => &groups.f16,
+            .bf16 => &groups.bf16,
+            .q4_0 => &groups.q4_0,
+            .q4_1 => &groups.q4_1,
+            .q5_0 => &groups.q5_0,
+            .q5_1 => &groups.q5_1,
+            .q8_0 => &groups.q8_0,
+            .q2_k => &groups.q2_k,
+            .q3_k => &groups.q3_k,
+            .q4_k => &groups.q4_k,
+            .q5_k => &groups.q5_k,
+            .q6_k => &groups.q6_k,
+            .iq1_s => &groups.iq1_s,
+            .iq1_m => &groups.iq1_m,
+            .iq2_xxs => &groups.iq2_xxs,
+            .iq2_xs => &groups.iq2_xs,
+            .iq2_s => &groups.iq2_s,
+            .iq3_xxs => &groups.iq3_xxs,
+            .iq3_s => &groups.iq3_s,
+            .iq4_xs => &groups.iq4_xs,
+            .iq4_nl => &groups.iq4_nl,
+            else => null,
+        };
+    }
+
+    fn selectMatmulPipelineOrder(
+        mp: *const pipeline.VkMatmulPipeline,
+        first: MatmulSizeFamily,
+        second: MatmulSizeFamily,
+        third: MatmulSizeFamily,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) ?*pipeline.VkPipeline {
+        return selectMatmulPipelineFamily(mp, first, m, n, k) orelse
+            selectMatmulPipelineFamily(mp, second, m, n, k) orelse
+            selectMatmulPipelineFamily(mp, third, m, n, k);
+    }
+
+    fn selectMatmulPipelineFamily(
+        mp: *const pipeline.VkMatmulPipeline,
+        family: MatmulSizeFamily,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) ?*pipeline.VkPipeline {
+        return switch (family) {
+            .small => selectMatmulPipelineSlot(mp.s, mp.a_s, m, n, k),
+            .medium => selectMatmulPipelineSlot(mp.m, mp.a_m, m, n, k),
+            .large => selectMatmulPipelineSlot(mp.l, mp.a_l, m, n, k),
+        };
+    }
+
+    fn selectMatmulPipelineSlot(
+        base: ?*pipeline.VkPipeline,
+        aligned: ?*pipeline.VkPipeline,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) ?*pipeline.VkPipeline {
+        if (aligned) |aligned_pipeline| {
+            if (m > 8 and n > 8 and aligned_pipeline.alignment > 0 and (k % aligned_pipeline.alignment) == 0) {
+                return aligned_pipeline;
+            }
+        }
+
+        return base;
+    }
+
+    const VendorF32MatmulKind = enum {
+        cm1,
+        scalar,
+    };
+
+    const VendorMatmulShaderNames = struct {
+        kind: VendorF32MatmulKind,
+        base: []const u8,
+        aligned: []const u8,
+    };
+
+    const ResolvedVendorMatmulShader = struct {
+        kind: VendorF32MatmulKind,
+        name: []const u8,
+    };
+
+    fn resolveVendorMatmulShaderName(
+        dev: *const device_mod.VkDevice,
+        base_name: []const u8,
+        cm1_buf: []u8,
+        fp32_buf: []u8,
+    ) ?ResolvedVendorMatmulShader {
+        const cm1_name = std.fmt.bufPrint(cm1_buf, "{s}_cm1", .{base_name}) catch return null;
+        if (dev.coopmat_support and dev.getShader(cm1_name) != null) {
+            return .{ .kind = .cm1, .name = cm1_name };
+        }
+
+        if (dev.fp16 and dev.getShader(base_name) != null) {
+            return .{ .kind = .scalar, .name = base_name };
+        }
+
+        const fp32_name = std.fmt.bufPrint(fp32_buf, "{s}_fp32", .{base_name}) catch return null;
+        if (dev.getShader(fp32_name) != null) {
+            return .{ .kind = .scalar, .name = fp32_name };
+        }
+
+        if (dev.getShader(base_name) != null) {
+            return .{ .kind = .scalar, .name = base_name };
+        }
+
+        if (dev.getShader(cm1_name) != null) {
+            return .{ .kind = .cm1, .name = cm1_name };
+        }
+
+        return null;
+    }
+
+    fn resolveVendorF32MatmulShaderNames(
+        dev: *const device_mod.VkDevice,
+        base_cm1_buf: []u8,
+        base_fp32_buf: []u8,
+        aligned_cm1_buf: []u8,
+        aligned_fp32_buf: []u8,
+    ) ?VendorMatmulShaderNames {
+        const base = resolveVendorMatmulShaderName(dev, "matmul_f32_f32", base_cm1_buf, base_fp32_buf) orelse return null;
+        const aligned = resolveVendorMatmulShaderName(dev, "matmul_f32_f32_aligned", aligned_cm1_buf, aligned_fp32_buf) orelse return null;
+
+        return .{
+            .kind = if (base.kind == .cm1 or aligned.kind == .cm1) .cm1 else .scalar,
+            .base = base.name,
+            .aligned = aligned.name,
+        };
+    }
+
+    fn resolveVendorBf16MatmulShaderNames(
+        dev: *const device_mod.VkDevice,
+        base_cm1_buf: []u8,
+        base_fp32_buf: []u8,
+        aligned_cm1_buf: []u8,
+        aligned_fp32_buf: []u8,
+    ) ?VendorMatmulShaderNames {
+        const base = resolveVendorMatmulShaderName(dev, "matmul_bf16", base_cm1_buf, base_fp32_buf) orelse return null;
+        const aligned = resolveVendorMatmulShaderName(dev, "matmul_bf16_aligned", aligned_cm1_buf, aligned_fp32_buf) orelse return null;
+
+        return .{
+            .kind = if (base.kind == .cm1 or aligned.kind == .cm1) .cm1 else .scalar,
+            .base = base.name,
+            .aligned = aligned.name,
+        };
+    }
+
+    fn matmulVariantEnabled(dev: *const device_mod.VkDevice, src_type: ops.GgmlType, variant: shader.PipelineVariant) bool {
+        const type_index: usize = @intFromEnum(src_type);
+        return switch (variant) {
+            .large => dev.mul_mat_l[type_index],
+            .medium => dev.mul_mat_m[type_index],
+            .small => dev.mul_mat_s[type_index],
+        };
+    }
+
+    fn buildVendorF32MatmulSpec(
+        allocator: std.mem.Allocator,
+        dev: *const device_mod.VkDevice,
+        family: VendorMatmulShaderNames,
+        variant: shader.PipelineVariant,
+    ) !shader.SpecializationConstants {
+        const use_coop_dims = family.kind == .cm1 or dev.coopmat_support;
+
+        const coop_tm = if (use_coop_dims and dev.coopmat_m != 0) dev.coopmat_m else 4;
+        const coop_tn = if (use_coop_dims and dev.coopmat_n != 0) dev.coopmat_n else 4;
+        const coop_tk = if (use_coop_dims and dev.coopmat_k != 0) dev.coopmat_k else 1;
+
+        return switch (variant) {
+            .large => shader.SpecializationConstants.warptileLargeStandard(allocator, dev.subgroup_size, coop_tm, coop_tn, coop_tk),
+            .medium => shader.SpecializationConstants.warptileMediumStandard(allocator, dev.subgroup_size, coop_tm, if (use_coop_dims) coop_tn else 2, coop_tk),
+            .small => shader.SpecializationConstants.warptileSmallStandard(allocator, dev.subgroup_size, if (use_coop_dims) coop_tm else 2, if (use_coop_dims) coop_tn else 2, coop_tk),
+        };
+    }
+
+    fn buildStandardMatmulSpecWithSubgroupSize(
+        allocator: std.mem.Allocator,
+        dev: *const device_mod.VkDevice,
+        variant: shader.PipelineVariant,
+        subgroup_size: u32,
+    ) !shader.SpecializationConstants {
+        const use_coop_dims = dev.coopmat_support;
+
+        const coop_tm = if (use_coop_dims and dev.coopmat_m != 0) dev.coopmat_m else 4;
+        const coop_tn = if (use_coop_dims and dev.coopmat_n != 0) dev.coopmat_n else 4;
+        const coop_tk = if (use_coop_dims and dev.coopmat_k != 0) dev.coopmat_k else 1;
+
+        return switch (variant) {
+            .large => shader.SpecializationConstants.warptileLargeStandard(allocator, subgroup_size, coop_tm, coop_tn, coop_tk),
+            .medium => shader.SpecializationConstants.warptileMediumStandard(allocator, subgroup_size, coop_tm, if (use_coop_dims) coop_tn else 2, coop_tk),
+            .small => shader.SpecializationConstants.warptileSmallStandard(allocator, subgroup_size, if (use_coop_dims) coop_tm else 2, if (use_coop_dims) coop_tn else 2, coop_tk),
+        };
+    }
+
+    fn createVendorMatmulPipelineSlot(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        slot: *?*pipeline.VkPipeline,
+        src_type: ops.GgmlType,
+        family_kind: VendorF32MatmulKind,
+        pipeline_name: []const u8,
+        shader_name: []const u8,
+        variant: shader.PipelineVariant,
+        wg_denoms: [3]u32,
+        alignment: u32,
+        is_aligned_variant: bool,
+    ) bool {
+        if (slot.* != null or dev.getShader(shader_name) == null or !matmulVariantEnabled(dev, src_type, variant)) return false;
+
+        const pipeline_ptr = self.createPipelinePtr(
+            pipeline_name,
+            @sizeOf(push_constants.MatMatPushConstants),
+            3,
+            wg_denoms,
+            alignment,
+        ) catch return false;
+        errdefer pipeline_ptr.deinit(dev, self.allocator);
+
+        var spec = buildVendorF32MatmulSpec(
+            self.allocator,
+            dev,
+            .{ .kind = family_kind, .base = shader_name, .aligned = shader_name },
+            variant,
+        ) catch return false;
+        defer spec.deinit();
+
+        const require_full_subgroups = family_kind == .cm1;
+
+        pipeline.create_pipeline_by_name(
+            dev,
+            pipeline_ptr,
+            shader_name,
+            3,
+            @sizeOf(push_constants.MatMatPushConstants),
+            wg_denoms,
+            spec,
+            alignment,
+            false,
+            require_full_subgroups,
+            0,
+            self.allocator,
+        ) catch |err| {
+            std.log.warn(
+                "Failed to create {s} pipeline from {s} ({s} variant): {}",
+                .{ pipeline_name, shader_name, if (is_aligned_variant) "aligned" else "base", err },
+            );
+            return false;
+        };
+
+        if (!pipeline_ptr.initialized or pipeline_ptr.pipeline == .null_handle) {
+            return false;
+        }
+
+        slot.* = pipeline_ptr;
+        return true;
+    }
+
+    fn ensureRuntimeSlotPipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        slot: *?*pipeline.VkPipeline,
+        config: DynamicPipelineConfig,
+        spec: shader.SpecializationConstants,
+    ) DynamicPipelineCreateError!*pipeline.VkPipeline {
+        if (slot.*) |existing| {
+            return existing;
+        }
+        if (dev.getShader(config.shader_name) == null) {
+            return error.ShaderNotFound;
+        }
+
+        const pipeline_ptr = try self.createPipelineByNamePtr(dev, config, spec);
+
+        slot.* = pipeline_ptr;
+        return pipeline_ptr;
+    }
+
+    fn ensureCachedDynamicPipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        map: anytype,
+        key: anytype,
+        config: DynamicPipelineConfig,
+        spec: shader.SpecializationConstants,
+    ) DynamicPipelineCreateError!*pipeline.VkPipeline {
+        if (map.get(key)) |existing| {
+            return existing;
+        }
+        if (dev.getShader(config.shader_name) == null) {
+            return error.ShaderNotFound;
+        }
+
+        const pipeline_ptr = try self.createPipelineByNamePtr(dev, config, spec);
+        errdefer pipeline_ptr.deinit(dev, self.allocator);
+
+        map.put(key, pipeline_ptr) catch return error.OutOfMemory;
+        return pipeline_ptr;
+    }
+
+    fn createMatmulPipelineSlotByName(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        slot: *?*pipeline.VkPipeline,
+        pipeline_name: []const u8,
+        shader_name: []const u8,
+        variant: shader.PipelineVariant,
+    ) bool {
+        return self.createMatmulPipelineSlotByNameEx(
+            dev,
+            slot,
+            pipeline_name,
+            shader_name,
+            variant,
+            @sizeOf(push_constants.MatMatPushConstants),
+            3,
+            dev.subgroup_size,
+            false,
+            0,
+        );
+    }
+
+    fn createMatmulPipelineSlotByNameEx(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        slot: *?*pipeline.VkPipeline,
+        pipeline_name: []const u8,
+        shader_name: []const u8,
+        variant: shader.PipelineVariant,
+        push_constant_size: u32,
+        parameter_count: u32,
+        spec_subgroup_size: u32,
+        require_full_subgroups: bool,
+        required_subgroup_size: u32,
+    ) bool {
+        if (slot.* != null) return false;
+
+        var spec = buildStandardMatmulSpecWithSubgroupSize(self.allocator, dev, variant, spec_subgroup_size) catch return false;
+        defer spec.deinit();
+
+        _ = self.ensureRuntimeSlotPipeline(
+            dev,
+            slot,
+            .{
+                .pipeline_name = pipeline_name,
+                .shader_name = shader_name,
+                .push_constant_size = push_constant_size,
+                .parameter_count = parameter_count,
+                .wg_denoms = matmulVariantWgDenoms(variant),
+                .alignment = matmulVariantAlignment(variant),
+                .require_full_subgroups = require_full_subgroups,
+                .required_subgroup_size = required_subgroup_size,
+            },
+            spec,
+        ) catch |err| {
+            if (err != error.ShaderNotFound) {
+                std.log.warn("Failed to create {s} pipeline from {s}: {}", .{ pipeline_name, shader_name, err });
+            }
+            return false;
+        };
+
+        return true;
+    }
+
+    fn loadMatmulF16Pipelines(self: *PipelineRegistry, dev: *device_mod.VkDevice) usize {
+        var loaded_count: usize = 0;
+
+        inline for (matmul_f16_load_specs) |spec| {
+            if (self.createMatmulPipelineSlotByName(
+                dev,
+                &@field(self.matmul_pipelines.f16, spec.slot_field),
+                spec.pipeline_name,
+                "matmul_f16",
+                spec.variant,
+            )) {
+                loaded_count += 1;
+            }
+        }
+
+        return loaded_count;
+    }
+
+    fn loadMatmulBf16Pipelines(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        family: VendorMatmulShaderNames,
+    ) usize {
+        var loaded_count: usize = 0;
+
+        inline for (matmul_bf16_load_specs) |spec| {
+            if (self.createVendorMatmulPipelineSlot(
+                dev,
+                &@field(self.matmul_pipelines.bf16, spec.slot_field),
+                .bf16,
+                family.kind,
+                spec.pipeline_name,
+                if (spec.aligned) family.aligned else family.base,
+                spec.variant,
+                matmulVariantWgDenoms(spec.variant),
+                matmulVariantAlignment(spec.variant),
+                spec.aligned,
+            )) {
+                loaded_count += 1;
+            }
+        }
+
+        return loaded_count;
+    }
+
+    fn loadMatmulIdPipelines(self: *PipelineRegistry, dev: *device_mod.VkDevice) usize {
+        var loaded_count: usize = 0;
+
+        loaded_count += self.loadTypedMatmulIdPipelines(dev, matmul_id_f32_input_load_specs[0..], "matmul_id_pipelines");
+        loaded_count += self.loadTypedMatmulIdPipelines(dev, matmul_id_f16_input_load_specs[0..], "matmul_id_pipelines_f16");
+        loaded_count += self.loadTypedMatmulIdPipelines(dev, matmul_id_q8_1_input_load_specs[0..], "matmul_id_pipelines_q8_1");
+        loaded_count += self.loadTypedMatmulIdPipelines(dev, matmul_id_bf16_input_load_specs[0..], "matmul_id_pipelines_bf16");
+
+        return loaded_count;
+    }
+
+    fn loadTypedMatmulIdPipelines(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        comptime specs: []const TypedMatmulLoadSpec,
+        comptime group_field: []const u8,
+    ) usize {
+        var loaded_count: usize = 0;
+
+        inline for (specs) |spec| {
+            var cm1_name_buf: [128]u8 = undefined;
+            var fp32_name_buf: [128]u8 = undefined;
+            if (resolveVendorMatmulShaderName(dev, spec.shader_name, cm1_name_buf[0..], fp32_name_buf[0..])) |resolved| {
+                var subgroup_name_buf: [160]u8 = undefined;
+                const shader_name, const spec_subgroup_size, const require_full_subgroups, const required_subgroup_size = blk: {
+                    if (shouldUseSubgroupMatmulIdShader(dev, resolved.name)) {
+                        if (resolveSubgroupMatmulIdShaderName(resolved.name, &subgroup_name_buf)) |subgroup_shader_name| {
+                            if (dev.getShader(subgroup_shader_name) == null) {
+                                break :blk .{ resolved.name, dev.subgroup_size, false, 0 };
+                            }
+                            const subgroup_size = matmulIdSubgroupSize16(dev);
+                            break :blk .{ subgroup_shader_name, subgroup_size, true, subgroup_size };
+                        }
+                    }
+                    break :blk .{ resolved.name, dev.subgroup_size, false, 0 };
+                };
+
+                const groups = &@field(self, group_field);
+                const group = &@field(groups.*, spec.family_field);
+                if (self.createMatmulPipelineSlotByNameEx(
+                    dev,
+                    &@field(group.*, spec.slot_field),
+                    spec.pipeline_name,
+                    shader_name,
+                    spec.variant,
+                    spec.push_constant_size,
+                    spec.parameter_count,
+                    spec_subgroup_size,
+                    require_full_subgroups,
+                    required_subgroup_size,
+                )) {
+                    loaded_count += 1;
+                }
+            }
+        }
+
+        return loaded_count;
+    }
+
+    fn shouldUseSubgroupMatmulIdShader(dev: *const device_mod.VkDevice, shader_name: []const u8) bool {
+        if (!std.mem.startsWith(u8, shader_name, "matmul_id_")) {
+            return false;
+        }
+
+        const subgroup_min_size_16 = (!dev.subgroup_size_control and dev.subgroup_size >= 16) or
+            (dev.subgroup_size_control and dev.subgroup_max_size >= 16);
+
+        return dev.subgroup_ballot and dev.subgroup_require_full_support and subgroup_min_size_16;
+    }
+
+    fn resolveSubgroupMatmulIdShaderName(base_shader_name: []const u8, buf: []u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, base_shader_name, "matmul_id_")) return null;
+
+        return std.fmt.bufPrint(buf, "matmul_id_subgroup_{s}", .{base_shader_name["matmul_id_".len..]}) catch null;
+    }
+
+    fn matmulIdSubgroupSize16(dev: *const device_mod.VkDevice) u32 {
+        const mul_mat_subgroup_size = if (dev.vendor_id == 0x8086 and dev.subgroup_size_control)
+            dev.subgroup_min_size
+        else
+            dev.subgroup_size;
+
+        return @max(mul_mat_subgroup_size, 16);
+    }
+
+    fn loadMatmulF32Pipelines(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        family: VendorMatmulShaderNames,
+    ) usize {
+        var loaded_count: usize = 0;
+
+        inline for (matmul_f32_load_specs) |spec| {
+            if (self.createVendorMatmulPipelineSlot(
+                dev,
+                &@field(self.matmul_pipelines.f32, spec.slot_field),
+                .f32,
+                family.kind,
+                spec.pipeline_name,
+                if (spec.aligned) family.aligned else family.base,
+                spec.variant,
+                matmulVariantWgDenoms(spec.variant),
+                matmulVariantAlignment(spec.variant),
+                spec.aligned,
+            )) {
+                loaded_count += 1;
+            }
+        }
+
+        return loaded_count;
+    }
+
+    fn loadTypedMatmulF32InputPipelines(self: *PipelineRegistry, dev: *device_mod.VkDevice) usize {
+        var loaded_count: usize = 0;
+
+        inline for (matmul_f32_input_load_specs) |spec| {
+            var cm1_name_buf: [128]u8 = undefined;
+            var fp32_name_buf: [128]u8 = undefined;
+            if (resolveVendorMatmulShaderName(dev, spec.shader_name, cm1_name_buf[0..], fp32_name_buf[0..])) |resolved| {
+                const family_type: ops.GgmlType = @field(ops.GgmlType, spec.family_field);
+                const group = &@field(self.matmul_pipelines, spec.family_field);
+                if (self.createVendorMatmulPipelineSlot(
+                    dev,
+                    &@field(group.*, spec.slot_field),
+                    family_type,
+                    resolved.kind,
+                    spec.pipeline_name,
+                    resolved.name,
+                    spec.variant,
+                    matmulVariantWgDenoms(spec.variant),
+                    matmulVariantAlignment(spec.variant),
+                    spec.aligned,
+                )) {
+                    loaded_count += 1;
+                }
+            }
+        }
+
+        return loaded_count;
+    }
+
+    fn loadTypedMatmulQ8_1InputPipelines(self: *PipelineRegistry, dev: *device_mod.VkDevice) usize {
+        var loaded_count: usize = 0;
+
+        inline for (matmul_q8_1_input_load_specs) |spec| {
+            var cm1_name_buf: [128]u8 = undefined;
+            var fp32_name_buf: [128]u8 = undefined;
+            if (resolveVendorMatmulShaderName(dev, spec.shader_name, cm1_name_buf[0..], fp32_name_buf[0..])) |resolved| {
+                const family_type: ops.GgmlType = @field(ops.GgmlType, spec.family_field);
+                const group = &@field(self.matmul_pipelines_q8_1, spec.family_field);
+                if (self.createVendorMatmulPipelineSlot(
+                    dev,
+                    &@field(group.*, spec.slot_field),
+                    family_type,
+                    resolved.kind,
+                    spec.pipeline_name,
+                    resolved.name,
+                    spec.variant,
+                    matmulVariantWgDenoms(spec.variant),
+                    matmulVariantAlignment(spec.variant),
+                    spec.aligned,
+                )) {
+                    loaded_count += 1;
+                }
+            }
+        }
+
+        return loaded_count;
+    }
+
+    fn resolveMulMatVecShaderName(
+        dev: *const device_mod.VkDevice,
+        tuning: MulMatVecTuning,
+        base_name: []const u8,
+        subgroup_buf_primary: []u8,
+        subgroup_buf_secondary: []u8,
+    ) DynamicPipelineCreateError![]const u8 {
+        const force_base = (env.getString("GGML_MATVEC_FORCE_BASE") != null) or dev.force_matvec_base;
+        if (!force_base and tuning.use_subgroup_shader) {
+            const prefer_no_shmem = tuning.required_subgroup_size > 0 and tuning.wg_size == tuning.required_subgroup_size;
+            const primary_suffix: []const u8 = if (prefer_no_shmem) "_subgroup_no_shmem" else "_subgroup";
+            const secondary_suffix: []const u8 = if (prefer_no_shmem) "_subgroup" else "_subgroup_no_shmem";
+
+            const primary_name = try dynamicName(subgroup_buf_primary, "{s}{s}", .{ base_name, primary_suffix });
+            if (dev.getShader(primary_name) != null) {
+                return primary_name;
+            }
+
+            const secondary_name = try dynamicName(subgroup_buf_secondary, "{s}{s}", .{ base_name, secondary_suffix });
+            if (dev.getShader(secondary_name) != null) {
+                return secondary_name;
+            }
+
+            if (env.getString("GGML_TRACE_PIPELINE_CREATION") != null) {
+                std.debug.print("debug: subgroup shaders '{s}' and '{s}' not found, falling back to '{s}'\n", .{ primary_name, secondary_name, base_name });
+            }
+            return base_name;
+        }
+
+        if (force_base and env.getString("GGML_TRACE_PIPELINE_CREATION") != null) {
+            std.debug.print("debug: forcing base matvec shader for '{s}' via GGML_MATVEC_FORCE_BASE\n", .{base_name});
+        } else if (env.getString("GGML_TRACE_PIPELINE_CREATION") != null) {
+            std.debug.print("debug: use_subgroup_shader=false for {s}, dev.subgroup_arithmetic={}\n", .{ base_name, dev.subgroup_arithmetic });
+        }
+
+        return base_name;
+    }
+
+    fn ensureMulMatVecPipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        src0_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+        n_cols: u32,
+        m: u32,
+        k: u32,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        if (n_cols == 0 or n_cols > ops.MUL_MAT_VEC_MAX_COLS) return null;
+        if (src1_type == .q8_1 and !supportsQ8_1MatVecSrcType(src0_type)) return null;
+
+        const tuning = mulMatVecTuning(dev, src0_type, src1_type, m, k) orelse return null;
+
+        var name_buf: [128]u8 = undefined;
+        const base_name = (try mulMatVecPipelineName(name_buf[0..], src0_type, src1_type, dst_type)) orelse return null;
+
+        var subgroup_buf_primary: [192]u8 = undefined;
+        var subgroup_buf_secondary: [192]u8 = undefined;
+        const shader_name = try resolveMulMatVecShaderName(dev, tuning, base_name, subgroup_buf_primary[0..], subgroup_buf_secondary[0..]);
+
+        const key = hashedDynamicPipelineKey(
+            [_]u32{
+                @intFromEnum(src0_type),
+                @intFromEnum(src1_type),
+                @intFromEnum(dst_type),
+                n_cols,
+                tuning.wg_size,
+                tuning.rows_per_shader,
+                tuning.required_subgroup_size,
+                (@as(u32, @intFromBool(tuning.require_full_subgroups)) << 1) | @as(u32, @intFromBool(tuning.use_subgroup_shader)),
+            },
+            shader_name,
+        );
+
+        if (self.dynamic_pipelines.mul_mat_vec.get(key)) |p| return p;
+
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+
+        if (env.getString("GGML_DEBUG_SPEC_CONST") != null) {
+            std.debug.print("SPEC_CONST: Creating pipeline with wg_size={} rows_per_shader={} NUM_COLS={}\n", .{ tuning.wg_size, tuning.rows_per_shader, n_cols });
+        }
+        spec.appendSlice(&[_]u32{ tuning.wg_size, tuning.rows_per_shader, n_cols }) catch return error.OutOfMemory;
+
+        return try self.ensureCachedDynamicPipeline(
+            dev,
+            &self.dynamic_pipelines.mul_mat_vec,
+            key,
+            .{
+                .pipeline_name = shader_name,
+                .shader_name = shader_name,
+                .push_constant_size = @sizeOf(push_constants.MatVecPushConstants),
+                .parameter_count = 5,
+                .wg_denoms = .{ tuning.rows_per_shader, 1, 1 },
+                .alignment = 1,
+                .require_full_subgroups = tuning.require_full_subgroups,
+                .required_subgroup_size = tuning.required_subgroup_size,
+            },
+            spec,
+        );
+    }
+
+    /// Get (or create) a pipeline for matrix-vector multiplication.
+    /// Backed by vendored shader pack (mul_mat_vec_*).
+    ///
+    /// Ported conceptually from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
+    /// `ggml_vk_get_mul_mat_vec` shader selection and creation.
+    pub fn getPipelineForMulMatVec(
+        self: *PipelineRegistry,
+        src0_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+        n_cols: u32,
+        m: u32,
+        k: u32,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureMulMatVecPipeline,
+            .{ src0_type, src1_type, dst_type, n_cols, m, k },
+            "Failed to ensure mul_mat_vec pipeline for {s}/{s}->{s} cols={d} m={d} k={d}: {}",
+            .{ typeToName(src0_type), typeToName(src1_type), typeToName(dst_type), n_cols, m, k },
+        );
+    }
+
+    fn ensureMulMatVecIdPipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        src0_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+        m: u32,
+        k: u32,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        if ((src1_type != .f32 and src1_type != .q8_1) or dst_type != .f32) return null;
+        if (src1_type == .q8_1 and !supportsQ8_1MatVecSrcType(src0_type)) return null;
+
+        const tuning = mulMatVecTuning(dev, src0_type, src1_type, m, k) orelse return null;
+
+        var name_buf: [128]u8 = undefined;
+        const base_name = (try mulMatVecIdPipelineName(name_buf[0..], src0_type, src1_type, dst_type)) orelse return null;
+
+        var subgroup_buf_primary: [192]u8 = undefined;
+        var subgroup_buf_secondary: [192]u8 = undefined;
+        const shader_name = try resolveMulMatVecShaderName(dev, tuning, base_name, subgroup_buf_primary[0..], subgroup_buf_secondary[0..]);
+
+        const key = hashedDynamicPipelineKey(
+            [_]u32{
+                @intFromEnum(src0_type),
+                @intFromEnum(src1_type),
+                @intFromEnum(dst_type),
+                tuning.wg_size,
+                tuning.rows_per_shader,
+                tuning.required_subgroup_size,
+                m,
+                k,
+                (@as(u32, @intFromBool(tuning.require_full_subgroups)) << 1) | @as(u32, @intFromBool(tuning.use_subgroup_shader)),
+            },
+            shader_name,
+        );
+
+        if (self.dynamic_pipelines.mul_mat_vec_id.get(key)) |p| return p;
+
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+        try spec.appendSlice(&[_]u32{ tuning.wg_size, tuning.rows_per_shader, 1 });
+
+        return try self.ensureCachedDynamicPipeline(
+            dev,
+            &self.dynamic_pipelines.mul_mat_vec_id,
+            key,
+            .{
+                .pipeline_name = shader_name,
+                .shader_name = shader_name,
+                .push_constant_size = @sizeOf(push_constants.MatVecIdPushConstants),
+                .parameter_count = 6,
+                .wg_denoms = .{ tuning.rows_per_shader, 1, 1 },
+                .alignment = 1,
+                .require_full_subgroups = tuning.require_full_subgroups,
+                .required_subgroup_size = tuning.required_subgroup_size,
+            },
+            spec,
+        );
+    }
+
+    /// Get (or create) a pipeline for vendored mul_mat_vec_id execution.
+    /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
+    /// `ggml_vk_get_dequantize_mul_mat_vec_id` and `pipeline_dequant_mul_mat_vec_id_*`.
+    pub fn getPipelineForMulMatVecId(
+        self: *PipelineRegistry,
+        src0_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+        m: u32,
+        k: u32,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureMulMatVecIdPipeline,
+            .{ src0_type, src1_type, dst_type, m, k },
+            "Failed to ensure mul_mat_vec_id pipeline for {s}/{s}->{s} m={d} k={d}: {}",
+            .{ typeToName(src0_type), typeToName(src1_type), typeToName(dst_type), m, k },
+        );
+    }
+
+    fn ensureQuantizeQ8_1Pipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        const subgroup_size: u32 = if (dev.vendor_id == constants.VK_VENDOR_ID_INTEL and
+            dev.subgroup_size_control and
+            dev.subgroup_min_size <= 16 and
+            dev.subgroup_max_size >= 16)
+            16
+        else
+            dev.subgroup_size;
+        if (subgroup_size == 0) return null;
+
+        if (self.dynamic_pipelines.quantize_q8_1.get(subgroup_size)) |pipeline_ptr| {
+            return pipeline_ptr;
+        }
+
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+        try spec.append(subgroup_size);
+
+        return try self.ensureCachedDynamicPipeline(
+            dev,
+            &self.dynamic_pipelines.quantize_q8_1,
+            subgroup_size,
+            .{
+                .pipeline_name = "quantize_q8_1_x4",
+                .shader_name = "quantize_q8_1_x4",
+                .push_constant_size = @sizeOf(push_constants.QuantizeQ8_1PushConstants),
+                .parameter_count = 2,
+                .wg_denoms = .{ 4 * subgroup_size, 1, 1 },
+                .alignment = 1,
+            },
+            spec,
+        );
+    }
+
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
+    // `ggml_vk_get_quantize_pipeline` for the q8_1 x4 path used by MMVQ.
+    pub fn getPipelineForQuantizeQ8_1(
+        self: *PipelineRegistry,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureQuantizeQ8_1Pipeline,
+            .{},
+            "Failed to ensure quantize_q8_1 pipeline: {}",
+            .{},
+        );
+    }
+
+    fn ensureMulMatVecP021Pipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        gqa_ratio: u32,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        if (gqa_ratio == 0 or gqa_ratio > 8) return null;
+
+        if (self.dynamic_pipelines.mul_mat_vec_p021.get(gqa_ratio)) |pipeline_ptr| {
+            return pipeline_ptr;
+        }
+
+        const shader_name: []const u8 = if (dev.subgroup_arithmetic and dev.subgroup_require_full_support)
+            "mul_mat_vec_p021_f16_f32_subgroup_add"
+        else
+            "mul_mat_vec_p021_f16_f32";
+
+        const max_wg: u32 = @as(u32, 1) << @intCast(dev.max_workgroup_size_log2);
+        const subgroup_size: u32 = if (dev.vendor_id == constants.VK_VENDOR_ID_INTEL and
+            dev.subgroup_size_control and
+            dev.subgroup_min_size <= 16 and
+            dev.subgroup_max_size >= 16)
+            16
+        else
+            dev.subgroup_size;
+        const block_size: u32 = @max(1, @min(max_wg, subgroup_size));
+
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+        spec.appendSlice(&[_]u32{ block_size, gqa_ratio }) catch return error.OutOfMemory;
+
+        return try self.ensureCachedDynamicPipeline(
+            dev,
+            &self.dynamic_pipelines.mul_mat_vec_p021,
+            gqa_ratio,
+            .{
+                .pipeline_name = shader_name,
+                .shader_name = shader_name,
+                .push_constant_size = @sizeOf(push_constants.MatVecP021PushConstants),
+                .parameter_count = 5,
+                .wg_denoms = .{ 1, 1, 1 },
+                .alignment = 1,
+            },
+            spec,
+        );
+    }
+
+    /// Get (or create) a pipeline for permuted-0213 matrix-vector multiplication.
+    /// Backed by vendored shader `mul_mat_vec_p021`.
+    ///
+    /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
+    /// `pipeline_mul_mat_vec_p021_f16_f32[gqa_ratio - 1]` and `ggml_vk_mul_mat_vec_p021_f16_f32`.
+    pub fn getPipelineForMulMatVecP021(
+        self: *PipelineRegistry,
+        gqa_ratio: u32,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureMulMatVecP021Pipeline,
+            .{gqa_ratio},
+            "Failed to ensure mul_mat_vec_p021 pipeline for gqa_ratio={d}: {}",
+            .{gqa_ratio},
+        );
+    }
+
+    fn ensureMulMatVecNCPipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        src0_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        if (src0_type != .f16 or src1_type != .f32) return null;
+
+        const key: u64 = (@as(u64, @intFromEnum(src0_type)) << 32) | (@as(u64, @intFromEnum(src1_type)));
+
+        if (self.dynamic_pipelines.mul_mat_vec_nc.get(key)) |pipeline_ptr| {
+            return pipeline_ptr;
+        }
+
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+
+        return try self.ensureCachedDynamicPipeline(
+            dev,
+            &self.dynamic_pipelines.mul_mat_vec_nc,
+            key,
+            .{
+                .pipeline_name = "mul_mat_vec_nc_f16_f32",
+                .shader_name = "mul_mat_vec_nc_f16_f32",
+                .push_constant_size = @sizeOf(push_constants.MatVecNcPushConstants),
+                .parameter_count = 5,
+                .wg_denoms = .{ 1, 1, 1 },
+                .alignment = 1,
+            },
+            spec,
+        );
+    }
+
+    /// Get (or create) a pipeline for non-contiguous mat-vec (nc) specialized for f16->f32.
+    /// Backed by vendored shader `mul_mat_vec_nc_f16_f32`.
+    pub fn getPipelineForMulMatVecNC(
+        self: *PipelineRegistry,
+        src0_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureMulMatVecNCPipeline,
+            .{ src0_type, src1_type },
+            "Failed to ensure mul_mat_vec_nc pipeline for {s}/{s}: {}",
+            .{ typeToName(src0_type), typeToName(src1_type) },
+        );
+    }
+
+    const MulMatVecTuning = struct {
+        wg_size: u32,
+        rows_per_shader: u32,
+        require_full_subgroups: bool,
+        required_subgroup_size: u32,
+        use_subgroup_shader: bool,
+    };
+
+    fn shouldUseLargeSubgroupMatVec(
+        dev: *const device_mod.VkDevice,
+        src0_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+        m: u32,
+        k: u32,
+    ) bool {
+        if (src1_type == .q8_1 and dev.vendor_id == constants.VK_VENDOR_ID_INTEL) {
+            return false;
+        }
+
+        const prefers_large_subgroup =
+            (dev.vendor_id == constants.VK_VENDOR_ID_NVIDIA and dev.architecture != .NVIDIA_PASCAL) or
+            dev.vendor_id == constants.VK_VENDOR_ID_INTEL;
+        if (!prefers_large_subgroup or k < 1024) return false;
+
+        if (src0_type == .q6_k) {
+            return m < 4096;
+        }
+
+        return m <= 8192;
+    }
+
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
+    // "// mul mat vec" tuning (rm_stdq/rm_kq/rm_iq) and pipeline spec constants.
+    fn mulMatVecTuning(
+        dev: *const device_mod.VkDevice,
+        src0_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+        m: u32,
+        k: u32,
+    ) ?MulMatVecTuning {
+        var rm_stdq: u32 = 1;
+        var rm_kq: u32 = 2;
+
+        // Quant mat-vec row multiplier heuristics.
+        if (dev.vendor_id == constants.VK_VENDOR_ID_AMD) {
+            if (dev.architecture == .AMD_GCN) {
+                rm_stdq = 2;
+                rm_kq = 4;
+            }
+        } else if (dev.vendor_id == constants.VK_VENDOR_ID_INTEL) {
+            rm_stdq = 2;
+        }
+        const rm_iq: u32 = 2 * rm_kq;
+
+        // Vendor uses subgroup implementations for mat-vec when supported.
+        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
+        //   const bool use_subgroups = device->subgroup_arithmetic && device->architecture != AMD_GCN;
+        const use_subgroups: bool = dev.subgroup_arithmetic and dev.architecture != .AMD_GCN;
+
+        // Match vendor subgroup sizing behavior used for specialization constant 0.
+        // Vendor uses `subgroup_size` for DMMV_WG_SIZE_SUBGROUP and `subgroup_size*4` for DMMV_WG_SIZE_LARGE.
+        // For Intel with subgroup size control, vendor forces 16 if available.
+        const subgroup_size: u32 = if (dev.vendor_id == constants.VK_VENDOR_ID_INTEL and dev.subgroup_size_control and dev.subgroup_min_size <= 16 and dev.subgroup_max_size >= 16)
+            16
+        else
+            dev.subgroup_size;
+        const subgroup_size16: u32 = @max(subgroup_size, 16);
+        const max_wg: u32 = @as(u32, 1) << @intCast(dev.max_workgroup_size_log2);
+
+        // If we can use subgroup-based kernels, prefer the SUBGROUP variant for correctness.
+        // This mirrors vendor's DMMV_WG_SIZE_SUBGROUP choice.
+        const subgroup_size_16_available: bool = (subgroup_size >= 16) or (dev.subgroup_size_control and dev.subgroup_min_size <= 16 and dev.subgroup_max_size >= 16);
+
+        const rows_per_shader: u32 = switch (src0_type) {
+            .f32 => 1,
+            .f16, .bf16 => 2,
+
+            .q4_0, .q4_1, .q5_0, .q5_1 => 2 * rm_stdq,
+            .q8_0 => 1 * rm_stdq,
+
+            .q2_k, .q3_k, .q4_k, .q5_k, .q6_k => rm_kq,
+
+            .iq1_s, .iq1_m, .iq2_s, .iq2_xs, .iq2_xxs, .iq3_s, .iq3_xxs, .iq4_xs, .iq4_nl => rm_iq,
+
+            else => return null,
+        };
+
+        const use_16: bool = switch (src0_type) {
+            .q2_k,
+            .q3_k,
+            .q4_k,
+            .q5_k,
+            .q6_k,
+            .iq1_s,
+            .iq1_m,
+            .iq2_s,
+            .iq2_xs,
+            .iq2_xxs,
+            .iq3_s,
+            .iq3_xxs,
+            .iq4_xs,
+            .iq4_nl,
+            => true,
+            else => false,
+        };
+
+        // Vendor uses `use_subgroups16` for K/IQ types; otherwise it falls back to SHMEM.
+        const use_subgroups_for_type: bool = if (use_16) (use_subgroups and subgroup_size_16_available) else use_subgroups;
+
+        const subgroup_lane_count: u32 = if (use_16) subgroup_size16 else subgroup_size;
+        const wg_size: u32 = if (use_subgroups_for_type)
+            @max(
+                1,
+                @min(
+                    max_wg,
+                    if (shouldUseLargeSubgroupMatVec(dev, src0_type, src1_type, m, k)) subgroup_lane_count * 4 else subgroup_lane_count,
+                ),
+            )
+        else
+            // DMMV_WG_SIZE_LARGE (SHMEM reduction)
+            @max(1, @min(max_wg, subgroup_lane_count * 4));
+
+        // Force subgroup size when using subgroup kernels, matching vendor's
+        // `force_subgroup_size(16)` behavior.
+        const required_subgroup_size: u32 = if (use_subgroups_for_type)
+            subgroup_lane_count
+        else
+            0;
+
+        return .{
+            .wg_size = wg_size,
+            .rows_per_shader = rows_per_shader,
+            .require_full_subgroups = use_subgroups_for_type,
+            .required_subgroup_size = required_subgroup_size,
+            .use_subgroup_shader = use_subgroups_for_type,
+        };
+    }
+
+    /// Get pipeline for attention operations
+    pub fn getPipelineForAttention(
+        self: *const PipelineRegistry,
+        op: ops.GgmlOp,
+        src_type: ops.GgmlType,
+    ) ?*pipeline.VkPipeline {
+        if (src_type != .f32) return null;
+
+        return self.lookupFixedPipeline(op, attention_pipeline_lookup_specs[0..]);
+    }
+
+    /// Get pipeline for ROPE operation, selecting the correct shader variant based on mode.
+    ///
+    /// Ported from vendor/llama.cpp/ggml/include/ggml.h: GGML_ROPE_TYPE_* constants.
+    pub fn getPipelineForRope(
+        self: *const PipelineRegistry,
+        mode: i32,
+        src_type: ops.GgmlType,
+    ) ?*pipeline.VkPipeline {
+        if (src_type != .f32) return null;
+
+        const GGML_ROPE_TYPE_NORMAL: i32 = 0;
+        const GGML_ROPE_TYPE_NEOX: i32 = 2;
+        const GGML_ROPE_TYPE_MROPE: i32 = 8;
+        const GGML_ROPE_TYPE_VISION: i32 = 24;
+
+        // Prefer mode-specific variants when present.
+        if (mode == GGML_ROPE_TYPE_VISION) {
+            return self.pipelines.pipeline_rope_vision_f32 orelse self.pipelines.pipeline_rope_norm_f32;
+        }
+        if ((mode & GGML_ROPE_TYPE_MROPE) != 0) {
+            return self.pipelines.pipeline_rope_multi_f32 orelse self.pipelines.pipeline_rope_norm_f32;
+        }
+        if ((mode & GGML_ROPE_TYPE_NEOX) != 0) {
+            return self.pipelines.pipeline_rope_neox_f32 orelse self.pipelines.pipeline_rope_norm_f32;
+        }
+        if (mode == GGML_ROPE_TYPE_NORMAL) {
+            return self.pipelines.pipeline_rope_norm_f32;
+        }
+
+        // Fallback: treat unknown modes as NORMAL.
+        return self.pipelines.pipeline_rope_norm_f32;
+    }
+
+    /// Get pipeline for copy operation
+    pub fn getPipelineForCopy(
+        self: *PipelineRegistry,
+        src_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureCopyPipeline,
+            .{ src_type, dst_type },
+            "Failed to ensure copy pipeline for {s}->{s}: {}",
+            .{ typeToName(src_type), typeToName(dst_type) },
+        );
+    }
+
+    fn ensureCopyPipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        src_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        inline for (copy_pipeline_specs) |copy_spec| {
+            if (copy_spec.src_type == src_type and copy_spec.dst_type == dst_type) {
+                if (@field(self.pipelines, copy_spec.slot_field)) |pipeline_ptr| {
+                    return pipeline_ptr;
+                }
+
+                var spec = shader.SpecializationConstants.init(self.allocator);
+                defer spec.deinit();
+
+                return try self.ensureRuntimeSlotPipeline(
+                    dev,
+                    &@field(self.pipelines, copy_spec.slot_field),
+                    .{
+                        .pipeline_name = copy_spec.shader_name,
+                        .shader_name = copy_spec.shader_name,
+                        .push_constant_size = @sizeOf(push_constants.OpUnaryPushConstants),
+                        .parameter_count = 2,
+                        .wg_denoms = .{ 512, 1, 1 },
+                        .alignment = 1,
+                    },
+                    spec,
+                );
+            }
+        }
+
+        return null;
+    }
+
+    fn ensureGetRowsPipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        src_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        if (dst_type == .f16) {
+            switch (src_type) {
+                .f32 => if (self.pipelines.pipeline_get_rows_f32) |p| return p,
+                .f16 => if (self.pipelines.pipeline_get_rows_f16) |p| return p,
+                .q4_0 => if (self.pipelines.pipeline_get_rows_q4_0) |p| return p,
+                else => {},
+            }
+        }
+
+        const key: u64 = (@as(u64, @intFromEnum(src_type)) << 32) | @as(u64, @intFromEnum(dst_type));
+
+        if (self.dynamic_pipelines.get_rows.get(key)) |pipeline_ptr| {
+            return pipeline_ptr;
+        }
+
+        var name_buf: [96]u8 = undefined;
+        const shader_name = (try getRowsPipelineName(name_buf[0..], src_type, dst_type)) orelse return null;
+
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+
+        return try self.ensureCachedDynamicPipeline(
+            dev,
+            &self.dynamic_pipelines.get_rows,
+            key,
+            .{
+                .pipeline_name = shader_name,
+                .shader_name = shader_name,
+                .push_constant_size = @sizeOf(push_constants.OpBinaryPushConstants),
+                .parameter_count = 3,
+                .wg_denoms = .{ 256, 1, 1 },
+                .alignment = 1,
+            },
+            spec,
+        );
+    }
+
+    /// Get pipeline for get_rows operation
+    pub fn getPipelineForGetRows(
+        self: *PipelineRegistry,
+        src_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureGetRowsPipeline,
+            .{ src_type, dst_type },
+            "Failed to ensure get_rows pipeline for {s}->{s}: {}",
+            .{ typeToName(src_type), typeToName(dst_type) },
+        );
+    }
+
+    fn ensureSetRowsPipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        dst_type: ops.GgmlType,
+        idx_type: ops.GgmlType,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        const use_rte = dev.float_controls_rte_fp16;
+
+        const key: u64 = (@as(u64, @intFromEnum(dst_type)) << 32) |
+            (@as(u64, @intFromEnum(idx_type)) << 1) |
+            @as(u64, if (use_rte) 1 else 0);
+
+        if (self.dynamic_pipelines.set_rows.get(key)) |pipeline_ptr| {
+            return pipeline_ptr;
+        }
+
+        var name_buf: [96]u8 = undefined;
+        const shader_name = (try setRowsPipelineName(name_buf[0..], dst_type, idx_type, use_rte)) orelse return null;
+
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+
+        return try self.ensureCachedDynamicPipeline(
+            dev,
+            &self.dynamic_pipelines.set_rows,
+            key,
+            .{
+                .pipeline_name = shader_name,
+                .shader_name = shader_name,
+                .push_constant_size = @sizeOf(push_constants.OpBinaryPushConstants),
+                .parameter_count = 3,
+                .wg_denoms = .{ 256, 1, 1 },
+                .alignment = 1,
+            },
+            spec,
+        );
+    }
+
+    /// Get pipeline for set_rows operation
+    pub fn getPipelineForSetRows(
+        self: *PipelineRegistry,
+        dst_type: ops.GgmlType,
+        idx_type: ops.GgmlType,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureSetRowsPipeline,
+            .{ dst_type, idx_type },
+            "Failed to ensure set_rows pipeline for {s}/{s}: {}",
+            .{ typeToName(dst_type), typeToName(idx_type) },
+        );
+    }
+
+    fn ensureUnaryElementwisePipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        unary_op: ops.GgmlUnaryOp,
+        src_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        const src_name = supportedTypeName(src_type) orelse return null;
+        const dst_name = supportedTypeName(dst_type) orelse return null;
+        const want_rte = (src_type == .f16 or dst_type == .f16) and dev.float_controls_rte_fp16;
+
+        var name_buf: [96]u8 = undefined;
+        const op_name: []const u8 = @tagName(unary_op);
+        const base_name: []const u8 = if (src_type == dst_type)
+            try dynamicName(name_buf[0..], "{s}_{s}", .{ op_name, src_name })
+        else
+            try dynamicName(name_buf[0..], "{s}_{s}_{s}", .{ op_name, src_name, dst_name });
+
+        var shader_buf: [112]u8 = undefined;
+        const shader_name: []const u8 = if (want_rte)
+            try dynamicName(shader_buf[0..], "{s}_rte", .{base_name})
+        else
+            base_name;
+
+        const chosen_name: []const u8 = blk: {
+            if (dev.getShader(shader_name) != null) break :blk shader_name;
+            if (want_rte and dev.getShader(base_name) != null) break :blk base_name;
+            break :blk "";
+        };
+        if (chosen_name.len == 0) return null;
+
+        const used_rte: u64 = if (want_rte and std.mem.eql(u8, chosen_name, shader_name)) 1 else 0;
+        const key: u64 = (@as(u64, @intFromEnum(unary_op)) << 48) |
+            (@as(u64, @intFromEnum(src_type)) << 32) |
+            (@as(u64, @intFromEnum(dst_type)) << 16) |
+            used_rte;
+
+        if (self.dynamic_pipelines.unary_elementwise.get(key)) |p| return p;
+
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+
+        return try self.ensureCachedDynamicPipeline(
+            dev,
+            &self.dynamic_pipelines.unary_elementwise,
+            key,
+            .{
+                .pipeline_name = chosen_name,
+                .shader_name = chosen_name,
+                .push_constant_size = @sizeOf(push_constants.OpUnaryPushConstants),
+                .parameter_count = 2,
+                .wg_denoms = .{ 256, 1, 1 },
+                .alignment = 1,
+            },
+            spec,
+        );
+    }
+
+    /// Get (or create) an elementwise unary pipeline (GGML_OP_UNARY sub-ops).
+    ///
+    /// This is used to implement GGML_OP_UNARY sub-ops by dispatching the corresponding
+    /// vendored shader (e.g. `relu_f16`, `tanh_f32`, `exp_f16_rte`).
+    ///
+    /// Ported conceptually from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
+    /// `CREATE_UNARY` shader naming and caching.
+    pub fn getPipelineForUnaryElementwise(
+        self: *PipelineRegistry,
+        unary_op: ops.GgmlUnaryOp,
+        src_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureUnaryElementwisePipeline,
+            .{ unary_op, src_type, dst_type },
+            "Failed to ensure unary elementwise pipeline {s} for {s}->{s}: {}",
+            .{ @tagName(unary_op), typeToName(src_type), typeToName(dst_type) },
+        );
+    }
+
+    fn getRowsPipelineName(buf: []u8, src_type: ops.GgmlType, dst_type: ops.GgmlType) DynamicPipelineCreateError!?[]const u8 {
+        // Vendor shader naming patterns present in vendored shader pack:
+        // - float src:
+        //     get_rows_f32
+        //     get_rows_f16
+        //     get_rows_f16_f32
+        //     get_rows_f32_f32
+        // - quant src:
+        //     get_rows_q4_k
+        //     get_rows_q4_k_f32
+        // We select based on dst_type to avoid mismatches.
+        const src_name = supportedTypeName(src_type) orelse return null;
+
+        if (dst_type == .f32) {
+            if (src_type == .f32) {
+                return "get_rows_f32_f32";
+            }
+            return try dynamicName(buf, "get_rows_{s}_f32", .{src_name});
+        }
+
+        // Default to non-_f32 variant.
+        return switch (src_type) {
+            .f32 => "get_rows_f32",
+            .f16 => "get_rows_f16",
+            .bf16 => "get_rows_bf16",
+            else => try dynamicName(buf, "get_rows_{s}", .{src_name}),
+        };
+    }
+
+    /// Get pipeline for flash attention
+    pub fn getPipelineForFlashAttn(
+        self: *const PipelineRegistry,
+        kv_type: ops.GgmlType,
+    ) ?*pipeline.VkPipeline {
+        return self.lookupTypedPipeline(kv_type, flash_attn_pipeline_lookup_specs[0..]);
+    }
+
+    /// Get pipeline for general operation (fallback)
+    pub fn getPipelineForOp(
+        self: *const PipelineRegistry,
+        op: ops.GgmlOp,
+        src_type: ops.GgmlType,
+    ) ?*pipeline.VkPipeline {
+        if (op == .tri) {
+            return switch (src_type) {
+                .f32 => self.pipelines.pipeline_tri_f32,
+                .f16 => self.pipelines.pipeline_tri_f16,
+                else => null,
+            };
+        }
+
+        if (src_type != .f32) return null;
+
+        return self.lookupFixedPipeline(op, general_op_pipeline_lookup_specs[0..]);
+    }
+
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `pipeline_argsort_f32[]`
+    pub fn getOrCreateArgsortPipeline(
+        self: *PipelineRegistry,
+        ncols_padded_log2: u32,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureArgsortPipeline,
+            .{ncols_padded_log2},
+            "Failed to ensure argsort pipeline for log2={d}: {}",
+            .{ncols_padded_log2},
+        );
+    }
+
+    fn ensureArgsortPipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        ncols_padded_log2: u32,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        if (ncols_padded_log2 >= 32) return null;
+
+        if (self.dynamic_pipelines.argsort.get(ncols_padded_log2)) |pipeline_ptr| {
+            return pipeline_ptr;
+        }
+
+        if (ncols_padded_log2 > dev.max_workgroup_size_log2) return null;
+
+        const block_size: u32 = @as(u32, 1) << @intCast(ncols_padded_log2);
+        if ((2 * @sizeOf(i32) * block_size) > dev.properties.limits.max_compute_shared_memory_size) {
+            return null;
+        }
+
+        var name_buf: [64]u8 = undefined;
+        const pipeline_name = try dynamicName(name_buf[0..], "argsort_f32_{d}", .{ncols_padded_log2});
+
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+        spec.appendSlice(&[_]u32{ block_size, ncols_padded_log2 }) catch return error.OutOfMemory;
+
+        return try self.ensureCachedDynamicPipeline(
+            dev,
+            &self.dynamic_pipelines.argsort,
+            ncols_padded_log2,
+            .{
+                .pipeline_name = pipeline_name,
+                .shader_name = "argsort_f32",
+                .push_constant_size = @sizeOf(push_constants.OpArgsortPushConstants),
+                .parameter_count = 3,
+                .wg_denoms = .{ block_size, 1, 1 },
+                .alignment = 1,
+                .disable_robustness = true,
+            },
+            spec,
+        );
+    }
+
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
+    // `pipeline_topk_f32[]`
+    pub fn getOrCreateTopKPipeline(
+        self: *PipelineRegistry,
+        pipeline_log2: u32,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureTopKPipeline,
+            .{pipeline_log2},
+            "Failed to ensure topk pipeline for log2={d}: {}",
+            .{pipeline_log2},
+        );
+    }
+
+    fn ensureTopKPipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        pipeline_log2: u32,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        if (pipeline_log2 >= constants.NUM_TOPK_PIPELINES) return null;
+
+        if (self.dynamic_pipelines.topk.get(pipeline_log2)) |pipeline_ptr| {
+            return pipeline_ptr;
+        }
+
+        if (pipeline_log2 > dev.max_workgroup_size_log2) return null;
+
+        const block_size: u32 = @as(u32, 1) << @intCast(pipeline_log2);
+        const max_shared_memory = dev.properties.limits.max_compute_shared_memory_size;
+
+        var name_buf: [64]u8 = undefined;
+        const pipeline_name = try dynamicName(name_buf[0..], "topk_f32_{d}", .{pipeline_log2});
+
+        const subgroup_size = dev.subgroup_size;
+        const nary_shared_memory: u64 = 2 * @sizeOf(i32) * @as(u64, block_size) +
+            @sizeOf(i32) * @as(u64, subgroup_size) +
+            2 * @sizeOf(i32) +
+            2 * @sizeOf(i32) * @as(u64, block_size / @max(subgroup_size, 1));
+
+        if (dev.subgroup_arithmetic and
+            dev.subgroup_require_full_support and
+            dev.subgroup_shuffle and
+            dev.subgroup_ballot and
+            nary_shared_memory <= max_shared_memory)
+        {
+            var spec = shader.SpecializationConstants.init(self.allocator);
+            defer spec.deinit();
+            spec.appendSlice(&[_]u32{ block_size, subgroup_size, dev.subgroup_size_log2 }) catch {
+                return error.OutOfMemory;
+            };
+
+            return try self.ensureCachedDynamicPipeline(
+                dev,
+                &self.dynamic_pipelines.topk,
+                pipeline_log2,
+                .{
+                    .pipeline_name = pipeline_name,
+                    .shader_name = "topk_nary_search_f32",
+                    .push_constant_size = @sizeOf(push_constants.OpTopkPushConstants),
+                    .parameter_count = 2,
+                    .wg_denoms = .{ block_size, 1, 1 },
+                    .alignment = 1,
+                    .disable_robustness = true,
+                    .require_full_subgroups = true,
+                    .required_subgroup_size = subgroup_size,
+                },
+                spec,
+            );
+        }
+
+        if ((2 * @sizeOf(i32) * @as(u64, block_size)) > max_shared_memory) {
+            return null;
+        }
+
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+        spec.appendSlice(&[_]u32{ block_size, pipeline_log2 }) catch return error.OutOfMemory;
+
+        return try self.ensureCachedDynamicPipeline(
+            dev,
+            &self.dynamic_pipelines.topk,
+            pipeline_log2,
+            .{
+                .pipeline_name = pipeline_name,
+                .shader_name = "topk_argsort_f32",
+                .push_constant_size = @sizeOf(push_constants.OpTopkPushConstants),
+                .parameter_count = 2,
+                .wg_denoms = .{ block_size, 1, 1 },
+                .alignment = 1,
+                .disable_robustness = true,
+            },
+            spec,
+        );
+    }
+
+    fn buildStaticPipelineSpecialization(
+        self: *PipelineRegistry,
+        dev: *const device_mod.VkDevice,
+        specialization: StaticPipelineSpecialization,
+    ) !shader.SpecializationConstants {
+        var spec = shader.SpecializationConstants.init(self.allocator);
+
+        switch (specialization) {
+            .none => {},
+            .u32 => |value| try spec.append(value),
+            .pair => |value| try spec.appendSlice(value[0..]),
+            .subgroup_size => try spec.append(@as(u32, @intCast(dev.subgroup_size))),
+        }
+
+        return spec;
+    }
+
+    fn createFixedPipelineSlot(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        slot: *?*pipeline.VkPipeline,
+        pipeline_name: []const u8,
+        shader_data: shader.ShaderData,
+        push_constant_size: u32,
+        parameter_count: u32,
+        wg_denoms: [3]u32,
+        alignment: u32,
+        disable_robustness: bool,
+        require_full_subgroups: bool,
+        required_subgroup_size: u32,
+        specialization: StaticPipelineSpecialization,
+    ) bool {
+        if (slot.* != null) return false;
+
+        const pipeline_ptr = self.createPipelinePtr(
+            pipeline_name,
+            push_constant_size,
+            parameter_count,
+            wg_denoms,
+            alignment,
+        ) catch {
+            std.log.warn("Failed to allocate {s} pipeline", .{pipeline_name});
+            return false;
+        };
+        errdefer pipeline_ptr.deinit(dev, self.allocator);
+
+        var specializations = self.buildStaticPipelineSpecialization(dev, specialization) catch |err| {
+            std.log.warn("Failed to build specialization constants for {s}: {}", .{ pipeline_name, err });
+            return false;
+        };
+        defer specializations.deinit();
+
+        pipeline.create_pipeline_from_shader(
+            dev,
+            pipeline_ptr,
+            pipeline_name,
+            shader_data,
+            parameter_count,
+            push_constant_size,
+            wg_denoms,
+            specializations,
+            alignment,
+            disable_robustness,
+            require_full_subgroups,
+            required_subgroup_size,
+            self.allocator,
+        ) catch |err| {
+            std.log.warn("Failed to create {s} pipeline: {}", .{ pipeline_name, err });
+            return false;
+        };
+
+        if (!pipeline_ptr.initialized or pipeline_ptr.pipeline == .null_handle) {
+            return false;
+        }
+
+        slot.* = pipeline_ptr;
+        return true;
+    }
+
+    fn resolveDeviceShaderName(dev: *const device_mod.VkDevice, shader_names: ResolvedShaderNames) ?[]const u8 {
+        if (shader_names.rte) |rte_name| {
+            if (dev.float_controls_rte_fp16 and dev.getShader(rte_name) != null) {
+                return rte_name;
+            }
+        }
+
+        if (dev.getShader(shader_names.base) != null) {
+            return shader_names.base;
+        }
+
+        return null;
+    }
+
+    fn loadStaticPipelineSpec(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        comptime spec: StaticPipelineSpec,
+    ) bool {
+        const shader_name = spec.shader_name orelse spec.pipeline_name;
+        const shader_data = switch (spec.source) {
+            .embedded => blk: {
+                const shader_blob = embedded.getShader(shader_name) orelse return false;
+                break :blk shader.ShaderData{
+                    .name = shader_blob.name,
+                    .data = shader_blob.data,
+                    .entrypoint = shader_blob.entrypoint,
+                };
+            },
+            .device => dev.getShader(shader_name) orelse return false,
+        };
+
+        return self.createFixedPipelineSlot(
+            dev,
+            &@field(self.pipelines, spec.slot_field),
+            spec.pipeline_name,
+            shader_data,
+            spec.push_constant_size,
+            spec.parameter_count,
+            spec.wg_denoms,
+            spec.alignment,
+            spec.disable_robustness,
+            spec.require_full_subgroups,
+            spec.required_subgroup_size,
+            spec.specialization,
+        );
+    }
+
+    fn loadStaticPipelineSpecs(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        comptime specs: []const StaticPipelineSpec,
+    ) usize {
+        var loaded_count: usize = 0;
+
+        inline for (specs) |spec| {
+            if (self.loadStaticPipelineSpec(dev, spec)) {
+                loaded_count += 1;
+            }
+        }
+
+        return loaded_count;
+    }
+
+    fn loadResolvedDevicePipelineSpec(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        comptime spec: ResolvedDevicePipelineSpec,
+    ) bool {
+        const shader_name = resolveDeviceShaderName(dev, spec.shader_names) orelse return false;
+        const shader_data = dev.getShader(shader_name) orelse return false;
+
+        return self.createFixedPipelineSlot(
+            dev,
+            &@field(self.pipelines, spec.slot_field),
+            shader_name,
+            shader_data,
+            spec.push_constant_size,
+            spec.parameter_count,
+            spec.wg_denoms,
+            spec.alignment,
+            spec.disable_robustness,
+            spec.require_full_subgroups,
+            spec.required_subgroup_size,
+            spec.specialization,
+        );
+    }
+
+    fn loadResolvedDevicePipelineSpecs(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        comptime specs: []const ResolvedDevicePipelineSpec,
+    ) usize {
+        var loaded_count: usize = 0;
+
+        inline for (specs) |spec| {
+            if (self.loadResolvedDevicePipelineSpec(dev, spec)) {
+                loaded_count += 1;
+            }
+        }
+
+        return loaded_count;
+    }
+
+    fn pipelineLoadConditionMet(dev: *const device_mod.VkDevice, comptime condition: PipelineLoadCondition) bool {
+        return switch (condition) {
+            .always => true,
+            .multi_add_shader_available => dev.getShader("multi_add_f32") != null,
+            .fp16_supported => dev.fp16,
+        };
+    }
+
+    fn loadPipelineGroup(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        comptime group: PipelineLoadGroup,
+    ) usize {
+        if (group.debug_log) |message| {
+            std.log.debug("{s}", .{message});
+        }
+
+        if (!pipelineLoadConditionMet(dev, group.condition)) {
+            if (group.unmet_condition_warning) |message| {
+                std.log.warn("{s}", .{message});
+            }
+            return 0;
+        }
+
+        return switch (group.specs) {
+            .static => |specs| self.loadStaticPipelineSpecs(dev, specs),
+            .resolved => |specs| self.loadResolvedDevicePipelineSpecs(dev, specs),
+        };
+    }
+
+    // ========================================================================
+    // Pipeline Loading
+    // ========================================================================
+
+    /// Load all shaders and create pipelines
+    /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_load_shaders (line 2718)
+    ///
+    /// This function initializes all compute pipelines from SPIR-V shader bytecode.
+    /// The shaders can be:
+    /// 1. Embedded at compile time (preferred for production)
+    /// 2. Loaded from disk at runtime (for development/testing)
+    /// 3. Registered dynamically via the shader registry
+    ///
+    /// Pipeline creation follows the vendor pattern:
+    /// - Subgroup size calculation based on GPU architecture
+    /// - Warptile specialization constants for matmul variants
+    /// - L/M/S pipeline variants for different problem sizes
+    pub fn loadShaders(self: *PipelineRegistry) !void {
+        if (self.initialized) return;
+
+        const dev = self.device orelse {
+            std.log.warn("loadShaders: No device set, cannot load pipelines", .{});
+            self.initialized = true;
+            return;
+        };
+
+        const vkd = dev.vkd orelse {
+            std.log.warn("loadShaders: No device wrapper, cannot load pipelines", .{});
+            self.initialized = true;
+            return;
+        };
+
+        // Ported from vendor: subgroup size calculations (line 2723-2731)
+        // Some shaders have minimum subgroup size requirements
+        const base_subgroup_size = dev.subgroup_size;
+        const subgroup_size_8 = @max(base_subgroup_size, 8);
+        const subgroup_size_16 = @max(base_subgroup_size, 16);
+        const subgroup_size_32 = @max(base_subgroup_size, 32);
+
+        // Intel-specific subgroup handling (vendor line 2728)
+        const mul_mat_subgroup_size = if (dev.vendor_id == 0x8086 and dev.subgroup_size_control)
+            dev.subgroup_min_size
+        else
+            base_subgroup_size;
+
+        _ = subgroup_size_8;
+        _ = subgroup_size_16;
+        _ = subgroup_size_32;
+        _ = mul_mat_subgroup_size;
+
+        // =====================================================================
+        // Load Embedded Shaders
+        // =====================================================================
+        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_load_shaders
+        // Load shaders from embedded SPIR-V bytecode compiled at build time.
+
+        var loaded_count: usize = 0;
+        inline for (load_groups) |group| {
+            loaded_count += self.loadPipelineGroup(dev, group);
+        }
+
+        // =====================================================================
+        // Mat-Mat (GEMM) Pipelines for f16 and f32
+        // =====================================================================
+        // These are created on-demand from vendored shaders.
+        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_load_shaders
+        // The vendor creates small/medium/large variants based on matrix size thresholds.
+
+        // f16 mat-mat pipelines (matmul_f16)
+        // Enable via explicit env or a lightweight self-test probe; allow opt-out via disable env.
+        const enable_matmul_f16 = blk: {
+            if (env.getString("GGML_DISABLE_MATMUL_F16") != null) break :blk false;
+            if (env.getString("GGML_ENABLE_MATMUL_F16") != null) break :blk true;
+            break :blk self.matmulF16Probe(dev);
+        };
+
+        // Emit a single info log mirroring other feature self-tests.
+        // Example: "vk feature self-test: matmul_f16 probe OK" / "... failed"
+        const probe_log_once = struct {
+            var logged = false;
+        };
+        if (!probe_log_once.logged) {
+            probe_log_once.logged = true;
+            std.log.info("vk feature self-test: matmul_f16 probe {s}", .{if (enable_matmul_f16) "OK" else "failed"});
+        }
+
+        if (enable_matmul_f16) {
+            loaded_count += self.loadMatmulF16Pipelines(dev);
+        }
+
+        // f32 mat-mat pipelines.
+        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
+        // CREATE_MM(...) branches for pipeline_matmul_f32.
+        // Prefer the exact vendored family that matches the current device path:
+        // coopmat1 -> scalar/fp16 -> scalar/fp32.
+        const enable_matmul_f32 = blk: {
+            if (env.getString("GGML_DISABLE_MATMUL_F32") != null) break :blk false;
+            if (env.getString("GGML_ENABLE_MATMUL_F32") != null) break :blk true;
+            break :blk self.matmulF32Probe(dev);
+        };
+
+        // Emit a single info log mirroring other feature self-tests.
+        const f32_probe_log_once = struct {
+            var logged = false;
+        };
+        if (!f32_probe_log_once.logged) {
+            f32_probe_log_once.logged = true;
+            std.log.info("vk feature self-test: matmul_f32_f32 probe {s}", .{if (enable_matmul_f32) "OK" else "failed"});
+        }
+
+        if (enable_matmul_f32) {
+            var base_cm1_buf: [96]u8 = undefined;
+            var base_fp32_buf: [96]u8 = undefined;
+            var aligned_cm1_buf: [128]u8 = undefined;
+            var aligned_fp32_buf: [128]u8 = undefined;
+            if (resolveVendorF32MatmulShaderNames(dev, base_cm1_buf[0..], base_fp32_buf[0..], aligned_cm1_buf[0..], aligned_fp32_buf[0..])) |family| {
+                loaded_count += self.loadMatmulF32Pipelines(dev, family);
+            }
+            loaded_count += self.loadTypedMatmulF32InputPipelines(dev);
+            loaded_count += self.loadTypedMatmulQ8_1InputPipelines(dev);
+        }
+
+        var bf16_base_cm1_buf: [96]u8 = undefined;
+        var bf16_base_fp32_buf: [96]u8 = undefined;
+        var bf16_aligned_cm1_buf: [128]u8 = undefined;
+        var bf16_aligned_fp32_buf: [128]u8 = undefined;
+        if (resolveVendorBf16MatmulShaderNames(dev, bf16_base_cm1_buf[0..], bf16_base_fp32_buf[0..], bf16_aligned_cm1_buf[0..], bf16_aligned_fp32_buf[0..])) |family| {
+            loaded_count += self.loadMatmulBf16Pipelines(dev, family);
+        }
+
+        loaded_count += self.loadMatmulIdPipelines(dev);
+
+        std.log.info("✅ Loaded {d} total pipelines (includes fusion)", .{loaded_count});
+
+        // Log shader loading status
+        const valid_shaders = embedded.validShaderCount();
+        std.log.debug("loadShaders: Loaded {}/{} embedded shaders", .{ loaded_count, valid_shaders });
+        if (dev.properties.device_name[0] != 0) {
+            const name: []const u8 = std.mem.sliceTo(&dev.properties.device_name, 0);
+            std.log.debug("  Device: {s}", .{name});
+        }
+        std.log.debug("  Subgroup size: {}", .{base_subgroup_size});
+
+        _ = vkd; // Will be used for more shader loading
+
+        self.initialized = true;
+    }
+
+    /// Lightweight self-test: attempts to create a matmul_f16 pipeline and destroys it.
+    /// Returns true if creation succeeds, false otherwise. No dispatch is executed.
+    fn matmulF16Probe(self: *PipelineRegistry, dev: *device_mod.VkDevice) bool {
+        if (dev.getShader("matmul_f16") == null) return false;
+
+        // Use small-variant params; no specialization constants needed.
+        const wg_denoms = matmulVariantWgDenoms(.small);
+        const alignment_val = matmulVariantAlignment(.small);
+
+        var tmp = pipeline.VkPipeline{
+            .name = "matmul_f16_probe",
+            .push_constant_size = @sizeOf(push_constants.MatMatPushConstants),
+            .parameter_count = 3,
+            .wg_denoms = wg_denoms,
+            .alignment = alignment_val,
+        };
+
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+
+        const res = pipeline.create_pipeline_by_name(
+            dev,
+            &tmp,
+            "matmul_f16",
+            3,
+            @sizeOf(push_constants.MatMatPushConstants),
+            wg_denoms,
+            spec,
+            alignment_val,
+            false,
+            false,
+            0,
+            self.allocator,
+        );
+        if (res) |_| {
+            pipeline.destroy_pipeline(dev, &tmp);
+            return true;
+        } else |_| {
+            return false;
+        }
+    }
+
+    /// Probe for vendored F32 GEMM shader family.
+    /// Returns true if the selected vendor shader exists and can be compiled into a pipeline.
+    /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
+    /// CREATE_MM(...) branches for pipeline_matmul_f32.
+    fn matmulF32Probe(self: *PipelineRegistry, dev: *device_mod.VkDevice) bool {
+        var base_cm1_buf: [96]u8 = undefined;
+        var base_fp32_buf: [96]u8 = undefined;
+        var aligned_cm1_buf: [128]u8 = undefined;
+        var aligned_fp32_buf: [128]u8 = undefined;
+        const family = resolveVendorF32MatmulShaderNames(dev, base_cm1_buf[0..], base_fp32_buf[0..], aligned_cm1_buf[0..], aligned_fp32_buf[0..]) orelse return false;
+
+        const variant: shader.PipelineVariant = if (matmulVariantEnabled(dev, .f32, .small))
+            .small
+        else if (matmulVariantEnabled(dev, .f32, .medium))
+            .medium
+        else if (matmulVariantEnabled(dev, .f32, .large))
+            .large
+        else
+            return false;
+
+        const wg_denoms = matmulVariantWgDenoms(variant);
+        const alignment_val = matmulVariantAlignment(variant);
+
+        var tmp = pipeline.VkPipeline{
+            .name = "matmul_f32_f32_probe",
+            .push_constant_size = @sizeOf(push_constants.MatMatPushConstants),
+            .parameter_count = 3,
+            .wg_denoms = wg_denoms,
+            .alignment = alignment_val,
+        };
+
+        var spec = buildVendorF32MatmulSpec(self.allocator, dev, family, variant) catch return false;
+        defer spec.deinit();
+
+        const require_full_subgroups = family.kind == .cm1;
+
+        const res = pipeline.create_pipeline_by_name(
+            dev,
+            &tmp,
+            family.base,
+            3,
+            @sizeOf(push_constants.MatMatPushConstants),
+            wg_denoms,
+            spec,
+            alignment_val,
+            false,
+            require_full_subgroups,
+            0,
+            self.allocator,
+        );
+        if (res) |_| {
+            pipeline.destroy_pipeline(dev, &tmp);
+            return true;
+        } else |_| {
+            return false;
+        }
+    }
+
+    /// Load shaders from a directory on disk
+    /// Ported from vendor build system pattern (vulkan-shaders-gen.cpp)
+    ///
+    /// This allows loading pre-compiled SPIR-V files from a directory.
+    /// File naming convention: {op}_{type}.spv (e.g., add_f32_f32.spv)
+    pub fn loadShadersFromDisk(self: *PipelineRegistry, shader_dir: []const u8) !void {
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        const io = threaded.io();
+
+        var dir = std.Io.Dir.cwd().openDir(io, shader_dir, .{ .iterate = true }) catch |err| {
+            std.log.warn("Failed to open shader directory '{s}': {}", .{ shader_dir, err });
+            return;
+        };
+        defer dir.close(io);
+
+        var iter = dir.iterate();
+        while (try iter.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+
+            // Check for .spv extension
+            if (!std.mem.endsWith(u8, entry.name, ".spv")) continue;
+
+            // Strip .spv extension to get shader name
+            const name_len = entry.name.len - 4;
+            const shader_name = entry.name[0..name_len];
+
+            // Read from the provided directory handle so loading does not depend on cwd.
+            const spv_data = dir.readFileAlloc(io, entry.name, self.allocator, @enumFromInt(1024 * 1024)) catch |err| {
+                std.log.warn("Failed to read shader '{s}': {}", .{ entry.name, err });
+                continue;
+            };
+
+            const shader_data = shader.ShaderData{
+                .name = shader_name,
+                .data = spv_data,
+                .entrypoint = "main",
+            };
+
+            shader_data.isValidSpirV() catch |err| {
+                std.log.warn("Failed to validate shader '{s}': {}", .{ entry.name, err });
+                self.allocator.free(spv_data);
+                continue;
+            };
+
+            const name_owned = self.allocator.dupe(u8, shader_name) catch |err| {
+                std.log.warn("Failed to own shader name '{s}': {}", .{ shader_name, err });
+                self.allocator.free(spv_data);
+                continue;
+            };
+
+            // Register shader and transfer ownership of loaded bytes into the registry.
+            self.shaders.registerOwnedTake(name_owned, spv_data, shader_data.entrypoint) catch |err| {
+                std.log.warn("Failed to register shader '{s}': {}", .{ shader_name, err });
+                continue;
+            };
+
+            std.log.debug("Loaded shader: {s}", .{shader_name});
+        }
+    }
+
+    /// Register a single shader from embedded SPIR-V data
+    /// Use this to register shaders compiled at build time.
+    pub fn registerShader(
+        self: *PipelineRegistry,
+        name: []const u8,
+        spv_data: []const u8,
+        entrypoint: []const u8,
+    ) !void {
+        try self.shaders.register(name, spv_data, entrypoint);
+    }
+};
+
+fn assertStructFieldType(comptime T: type, comptime field_name: []const u8, comptime expected_type: type) void {
+    if (!@hasField(T, field_name)) {
+        @compileError(std.fmt.comptimePrint("{s} is missing field '{s}'", .{ @typeName(T), field_name }));
+    }
+    if (@FieldType(T, field_name) != expected_type) {
+        @compileError(std.fmt.comptimePrint(
+            "{s}.{s} expected type {s}, found {s}",
+            .{ @typeName(T), field_name, @typeName(expected_type), @typeName(@FieldType(T, field_name)) },
+        ));
+    }
+}
+
+fn validateFixedLookupSpecs(comptime specs: anytype) void {
+    inline for (specs) |spec| {
+        assertStructFieldType(Pipelines, spec.slot_field, ?*pipeline.VkPipeline);
+    }
+}
+
+fn validateBinaryLookupSpecs(comptime specs: []const pipeline_specs.BinaryPipelineLookupSpec) void {
+    inline for (specs) |spec| {
+        assertStructFieldType(Pipelines, spec.f32_slot_field, ?*pipeline.VkPipeline);
+        if (spec.f16_slot_field) |field_name| {
+            assertStructFieldType(Pipelines, field_name, ?*pipeline.VkPipeline);
+        }
+    }
+}
+
+fn validateStaticPipelineSpecs(comptime specs: anytype) void {
+    inline for (specs) |spec| {
+        assertStructFieldType(Pipelines, spec.slot_field, ?*pipeline.VkPipeline);
+    }
+}
+
+fn validateResolvedPipelineSpecs(comptime specs: anytype) void {
+    inline for (specs) |spec| {
+        assertStructFieldType(Pipelines, spec.slot_field, ?*pipeline.VkPipeline);
+    }
+}
+
+fn validateMatmulLoadSpecs(comptime specs: anytype) void {
+    inline for (specs) |spec| {
+        assertStructFieldType(pipeline.VkMatmulPipeline, spec.slot_field, ?*pipeline.VkPipeline);
+    }
+}
+
+fn validateTypedMatmulLoadSpecs(comptime specs: []const TypedMatmulLoadSpec) void {
+    inline for (specs) |spec| {
+        assertStructFieldType(MatmulPipelines, spec.family_field, pipeline.VkMatmulPipeline);
+        assertStructFieldType(pipeline.VkMatmulPipeline, spec.slot_field, ?*pipeline.VkPipeline);
+    }
+}
+
+fn validateMatmulPipelineFieldSpecs(comptime specs: anytype) void {
+    inline for (specs) |spec| {
+        assertStructFieldType(MatmulPipelines, spec.slot_field, pipeline.VkMatmulPipeline);
+    }
+}
+
+fn validateDynamicPipelineMapFieldSpecs(comptime specs: anytype) void {
+    inline for (specs) |spec| {
+        assertStructFieldType(DynamicPipelines, spec.field_name, std.AutoHashMap(spec.key_type, *pipeline.VkPipeline));
+    }
+}
+
+fn validateTypePipelineLookupSpecs(comptime specs: []const TypePipelineLookupSpec) void {
+    inline for (specs) |spec| {
+        assertStructFieldType(Pipelines, spec.slot_field, ?*pipeline.VkPipeline);
+    }
+}
+
+comptime {
+    @setEvalBranchQuota(20_000);
+    validateStaticPipelineSpecs(all_static_pipeline_specs);
+    validateResolvedPipelineSpecs(resolved_device_pipeline_specs);
+    validateStaticPipelineSpecs(runtime_destroy_pipeline_specs);
+    validateStaticPipelineSpecs(copy_pipeline_specs);
+    validateBinaryLookupSpecs(binary_pipeline_lookup_specs[0..]);
+    validateFixedLookupSpecs(unary_pipeline_lookup_specs);
+    validateFixedLookupSpecs(norm_pipeline_lookup_specs);
+    validateFixedLookupSpecs(attention_pipeline_lookup_specs);
+    validateTypePipelineLookupSpecs(flash_attn_pipeline_lookup_specs[0..]);
+    validateFixedLookupSpecs(general_op_pipeline_lookup_specs);
+    validateDynamicPipelineMapFieldSpecs(dynamic_pipeline_map_field_specs);
+    validateMatmulPipelineFieldSpecs(matmul_pipeline_field_specs);
+    validateMatmulLoadSpecs(matmul_f16_load_specs);
+    validateMatmulLoadSpecs(matmul_f32_load_specs);
+    validateMatmulLoadSpecs(matmul_bf16_load_specs);
+    validateTypedMatmulLoadSpecs(matmul_f32_input_load_specs[0..]);
+    validateTypedMatmulLoadSpecs(matmul_q8_1_input_load_specs[0..]);
+    validateTypedMatmulLoadSpecs(matmul_id_f32_input_load_specs[0..]);
+    validateTypedMatmulLoadSpecs(matmul_id_f16_input_load_specs[0..]);
+    validateTypedMatmulLoadSpecs(matmul_id_q8_1_input_load_specs[0..]);
+    validateTypedMatmulLoadSpecs(matmul_id_bf16_input_load_specs[0..]);
+}
+
+// ============================================================================
+// Global Registry Access
+// ============================================================================
+
+/// Thread-local/context-local registry accessor
+/// The registry is typically stored in the device or backend context
+pub fn getRegistryFromContext(ctx: *graph.GraphComputeContext) ?*PipelineRegistry {
+    const dev = ctx.device orelse return null;
+    return &dev.pipeline_registry;
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "binaryOpPipelineName" {
+    var buf: [64]u8 = undefined;
+
+    const name1 = binaryOpPipelineName(&buf, .add, .f32, .f32, .f32);
+    try std.testing.expectEqualStrings("add_f32_f32_f32", name1);
+
+    const name2 = binaryOpPipelineName(&buf, .mul, .f16, .f32, .f32);
+    try std.testing.expectEqualStrings("mul_f16_f32_f32", name2);
+}
+
+test "unaryOpPipelineName" {
+    var buf: [64]u8 = undefined;
+
+    const name1 = unaryOpPipelineName(&buf, .sqrt, .f32, .f32);
+    try std.testing.expectEqualStrings("sqrt_f32", name1);
+
+    const name2 = unaryOpPipelineName(&buf, .cpy, .f16, .f32);
+    try std.testing.expectEqualStrings("cpy_f16_f32", name2);
+}
+
+test "opToName" {
+    try std.testing.expectEqualStrings("add", opToName(.add));
+    try std.testing.expectEqualStrings("mul_mat", opToName(.mul_mat));
+    try std.testing.expectEqualStrings("rms_norm", opToName(.rms_norm));
+}
+
+test "typeToName" {
+    try std.testing.expectEqualStrings("f32", typeToName(.f32));
+    try std.testing.expectEqualStrings("f16", typeToName(.f16));
+    try std.testing.expectEqualStrings("q4_0", typeToName(.q4_0));
+    try std.testing.expectEqualStrings("q4_0_4_4", typeToName(.q4_0_4_4));
+}
+
+test "supportedTypeName" {
+    try std.testing.expectEqualStrings("iq2_xs", supportedTypeName(.iq2_xs).?);
+    try std.testing.expect(supportedTypeName(.f64) == null);
+}
+
+test "PipelineRegistry init/deinit" {
+    const allocator = std.testing.allocator;
+    var reg = PipelineRegistry.init(allocator, null);
+    defer reg.deinit();
+
+    try std.testing.expect(!reg.initialized);
+    try std.testing.expect(reg.pipelines.pipeline_add_f32 == null);
+}
+
+test "PipelineRegistry lookup returns null when not loaded" {
+    const allocator = std.testing.allocator;
+    var reg = PipelineRegistry.init(allocator, null);
+    defer reg.deinit();
+
+    // Before loading shaders, all lookups return null
+    try std.testing.expect(reg.getPipelineForBinaryOp(.add, .f32, .f32, .f32) == null);
+    try std.testing.expect(reg.getPipelineForUnaryOp(.sqrt, .f32, .f32) == null);
+    try std.testing.expect(reg.getPipelineForNormOp(.rms_norm, .f32, .f32) == null);
+}
+
+fn allocTestPipeline(allocator: std.mem.Allocator, name: []const u8, alignment: u32) !*pipeline.VkPipeline {
+    const name_owned = try allocator.dupe(u8, name);
+    errdefer allocator.free(name_owned);
+
+    const p = try allocator.create(pipeline.VkPipeline);
+    errdefer allocator.destroy(p);
+    p.* = .{
+        .name = name_owned,
+        .push_constant_size = 0,
+        .parameter_count = 0,
+        .wg_denoms = [3]u32{ 1, 1, 1 },
+        .alignment = alignment,
+    };
+    return p;
+}
+
+test "mulMatVecPipelineName and setRowsPipelineName follow vendor naming" {
+    var buf: [96]u8 = undefined;
+
+    const matvec_name = (try mulMatVecPipelineName(buf[0..], .q4_k, .f16, .f32)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("mul_mat_vec_q4_k_f16_f32", matvec_name);
+
+    const matvec_id_q8_1_name = (try mulMatVecIdPipelineName(buf[0..], .q4_k, .q8_1, .f32)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("mul_mat_vec_id_q4_k_q8_1_f32", matvec_id_q8_1_name);
+
+    const iq_matvec_name = (try mulMatVecPipelineName(buf[0..], .iq2_xs, .f16, .f32)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("mul_mat_vec_iq2_xs_f16_f32", iq_matvec_name);
+
+    const set_rows_name = (try setRowsPipelineName(buf[0..], .f16, .i32, false)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("set_rows_f16_i32", set_rows_name);
+
+    const set_rows_rte_name = (try setRowsPipelineName(buf[0..], .f16, .i32, true)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("set_rows_f16_i32_rte", set_rows_rte_name);
+}
+
+test "Q8_1 matvec source-type gating matches vendor families" {
+    try std.testing.expect(supportsQ8_1MatVecSrcType(.q4_0));
+    try std.testing.expect(supportsQ8_1MatVecSrcType(.q6_k));
+    try std.testing.expect(!supportsQ8_1MatVecSrcType(.f32));
+    try std.testing.expect(!supportsQ8_1MatVecSrcType(.bf16));
+    try std.testing.expect(!supportsQ8_1MatVecSrcType(.iq2_xs));
+}
+
+test "getRowsPipelineName selects explicit f32 destination variants" {
+    var buf: [96]u8 = undefined;
+
+    const f32_to_f32 = (try PipelineRegistry.getRowsPipelineName(buf[0..], .f32, .f32)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("get_rows_f32_f32", f32_to_f32);
+
+    const q4k_to_f32 = (try PipelineRegistry.getRowsPipelineName(buf[0..], .q4_k, .f32)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("get_rows_q4_k_f32", q4k_to_f32);
+
+    const f32_default = (try PipelineRegistry.getRowsPipelineName(buf[0..], .f32, .f16)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("get_rows_f32", f32_default);
+}
+
+test "PipelineRegistry rope lookup selects mode-specific variants and fallbacks" {
+    const allocator = std.testing.allocator;
+    var reg = PipelineRegistry.init(allocator, null);
+    defer reg.deinit();
+
+    reg.pipelines.pipeline_rope_norm_f32 = try allocTestPipeline(allocator, "rope_norm", 1);
+    reg.pipelines.pipeline_rope_neox_f32 = try allocTestPipeline(allocator, "rope_neox", 1);
+    reg.pipelines.pipeline_rope_multi_f32 = try allocTestPipeline(allocator, "rope_multi", 1);
+    reg.pipelines.pipeline_rope_vision_f32 = try allocTestPipeline(allocator, "rope_vision", 1);
+
+    try std.testing.expect(reg.getPipelineForRope(0, .f32) == reg.pipelines.pipeline_rope_norm_f32.?);
+    try std.testing.expect(reg.getPipelineForRope(2, .f32) == reg.pipelines.pipeline_rope_neox_f32.?);
+    try std.testing.expect(reg.getPipelineForRope(8, .f32) == reg.pipelines.pipeline_rope_multi_f32.?);
+    try std.testing.expect(reg.getPipelineForRope(24, .f32) == reg.pipelines.pipeline_rope_vision_f32.?);
+    try std.testing.expect(reg.getPipelineForRope(0, .f16) == null);
+
+    const neox = reg.pipelines.pipeline_rope_neox_f32.?;
+    reg.pipelines.pipeline_rope_neox_f32 = null;
+    neox.deinit(null, allocator);
+    try std.testing.expect(reg.getPipelineForRope(2, .f32) == reg.pipelines.pipeline_rope_norm_f32.?);
+
+    const vision = reg.pipelines.pipeline_rope_vision_f32.?;
+    reg.pipelines.pipeline_rope_vision_f32 = null;
+    vision.deinit(null, allocator);
+    try std.testing.expect(reg.getPipelineForRope(24, .f32) == reg.pipelines.pipeline_rope_norm_f32.?);
+}
+
+test "PipelineRegistry matmul lookup prefers aligned variant and family fallback" {
+    const allocator = std.testing.allocator;
+    var reg = PipelineRegistry.init(allocator, null);
+    defer reg.deinit();
+
+    reg.matmul_pipelines.f32.s = try allocTestPipeline(allocator, "small", 32);
+    reg.matmul_pipelines.f32.a_s = try allocTestPipeline(allocator, "small_aligned", 32);
+    reg.matmul_pipelines.f32.m = try allocTestPipeline(allocator, "medium", 64);
+    reg.matmul_pipelines.f32.a_m = try allocTestPipeline(allocator, "medium_aligned", 64);
+    reg.matmul_pipelines.f32.l = try allocTestPipeline(allocator, "large", 128);
+    reg.matmul_pipelines.f32.a_l = try allocTestPipeline(allocator, "large_aligned", 128);
+    reg.matmul_pipelines_q8_1.q4_0.s = try allocTestPipeline(allocator, "q8_1_small", 32);
+    reg.matmul_pipelines.bf16.s = try allocTestPipeline(allocator, "bf16_small", 32);
+
+    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 16, 16, 64) == reg.matmul_pipelines.f32.a_s.?);
+    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 16, 16, 63) == reg.matmul_pipelines.f32.s.?);
+    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 48, 80, 64) == reg.matmul_pipelines.f32.a_m.?);
+    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 80, 80, 128) == reg.matmul_pipelines.f32.a_l.?);
+    try std.testing.expect(reg.getPipelineForMulMat(.q4_0, .q8_1, 16, 16, 63) == reg.matmul_pipelines_q8_1.q4_0.s.?);
+    try std.testing.expect(reg.getPipelineForMulMat(.bf16, .bf16, 16, 16, 63) == reg.matmul_pipelines.bf16.s.?);
+
+    const small = reg.matmul_pipelines.f32.s.?;
+    reg.matmul_pipelines.f32.s = null;
+    small.deinit(null, allocator);
+    const small_aligned = reg.matmul_pipelines.f32.a_s.?;
+    reg.matmul_pipelines.f32.a_s = null;
+    small_aligned.deinit(null, allocator);
+
+    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 16, 16, 63) == reg.matmul_pipelines.f32.m.?);
+}
+
+test "PipelineRegistry matmul_id lookup uses dedicated four-descriptor family" {
+    const allocator = std.testing.allocator;
+    var reg = PipelineRegistry.init(allocator, null);
+    defer reg.deinit();
+
+    reg.matmul_pipelines.f32.s = try allocTestPipeline(allocator, "generic_small", 32);
+    reg.matmul_id_pipelines.f32.s = try allocTestPipeline(allocator, "id_small", 32);
+    reg.matmul_id_pipelines.f32.a_s = try allocTestPipeline(allocator, "id_small_aligned", 32);
+    reg.matmul_id_pipelines.f32.m = try allocTestPipeline(allocator, "id_medium", 64);
+    reg.matmul_id_pipelines_f16.f16.s = try allocTestPipeline(allocator, "id_f16_small", 32);
+    reg.matmul_id_pipelines_q8_1.q4_0.s = try allocTestPipeline(allocator, "id_q8_1_small", 32);
+    reg.matmul_id_pipelines_bf16.bf16.s = try allocTestPipeline(allocator, "id_bf16_small", 32);
+
+    reg.matmul_pipelines.f32.s.?.parameter_count = 3;
+    reg.matmul_id_pipelines.f32.s.?.parameter_count = 4;
+    reg.matmul_id_pipelines.f32.a_s.?.parameter_count = 4;
+    reg.matmul_id_pipelines.f32.m.?.parameter_count = 4;
+    reg.matmul_id_pipelines_f16.f16.s.?.parameter_count = 4;
+    reg.matmul_id_pipelines_q8_1.q4_0.s.?.parameter_count = 4;
+    reg.matmul_id_pipelines_bf16.bf16.s.?.parameter_count = 4;
+
+    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 16, 16, 63) == reg.matmul_pipelines.f32.s.?);
+    try std.testing.expect(reg.getPipelineForMulMatId(.f32, .f32, 16, 16, 64) == reg.matmul_id_pipelines.f32.a_s.?);
+    try std.testing.expect(reg.getPipelineForMulMatId(.f32, .f32, 16, 16, 63) == reg.matmul_id_pipelines.f32.s.?);
+    try std.testing.expect(reg.getPipelineForMulMatId(.f16, .f16, 16, 16, 63) == reg.matmul_id_pipelines_f16.f16.s.?);
+    try std.testing.expect(reg.getPipelineForMulMatId(.q4_0, .q8_1, 16, 16, 63) == reg.matmul_id_pipelines_q8_1.q4_0.s.?);
+    try std.testing.expect(reg.getPipelineForMulMatId(.bf16, .bf16, 16, 16, 63) == reg.matmul_id_pipelines_bf16.bf16.s.?);
+    try std.testing.expectEqual(@as(u32, 4), reg.getPipelineForMulMatId(.f32, .f32, 16, 16, 63).?.parameter_count);
+}
+
+test "PipelineRegistry copy lookup returns f32_bf16 when loaded" {
+    const allocator = std.testing.allocator;
+    var reg = PipelineRegistry.init(allocator, null);
+    defer reg.deinit();
+    var fake_dev: device_mod.VkDevice = undefined;
+
+    reg.pipelines.pipeline_cpy_f32_bf16 = try allocTestPipeline(allocator, "cpy_f32_bf16", 2);
+
+    try std.testing.expect((try reg.ensureCopyPipeline(&fake_dev, .f32, .bf16)) == reg.pipelines.pipeline_cpy_f32_bf16.?);
+    try std.testing.expect((try reg.ensureCopyPipeline(&fake_dev, .f16, .bf16)) == null);
+}
+
+test "PipelineRegistry op lookups are source-type gated" {
+    const allocator = std.testing.allocator;
+    var reg = PipelineRegistry.init(allocator, null);
+    defer reg.deinit();
+
+    reg.pipelines.pipeline_soft_max_f32 = try allocTestPipeline(allocator, "soft_max", 1);
+    reg.pipelines.pipeline_concat_f32 = try allocTestPipeline(allocator, "concat", 1);
+    reg.pipelines.pipeline_arange_f32 = try allocTestPipeline(allocator, "arange", 1);
+    reg.pipelines.pipeline_fill_f32 = try allocTestPipeline(allocator, "fill", 1);
+    reg.pipelines.pipeline_tri_f32 = try allocTestPipeline(allocator, "tri_f32", 1);
+    reg.pipelines.pipeline_tri_f16 = try allocTestPipeline(allocator, "tri_f16", 1);
+
+    try std.testing.expect(reg.getPipelineForAttention(.soft_max, .f32) == reg.pipelines.pipeline_soft_max_f32.?);
+    try std.testing.expect(reg.getPipelineForAttention(.soft_max, .f16) == null);
+    try std.testing.expect(reg.getPipelineForOp(.concat, .f32) == reg.pipelines.pipeline_concat_f32.?);
+    try std.testing.expect(reg.getPipelineForOp(.arange, .f32) == reg.pipelines.pipeline_arange_f32.?);
+    try std.testing.expect(reg.getPipelineForOp(.fill, .f32) == reg.pipelines.pipeline_fill_f32.?);
+    try std.testing.expect(reg.getPipelineForOp(.tri, .f32) == reg.pipelines.pipeline_tri_f32.?);
+    try std.testing.expect(reg.getPipelineForOp(.tri, .f16) == reg.pipelines.pipeline_tri_f16.?);
+    try std.testing.expect(reg.getPipelineForOp(.concat, .f16) == null);
+    try std.testing.expect(reg.getPipelineForOp(.add, .f32) == null);
+}
+
+test "PipelineRegistry binary lookup returns add_f16 when loaded" {
+    const allocator = std.testing.allocator;
+    var reg = PipelineRegistry.init(allocator, null);
+    defer reg.deinit();
+
+    reg.pipelines.pipeline_add_f16 = try allocTestPipeline(allocator, "add_f16", 1);
+
+    try std.testing.expect(reg.getPipelineForBinaryOp(.add, .f16, .f16, .f16) == reg.pipelines.pipeline_add_f16.?);
+}
+
+test "pipeline_registry: clearMulMatVecDynamic clears cached pipelines" {
+    const allocator = std.testing.allocator;
+    var reg = PipelineRegistry.init(allocator, null);
+    defer reg.deinit();
+
+    const cached_a = try allocTestPipeline(allocator, "mul_mat_vec_cache_a", 32);
+    const cached_b = try allocTestPipeline(allocator, "mul_mat_vec_cache_b", 64);
+
+    try reg.dynamic_pipelines.mul_mat_vec.put(11, cached_a);
+    try reg.dynamic_pipelines.mul_mat_vec.put(12, cached_b);
+    try std.testing.expectEqual(@as(usize, 2), reg.dynamic_pipelines.mul_mat_vec.count());
+
+    reg.clearMulMatVecDynamic();
+    try std.testing.expectEqual(@as(usize, 0), reg.dynamic_pipelines.mul_mat_vec.count());
+}

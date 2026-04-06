@@ -1,0 +1,30 @@
+// Standalone clamp shader (F32) that matches the vendor-style push-constant ABI.
+//
+// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders/clamp.comp
+//
+// Note: This is used by the minimal shader config and must compile without
+// external -D flags. For other types, use the vendored pre-compiled shaders.
+
+#version 450
+
+// Keep this shader standalone-compilable (no external -D flags required).
+#define A_TYPE float
+#define D_TYPE float
+#define FLOAT_TYPE float
+
+#include "generic_unary_head.glsl"
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint idx = get_idx();
+
+    if (idx >= p.ne) {
+        return;
+    }
+
+    const float val = data_a[get_aoffset() + src0_idx(idx)];
+    // Clamp: param1 = min, param2 = max
+    const float clamped = val < p.param1 ? p.param1 : (val > p.param2 ? p.param2 : val);
+    data_d[get_doffset() + dst_idx(idx)] = clamped;
+}

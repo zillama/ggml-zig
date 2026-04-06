@@ -1,0 +1,102 @@
+// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp: F32 matrix-matrix multiply
+// Refactor: Custom simplified F32-only implementation to fix vendor GPU crash bug  
+// Reason: Vendor shader has index calculation bugs causing device crashes. This implementation:
+//         - Uses simplified tile-based algorithm instead of complex specialization constants
+//         - Direct, verifiable column-major matrix layout handling (GGML standard)
+//         - Avoids vendor's problematic stride calculations
+
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+// Push constants structure matching ggml backend
+layout(push_constant) uniform parameter {
+    uint M;
+    uint N;
+    uint K;
+    uint stride_a;    // Column stride in elements (elements between columns)
+    uint stride_b;    // Column stride in elements
+    uint stride_d;    // Column stride in elements
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+    uint k_split;
+    uint ne02;
+    uint ne12;
+    uint broadcast2;
+    uint broadcast3;
+    uint padded_N;
+} p;
+
+// Data buffers
+layout(binding = 0) readonly buffer MatrixA {
+    float data_a[];
+};
+
+layout(binding = 1) readonly buffer MatrixB {
+    float data_b[];
+};
+
+layout(binding = 2) writeonly buffer MatrixD {
+    float data_d[];
+};
+
+// 8x8 = 64 threads per workgroup
+// Each thread computes one output element
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    // Decode workgroup index
+    // With 64 threads and 8x8 tile size, each workgroup computes one 8x8 output tile
+    // Pipeline registry uses larger denoms [32, 32, 1], but we work at 8x8 granularity
+    // This means dispatch creates 4x (denoms/8) times more workgroups than naive ceil_div
+    uint batch_idx = gl_WorkGroupID.z;
+    uint block_row = gl_WorkGroupID.x;
+    uint block_col = gl_WorkGroupID.y;
+    uint thread_id = gl_LocalInvocationID.x;
+    
+    // Compute output position
+    // Each thread computes one element in an 8x8 block
+    uint local_row = thread_id / 8;
+    uint local_col = thread_id % 8;
+    uint out_row = block_row * 8 + local_row;
+    uint out_col = block_col * 8 + local_col;
+    
+    // Early exit if out of bounds
+    if (out_row >= p.M || out_col >= p.N) {
+        return;
+    }
+    
+    // Accumulator
+    float result = 0.0f;
+    
+    // GGML mul_mat computes: Y = A^T @ X
+    // Y[m, n] = sum over k of A[k, m] * X[k, n]
+    // In column-major layout:
+    //   A[k, m] is at index: k + m * stride_a
+    //   X[k, n] is at index: k + n * stride_b
+    //   Y[m, n] is at index: m + n * stride_d
+    uint safe_ne12 = max(p.ne12, 1u);
+    uint safe_broadcast2 = max(p.broadcast2, 1u);
+    uint safe_broadcast3 = max(p.broadcast3, 1u);
+    uint i13 = batch_idx / safe_ne12;
+    uint i12 = batch_idx % safe_ne12;
+    uint i03 = i13 / safe_broadcast3;
+    uint i02 = i12 / safe_broadcast2;
+    uint batch_idx_a = i03 * p.ne02 + i02;
+
+    uint batch_offset_a = batch_idx_a * p.batch_stride_a;
+    uint batch_offset_b = batch_idx * p.batch_stride_b;
+    uint batch_offset_d = batch_idx * p.batch_stride_d;
+    
+    // Dot product loop: sum over k of A[k, out_row] * X[k, out_col]
+    for (uint k = 0; k < p.K; k++) {
+        uint a_idx = batch_offset_a + k + out_row * p.stride_a;
+        uint b_idx = batch_offset_b + k + out_col * p.stride_b;
+        result += data_a[a_idx] * data_b[b_idx];
+    }
+    
+    // Write result to Y[out_row, out_col]
+    uint out_idx = batch_offset_d + out_row + out_col * p.stride_d;
+    data_d[out_idx] = result;
+}
