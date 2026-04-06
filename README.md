@@ -73,7 +73,7 @@ zig build
 Fetch the dependency (this writes the URL and hash into `build.zig.zon` automatically):
 
 ```sh
-zig fetch --save git+https://github.com/ggml/ggml-zig#0.0.1
+zig fetch --save git+https://github.com/zillama/ggml-zig#0.0.1
 ```
 
 Then wire it in `build.zig`:
