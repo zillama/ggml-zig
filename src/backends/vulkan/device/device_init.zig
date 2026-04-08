@@ -551,7 +551,7 @@ fn buildEnabledFeaturesChain(
     out_chain.sg_size_ctrl.p_next = out_chain.feats2.p_next;
     out_chain.feats2.p_next = &out_chain.sg_size_ctrl;
     out_chain.sg_size_ctrl.subgroup_size_control = boolToVkBool(@TypeOf(out_chain.sg_size_ctrl.subgroup_size_control), device.subgroup_size_control);
-    out_chain.sg_size_ctrl.compute_full_subgroups = boolToVkBool(@TypeOf(out_chain.sg_size_ctrl.compute_full_subgroups), device.subgroup_size_control);
+    out_chain.sg_size_ctrl.compute_full_subgroups = boolToVkBool(@TypeOf(out_chain.sg_size_ctrl.compute_full_subgroups), device.subgroup_require_full_support);
 
     out_chain.pr = std.mem.zeroes(vk.PhysicalDevicePipelineRobustnessFeaturesEXT);
     out_chain.pr.s_type = .physical_device_pipeline_robustness_features_ext;
@@ -1570,9 +1570,12 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
         device.mmvq_mode = 0;
     }
 
-    // Async support check (disabled on certain Intel devices)
-    device.support_async = device.vendor_id != constants.VK_VENDOR_ID_INTEL or
-        !env.getBool("GGML_VK_DISABLE_ASYNC");
+    // Vendor parity: disable async if the env var is present, and keep the Intel DG1
+    // guard because older Intel stacks have broken async backend interfaces.
+    const device_name = std.mem.sliceTo(&device.properties.device_name, 0);
+    const intel_dg1_async_broken = device.vendor_id == constants.VK_VENDOR_ID_INTEL and
+        std.mem.indexOf(u8, device_name, "(DG1)") != null;
+    device.support_async = !intel_dg1_async_broken and !env.isSet(env.Vars.DISABLE_ASYNC);
 
     // Store device globally
     device_mod.setDevice(idx, device);

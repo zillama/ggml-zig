@@ -229,6 +229,24 @@ pub fn bufferCopyAsync(
     );
 }
 
+fn cmdCopyBufferRegions(
+    vkd: vk.DeviceWrapper,
+    command_buffer: vk.CommandBuffer,
+    src: vk.Buffer,
+    dst: vk.Buffer,
+    regions: []const vk.BufferCopy,
+) void {
+    if (regions.len == 0) return;
+
+    vkd.cmdCopyBuffer(
+        command_buffer,
+        src,
+        dst,
+        @intCast(regions.len),
+        regions.ptr,
+    );
+}
+
 // Copy multiple regions in a single command
 pub fn bufferCopyRegions(
     ctx: *TransferContext,
@@ -239,46 +257,9 @@ pub fn bufferCopyRegions(
     const vkd = ctx.vkd orelse return error.NoDeviceWrapper;
     if (ctx.command_buffer == .null_handle) return error.NoCommandBuffer;
 
-    // Convert BufferCopy to vk.BufferCopy array
-    // Using stack allocation for small arrays, heap for large
-    if (regions.len <= 16) {
-        var vk_regions: [16]vk.BufferCopy = undefined;
-        for (regions, 0..) |region, i| {
-            vk_regions[i] = .{
-                .src_offset = region.src_offset,
-                .dst_offset = region.dst_offset,
-                .size = region.size,
-            };
-        }
-
-        vkd.cmdCopyBuffer(
-            ctx.command_buffer,
-            src.buffer,
-            dst.buffer,
-            @intCast(regions.len),
-            vk_regions[0..regions.len].ptr,
-        );
-    } else {
-        // Large region count - allocate on heap
-        const vk_regions = ctx.allocator.alloc(vk.BufferCopy, regions.len) catch return error.OutOfMemory;
-        defer ctx.allocator.free(vk_regions);
-
-        for (regions, 0..) |region, i| {
-            vk_regions[i] = .{
-                .src_offset = region.src_offset,
-                .dst_offset = region.dst_offset,
-                .size = region.size,
-            };
-        }
-
-        vkd.cmdCopyBuffer(
-            ctx.command_buffer,
-            src.buffer,
-            dst.buffer,
-            @intCast(regions.len),
-            vk_regions.ptr,
-        );
-    }
+    // `BufferCopy` is already the Vulkan ABI type, so submit the caller's slice
+    // directly instead of rebuilding a temporary array.
+    cmdCopyBufferRegions(vkd, ctx.command_buffer, src.buffer, dst.buffer, regions);
 }
 
 // =============================================================================
@@ -355,44 +336,8 @@ pub fn bufferWrite2DAsync(
     // Vendor: ggml_vk_sync_buffers(nullptr, subctx); before copyBuffer
     try syncBuffers(ctx);
 
-    // Build copy regions from pending copies
-    const region_count = ctx.pending_copies.items.len;
-    if (region_count > 0) {
-        if (region_count <= 16) {
-            var vk_regions: [16]vk.BufferCopy = undefined;
-            for (ctx.pending_copies.items, 0..) |region, i| {
-                vk_regions[i] = .{
-                    .src_offset = region.src_offset,
-                    .dst_offset = region.dst_offset,
-                    .size = region.size,
-                };
-            }
-            vkd.cmdCopyBuffer(
-                ctx.command_buffer,
-                staging.buffer,
-                dst.buffer,
-                @intCast(region_count),
-                vk_regions[0..region_count].ptr,
-            );
-        } else {
-            const vk_regions = ctx.allocator.alloc(vk.BufferCopy, region_count) catch return error.OutOfMemory;
-            defer ctx.allocator.free(vk_regions);
-            for (ctx.pending_copies.items, 0..) |region, i| {
-                vk_regions[i] = .{
-                    .src_offset = region.src_offset,
-                    .dst_offset = region.dst_offset,
-                    .size = region.size,
-                };
-            }
-            vkd.cmdCopyBuffer(
-                ctx.command_buffer,
-                staging.buffer,
-                dst.buffer,
-                @intCast(region_count),
-                vk_regions.ptr,
-            );
-        }
-    }
+    // `pending_copies` is already stored in Vulkan ABI layout; reuse it directly.
+    cmdCopyBufferRegions(vkd, ctx.command_buffer, staging.buffer, dst.buffer, ctx.pending_copies.items);
 }
 
 // Synchronous version - writes directly if host-visible, otherwise uses staging
@@ -502,44 +447,8 @@ pub fn bufferRead2DAsync(
     // Vendor: ggml_vk_sync_buffers(nullptr, subctx); before copyBuffer
     try syncBuffers(ctx);
 
-    // Build copy regions from pending copies
-    const region_count = ctx.pending_copies.items.len;
-    if (region_count > 0) {
-        if (region_count <= 16) {
-            var vk_regions: [16]vk.BufferCopy = undefined;
-            for (ctx.pending_copies.items, 0..) |region, i| {
-                vk_regions[i] = .{
-                    .src_offset = region.src_offset,
-                    .dst_offset = region.dst_offset,
-                    .size = region.size,
-                };
-            }
-            vkd.cmdCopyBuffer(
-                ctx.command_buffer,
-                src.buffer,
-                staging.buffer,
-                @intCast(region_count),
-                vk_regions[0..region_count].ptr,
-            );
-        } else {
-            const vk_regions = ctx.allocator.alloc(vk.BufferCopy, region_count) catch return error.OutOfMemory;
-            defer ctx.allocator.free(vk_regions);
-            for (ctx.pending_copies.items, 0..) |region, i| {
-                vk_regions[i] = .{
-                    .src_offset = region.src_offset,
-                    .dst_offset = region.dst_offset,
-                    .size = region.size,
-                };
-            }
-            vkd.cmdCopyBuffer(
-                ctx.command_buffer,
-                src.buffer,
-                staging.buffer,
-                @intCast(region_count),
-                vk_regions.ptr,
-            );
-        }
-    }
+    // `pending_copies` is already stored in Vulkan ABI layout; reuse it directly.
+    cmdCopyBufferRegions(vkd, ctx.command_buffer, src.buffer, staging.buffer, ctx.pending_copies.items);
 }
 
 // Synchronous version for host-visible buffers or UMA

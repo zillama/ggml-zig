@@ -1,6 +1,6 @@
 .{
     .name = .ggml_zig,
-    .version = "0.0.1",
+    .version = "0.0.2",
     .fingerprint = 0xb454540f778ef584,
     .minimum_zig_version = "0.16.0-dev.3121+d34b868bc",
     .dependencies = .{

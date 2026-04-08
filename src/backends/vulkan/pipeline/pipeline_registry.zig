@@ -104,6 +104,19 @@ fn hashedDynamicPipelineKey(value: anytype, shader_name: []const u8) u64 {
     return hasher.final();
 }
 
+fn topkMoePipelineKey(pipeline_log2: u32, mode: ops.TopkMoeMode) u32 {
+    return (pipeline_log2 << 2) | @intFromEnum(mode);
+}
+
+fn topkMoeModeSuffix(mode: ops.TopkMoeMode) []const u8 {
+    return switch (mode) {
+        .early_softmax_norm => "early_softmax_norm",
+        .early_softmax => "early_softmax",
+        .late_softmax => "late_softmax",
+        .count => "count",
+    };
+}
+
 // ============================================================================
 // Pipeline Name Generation
 // ============================================================================
@@ -1409,6 +1422,28 @@ pub const PipelineRegistry = struct {
         }
         spec.appendSlice(&[_]u32{ tuning.wg_size, tuning.rows_per_shader, n_cols }) catch return error.OutOfMemory;
 
+        if (env.getString(env.Vars.TRACE_MATMUL_ID) != null) {
+            std.debug.print(
+                "matvec-pipeline-create: base={s} shader={s} src0={s} src1={s} dst={s} cols={} m={} k={} wg={} rows={} subgroup_req={} full={} use_subgroup={} dev_subgroup={}\n",
+                .{
+                    base_name,
+                    shader_name,
+                    typeToName(src0_type),
+                    typeToName(src1_type),
+                    typeToName(dst_type),
+                    n_cols,
+                    m,
+                    k,
+                    tuning.wg_size,
+                    tuning.rows_per_shader,
+                    tuning.required_subgroup_size,
+                    tuning.require_full_subgroups,
+                    tuning.use_subgroup_shader,
+                    dev.subgroup_size,
+                },
+            );
+        }
+
         return try self.ensureCachedDynamicPipeline(
             dev,
             &self.dynamic_pipelines.mul_mat_vec,
@@ -1490,6 +1525,27 @@ pub const PipelineRegistry = struct {
         var spec = shader.SpecializationConstants.init(self.allocator);
         defer spec.deinit();
         try spec.appendSlice(&[_]u32{ tuning.wg_size, tuning.rows_per_shader, 1 });
+
+        if (env.getString(env.Vars.TRACE_MATMUL_ID) != null) {
+            std.debug.print(
+                "matvec_id-pipeline-create: base={s} shader={s} src0={s} src1={s} dst={s} m={} k={} wg={} rows={} subgroup_req={} full={} use_subgroup={} dev_subgroup={}\n",
+                .{
+                    base_name,
+                    shader_name,
+                    typeToName(src0_type),
+                    typeToName(src1_type),
+                    typeToName(dst_type),
+                    m,
+                    k,
+                    tuning.wg_size,
+                    tuning.rows_per_shader,
+                    tuning.required_subgroup_size,
+                    tuning.require_full_subgroups,
+                    tuning.use_subgroup_shader,
+                    dev.subgroup_size,
+                },
+            );
+        }
 
         return try self.ensureCachedDynamicPipeline(
             dev,
@@ -1731,15 +1787,19 @@ pub const PipelineRegistry = struct {
     ) ?MulMatVecTuning {
         var rm_stdq: u32 = 1;
         var rm_kq: u32 = 2;
+        var rm_stdq_int: u32 = 1;
+        const rm_kq_int: u32 = 1;
 
         // Quant mat-vec row multiplier heuristics.
         if (dev.vendor_id == constants.VK_VENDOR_ID_AMD) {
             if (dev.architecture == .AMD_GCN) {
                 rm_stdq = 2;
                 rm_kq = 4;
+                rm_stdq_int = 4;
             }
         } else if (dev.vendor_id == constants.VK_VENDOR_ID_INTEL) {
             rm_stdq = 2;
+            rm_stdq_int = 2;
         }
         const rm_iq: u32 = 2 * rm_kq;
 
@@ -1762,7 +1822,14 @@ pub const PipelineRegistry = struct {
         // This mirrors vendor's DMMV_WG_SIZE_SUBGROUP choice.
         const subgroup_size_16_available: bool = (subgroup_size >= 16) or (dev.subgroup_size_control and dev.subgroup_min_size <= 16 and dev.subgroup_max_size >= 16);
 
-        const rows_per_shader: u32 = switch (src0_type) {
+        const rows_per_shader: u32 = if (src1_type == .q8_1)
+            switch (src0_type) {
+                .q4_0, .q4_1, .q5_0, .q5_1, .q8_0 => 1 * rm_stdq_int,
+                .q2_k => 2 * rm_kq_int,
+                .q3_k, .q4_k, .q5_k, .q6_k => 1 * rm_kq_int,
+                else => return null,
+            }
+        else switch (src0_type) {
             .f32 => 1,
             .f16, .bf16 => 2,
 
@@ -2218,6 +2285,58 @@ pub const PipelineRegistry = struct {
         );
     }
 
+    pub fn getOrCreateArgsortLargePipeline(
+        self: *PipelineRegistry,
+        pipeline_log2: u32,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureArgsortLargePipeline,
+            .{pipeline_log2},
+            "Failed to ensure large argsort pipeline for log2={d}: {}",
+            .{pipeline_log2},
+        );
+    }
+
+    fn ensureArgsortLargePipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        pipeline_log2: u32,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        if (pipeline_log2 >= constants.NUM_ARGSORT_PIPELINES) return null;
+        if (!dev.vulkan_memory_model) return null;
+
+        if (self.dynamic_pipelines.argsort_large.get(pipeline_log2)) |pipeline_ptr| {
+            return pipeline_ptr;
+        }
+
+        var block_size: u32 = @as(u32, 1) << @intCast(@min(pipeline_log2, dev.max_workgroup_size_log2));
+        const wg_unroll_factor: u32 = if (block_size > 1) 2 else 1;
+        block_size /= wg_unroll_factor;
+
+        var name_buf: [80]u8 = undefined;
+        const pipeline_name = try dynamicName(name_buf[0..], "argsort_large_f32_{d}", .{pipeline_log2});
+
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+        spec.appendSlice(&[_]u32{ block_size, wg_unroll_factor }) catch return error.OutOfMemory;
+
+        return try self.ensureCachedDynamicPipeline(
+            dev,
+            &self.dynamic_pipelines.argsort_large,
+            pipeline_log2,
+            .{
+                .pipeline_name = pipeline_name,
+                .shader_name = "argsort_large_f32",
+                .push_constant_size = @sizeOf(push_constants.OpArgsortPushConstants),
+                .parameter_count = 3,
+                .wg_denoms = .{ block_size * wg_unroll_factor, 1, 1 },
+                .alignment = 1,
+                .disable_robustness = true,
+            },
+            spec,
+        );
+    }
+
     // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
     // `pipeline_topk_f32[]`
     pub fn getOrCreateTopKPipeline(
@@ -2308,6 +2427,72 @@ pub const PipelineRegistry = struct {
                 .wg_denoms = .{ block_size, 1, 1 },
                 .alignment = 1,
                 .disable_robustness = true,
+            },
+            spec,
+        );
+    }
+
+    pub fn getOrCreateTopkMoePipeline(
+        self: *PipelineRegistry,
+        pipeline_log2: u32,
+        mode: ops.TopkMoeMode,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureTopkMoePipeline,
+            .{ pipeline_log2, mode },
+            "Failed to ensure topk_moe pipeline for log2={d} mode={s}: {}",
+            .{ pipeline_log2, @tagName(mode) },
+        );
+    }
+
+    fn ensureTopkMoePipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        pipeline_log2: u32,
+        mode: ops.TopkMoeMode,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        if (pipeline_log2 >= constants.NUM_TOPK_MOE_PIPELINES) return null;
+        if (!dev.subgroup_arithmetic or !dev.subgroup_shuffle or !dev.subgroup_require_full_support) {
+            return null;
+        }
+
+        const key = topkMoePipelineKey(pipeline_log2, mode);
+        if (self.dynamic_pipelines.topk_moe.get(key)) |pipeline_ptr| {
+            return pipeline_ptr;
+        }
+
+        const subgroup_size = dev.subgroup_size;
+        const n_experts: u32 = @as(u32, 1) << @intCast(pipeline_log2);
+        const with_norm: u32 = if (mode == .early_softmax_norm) 1 else 0;
+        const late_softmax: u32 = if (mode == .late_softmax) 1 else 0;
+
+        var name_buf: [96]u8 = undefined;
+        const pipeline_name = try dynamicName(
+            name_buf[0..],
+            "topk_moe_f32_{s}_{d}",
+            .{ topkMoeModeSuffix(mode), pipeline_log2 },
+        );
+
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+        spec.appendSlice(&[_]u32{ subgroup_size, n_experts, with_norm, late_softmax }) catch {
+            return error.OutOfMemory;
+        };
+
+        return try self.ensureCachedDynamicPipeline(
+            dev,
+            &self.dynamic_pipelines.topk_moe,
+            key,
+            .{
+                .pipeline_name = pipeline_name,
+                .shader_name = "topk_moe_f32",
+                .push_constant_size = @sizeOf(push_constants.OpTopkMoePushConstants),
+                .parameter_count = 3,
+                .wg_denoms = .{ 1, 1, 1 },
+                .alignment = 1,
+                .disable_robustness = true,
+                .require_full_subgroups = true,
+                .required_subgroup_size = subgroup_size,
             },
             spec,
         );
@@ -3055,6 +3240,48 @@ test "Q8_1 matvec source-type gating matches vendor families" {
     try std.testing.expect(!supportsQ8_1MatVecSrcType(.f32));
     try std.testing.expect(!supportsQ8_1MatVecSrcType(.bf16));
     try std.testing.expect(!supportsQ8_1MatVecSrcType(.iq2_xs));
+}
+
+test "mulMatVecTuning uses vendor q8_1 row multipliers" {
+    var dev = device_mod.VkDevice.init(std.testing.allocator, 0);
+    dev.vendor_id = constants.VK_VENDOR_ID_NVIDIA;
+    dev.architecture = .NVIDIA_AMPERE;
+    dev.subgroup_arithmetic = true;
+    dev.subgroup_size = 32;
+    dev.subgroup_size_control = false;
+    dev.subgroup_min_size = 32;
+    dev.subgroup_max_size = 32;
+    dev.max_workgroup_size_log2 = 8;
+
+    const q4_f16 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f16, 4096, 4096) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 2), q4_f16.rows_per_shader);
+
+    const q4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), q4_q8_1.rows_per_shader);
+
+    const q2k_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q2_k, .q8_1, 4096, 4096) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 2), q2k_q8_1.rows_per_shader);
+
+    const q4k_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .q8_1, 4096, 4096) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), q4k_q8_1.rows_per_shader);
+}
+
+test "mulMatVecTuning keeps Intel q8_1 multiplier parity" {
+    var dev = device_mod.VkDevice.init(std.testing.allocator, 0);
+    dev.vendor_id = constants.VK_VENDOR_ID_INTEL;
+    dev.architecture = .INTEL_OTHER;
+    dev.subgroup_arithmetic = true;
+    dev.subgroup_size = 32;
+    dev.subgroup_size_control = true;
+    dev.subgroup_min_size = 16;
+    dev.subgroup_max_size = 32;
+    dev.max_workgroup_size_log2 = 8;
+
+    const q4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 2), q4_q8_1.rows_per_shader);
+
+    const q4_f16 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f16, 4096, 4096) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 4), q4_f16.rows_per_shader);
 }
 
 test "getRowsPipelineName selects explicit f32 destination variants" {

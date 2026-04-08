@@ -21,6 +21,7 @@ const op_impl = @import("ops/index.zig");
 const fusion = @import("fusion.zig");
 const ggml = @import("../../../ggml.zig");
 const types = @import("../../../types.zig");
+const utils = @import("../utils.zig");
 
 // ============================================================================
 // Type Conversion Helpers
@@ -83,6 +84,31 @@ pub const TensorContext = struct {
     is_output: bool = false,
 };
 
+const UnsyncedRange = struct {
+    base: u64,
+    size: u64,
+};
+
+const TensorRange = struct {
+    buf: *buffer.VkBuffer,
+    range: UnsyncedRange,
+};
+
+const UnsyncedBufferRanges = struct {
+    buf: *buffer.VkBuffer,
+    ranges: std.ArrayList(UnsyncedRange) = .empty,
+};
+
+pub const BuildGraphPhasePerfStats = struct {
+    hazard_check_ns: u64 = 0,
+    hazard_record_ns: u64 = 0,
+    forced_sync_ns: u64 = 0,
+    dispatch_ns: u64 = 0,
+    forced_sync_count: u32 = 0,
+    tensor_range_queries: u32 = 0,
+    tensor_range_records: u32 = 0,
+};
+
 // ============================================================================
 // Graph Compute Context
 // ============================================================================
@@ -110,6 +136,8 @@ pub const GraphComputeContext = struct {
     // Refactor: bucketed by VkBuffer to avoid scanning unrelated buffers during overlap checks.
     unsynced_nodes_written: std.ArrayList(UnsyncedBufferRanges),
     unsynced_nodes_read: std.ArrayList(UnsyncedBufferRanges),
+    unsynced_nodes_written_bucket_map: std.AutoHashMap(*buffer.VkBuffer, usize),
+    unsynced_nodes_read_bucket_map: std.AutoHashMap(*buffer.VkBuffer, usize),
     unsynced_nodes_written_active: usize = 0,
     unsynced_nodes_read_active: usize = 0,
     // Conservative estimate: incremented on each record call (may over-count merges).
@@ -137,6 +165,14 @@ pub const GraphComputeContext = struct {
     prealloc_size_x: u64 = 0,
     prealloc_x: ?*buffer.VkBuffer = null,
     prealloc_x_need_sync: bool = false,
+    // Scratch buffer reserved for staged/quantized RHS tensors used by matmul-id paths.
+    prealloc_size_y: u64 = 0,
+    prealloc_y: ?*buffer.VkBuffer = null,
+    prealloc_y_need_sync: bool = false,
+    // Scratch buffer reserved for temporary non-contiguous output staging/copy-back.
+    prealloc_size_z: u64 = 0,
+    prealloc_z: ?*buffer.VkBuffer = null,
+    prealloc_z_need_sync: bool = false,
 
     // Exit tensor index for early exit optimization
     exit_tensor_idx: i32 = -1,
@@ -145,6 +181,8 @@ pub const GraphComputeContext = struct {
     allocator: std.mem.Allocator,
     // Debug/trace controls (set by backendGraphCompute).
     trace_ops: bool = false,
+    trace_perf: bool = false,
+    build_phase_stats: BuildGraphPhasePerfStats = .{},
 
     /// Initialize a graph compute context
     pub fn init(allocator: std.mem.Allocator) GraphComputeContext {
@@ -152,6 +190,8 @@ pub const GraphComputeContext = struct {
             .tensor_ctxs = .empty,
             .unsynced_nodes_written = .empty,
             .unsynced_nodes_read = .empty,
+            .unsynced_nodes_written_bucket_map = std.AutoHashMap(*buffer.VkBuffer, usize).init(allocator),
+            .unsynced_nodes_read_bucket_map = std.AutoHashMap(*buffer.VkBuffer, usize).init(allocator),
             .unsynced_nodes_written_active = 0,
             .unsynced_nodes_read_active = 0,
             .unsynced_nodes_written_range_count = 0,
@@ -171,12 +211,22 @@ pub const GraphComputeContext = struct {
         }
         self.unsynced_nodes_written.deinit(self.allocator);
         self.unsynced_nodes_read.deinit(self.allocator);
+        self.unsynced_nodes_written_bucket_map.deinit();
+        self.unsynced_nodes_read_bucket_map.deinit();
 
         const destroy_allocator = if (self.device) |dev| dev.allocator else self.allocator;
         buffer.destroyBuffer(destroy_allocator, self.prealloc_x);
         self.prealloc_x = null;
         self.prealloc_size_x = 0;
         self.prealloc_x_need_sync = false;
+        buffer.destroyBuffer(destroy_allocator, self.prealloc_y);
+        self.prealloc_y = null;
+        self.prealloc_size_y = 0;
+        self.prealloc_y_need_sync = false;
+        buffer.destroyBuffer(destroy_allocator, self.prealloc_z);
+        self.prealloc_z = null;
+        self.prealloc_size_z = 0;
+        self.prealloc_z_need_sync = false;
 
         if (self.owns_compute_ctx) {
             if (self.compute_ctx) |c| {
@@ -197,6 +247,8 @@ pub const GraphComputeContext = struct {
         }
         self.unsynced_nodes_written_active = 0;
         self.unsynced_nodes_read_active = 0;
+        self.unsynced_nodes_written_bucket_map.clearRetainingCapacity();
+        self.unsynced_nodes_read_bucket_map.clearRetainingCapacity();
         self.unsynced_nodes_written_range_count = 0;
         self.unsynced_nodes_read_range_count = 0;
         self.num_additional_fused_ops = 0;
@@ -205,23 +257,20 @@ pub const GraphComputeContext = struct {
         self.semaphore_idx = 0;
         self.almost_ready_fence_pending = false;
         self.prealloc_x_need_sync = false;
+        self.prealloc_y_need_sync = false;
+        self.prealloc_z_need_sync = false;
+        self.build_phase_stats = .{};
     }
 };
 
-const UnsyncedRange = struct {
-    base: u64,
-    size: u64,
-};
-
-const TensorRange = struct {
-    buf: *buffer.VkBuffer,
-    range: UnsyncedRange,
-};
-
-const UnsyncedBufferRanges = struct {
-    buf: *buffer.VkBuffer,
-    ranges: std.ArrayList(UnsyncedRange) = .empty,
-};
+fn clearTrackedHazardState(ctx: *GraphComputeContext) void {
+    ctx.unsynced_nodes_written_active = 0;
+    ctx.unsynced_nodes_read_active = 0;
+    ctx.unsynced_nodes_written_range_count = 0;
+    ctx.unsynced_nodes_read_range_count = 0;
+    ctx.unsynced_nodes_written_bucket_map.clearRetainingCapacity();
+    ctx.unsynced_nodes_read_bucket_map.clearRetainingCapacity();
+}
 
 fn rangesOverlap(a: UnsyncedRange, b: UnsyncedRange) bool {
     if (a.size == 0 or b.size == 0) return false;
@@ -292,99 +341,92 @@ fn recordUnsyncedRange(list: *std.ArrayList(UnsyncedRange), allocator: std.mem.A
 }
 
 fn tensorSpanBytes(t: *const GgmlTensor) u64 {
-    // `ggml_tensor.nbytes()` describes the logical payload size, but for strided/views
-    // the backing memory span can be larger (gaps between rows/planes).
-    //
-    // For hazard tracking, we must conservatively cover the full byte span that shaders
-    // may touch for this tensor layout.
-    //
-    // Base row size:
-    // - For quantized types, prefer ggml's `row_size(ne0)` (ne0 is in *elements*, not bytes).
-    // - For non-quantized types, respect `strides[0]` so views/permutes don't under-estimate.
-    const ne0: i64 = t.dims[0];
-    const ttype = t.type_;
-
-    const bs: i64 = ttype.blck_size();
-    const row_span: u64 = blk: {
-        // Quantized: use ggml's packed row size when valid.
-        if (bs > 1 and ne0 > 0 and (@rem(ne0, bs) == 0)) {
-            const rb = ttype.row_size(ne0);
-            if (rb != 0) break :blk @as(u64, @intCast(rb));
-        }
-
-        // Non-quantized (or unknown): conservatively compute span from stride0.
-        const elem_bytes: u64 = @as(u64, @intCast(ttype.type_size()));
-        if (ne0 <= 0 or elem_bytes == 0) break :blk 0;
-        const stride0: u64 = @as(u64, @intCast(t.strides[0]));
-        return (@as(u64, @intCast(ne0 - 1)) * stride0) + elem_bytes;
-    };
-
-    // Higher-dimensional stride span.
-    // The last element base offset is computed from dims[1..3] using byte strides.
-    var extra: u64 = 0;
-    var dim: usize = 1;
-    while (dim < 4) : (dim += 1) {
-        const ne: i64 = t.dims[dim];
-        if (ne <= 1) continue;
-        const stride: u64 = @as(u64, @intCast(t.strides[dim]));
-        extra += @as(u64, @intCast(ne - 1)) * stride;
-    }
-
-    return extra + row_span;
+    // Vendor hazard tracking uses ggml_nbytes(node) plus view_offs when checking
+    // overlap. Match that behavior here to avoid inventing false hazards for
+    // strided tensors whose logical payload is smaller than their backing span.
+    return @as(u64, @intCast(@constCast(t).nbytes()));
 }
 
-fn getTensorRange(buf_ctx: *buffer_context.BufferContext, t: *GgmlTensor) !TensorRange {
+fn getTensorRange(_: *GraphComputeContext, buf_ctx: *buffer_context.BufferContext, t: *GgmlTensor) !TensorRange {
     const buf = try buf_ctx.getOrAllocate(t);
     const base: u64 = buf_ctx.getTensorOffset(t) + @as(u64, @intCast(t.view_offs));
     const size: u64 = tensorSpanBytes(t);
     return .{ .buf = buf, .range = .{ .base = base, .size = size } };
 }
 
-fn findBucket(buckets: []const UnsyncedBufferRanges, buf: *buffer.VkBuffer) ?usize {
-    for (buckets, 0..) |b, i| {
-        if (b.buf == buf) return i;
+fn getTensorRangeTracked(ctx: *GraphComputeContext, buf_ctx: *buffer_context.BufferContext, t: *GgmlTensor) !TensorRange {
+    if (ctx.trace_perf) {
+        ctx.build_phase_stats.tensor_range_queries +|= 1;
     }
-    return null;
+    return getTensorRange(ctx, buf_ctx, t);
 }
 
-fn overlapsAnyBuckets(tr: TensorRange, buckets: []const UnsyncedBufferRanges) bool {
-    const idx = findBucket(buckets, tr.buf) orelse return false;
+fn findBucket(bucket_map: *const std.AutoHashMap(*buffer.VkBuffer, usize), buf: *buffer.VkBuffer) ?usize {
+    return bucket_map.get(buf);
+}
+
+fn overlapsAnyBuckets(
+    tr: TensorRange,
+    buckets: []const UnsyncedBufferRanges,
+    bucket_map: *const std.AutoHashMap(*buffer.VkBuffer, usize),
+) bool {
+    const idx = findBucket(bucket_map, tr.buf) orelse return false;
     return overlapsAny(tr.range, buckets[idx].ranges.items);
 }
 
 fn getOrCreateBucket(
     buckets: *std.ArrayList(UnsyncedBufferRanges),
+    bucket_map: *std.AutoHashMap(*buffer.VkBuffer, usize),
     active_len: *usize,
     allocator: std.mem.Allocator,
     buf: *buffer.VkBuffer,
 ) !usize {
-    const active = buckets.items[0..active_len.*];
-    if (findBucket(active, buf)) |idx| return idx;
+    if (findBucket(bucket_map, buf)) |idx| return idx;
 
+    const idx = active_len.*;
     if (active_len.* < buckets.items.len) {
-        const idx = active_len.*;
         buckets.items[idx].buf = buf;
         buckets.items[idx].ranges.clearRetainingCapacity();
-        active_len.* += 1;
-        return idx;
+    } else {
+        try buckets.append(allocator, .{ .buf = buf, .ranges = .empty });
     }
 
-    try buckets.append(allocator, .{ .buf = buf, .ranges = .empty });
     active_len.* += 1;
-    return buckets.items.len - 1;
+    try bucket_map.put(buf, idx);
+    return idx;
 }
 
 fn recordTensorRange(
     buckets: *std.ArrayList(UnsyncedBufferRanges),
+    bucket_map: *std.AutoHashMap(*buffer.VkBuffer, usize),
     active_len: *usize,
     range_count: *usize,
     allocator: std.mem.Allocator,
     tr: TensorRange,
 ) !void {
     if (tr.range.size == 0) return;
-    const idx = try getOrCreateBucket(buckets, active_len, allocator, tr.buf);
+    const idx = try getOrCreateBucket(buckets, bucket_map, active_len, allocator, tr.buf);
     try recordUnsyncedRange(&buckets.items[idx].ranges, allocator, tr.range);
     range_count.* += 1;
+}
+
+fn recordTensorRangeTracked(
+    ctx: *GraphComputeContext,
+    buckets: *std.ArrayList(UnsyncedBufferRanges),
+    bucket_map: *std.AutoHashMap(*buffer.VkBuffer, usize),
+    active_len: *usize,
+    range_count: *usize,
+    allocator: std.mem.Allocator,
+    tr: TensorRange,
+) !void {
+    try recordTensorRange(buckets, bucket_map, active_len, range_count, allocator, tr);
+    if (ctx.trace_perf) {
+        ctx.build_phase_stats.tensor_range_records +|= 1;
+    }
+}
+
+fn startBuildPerfTimer(enabled: bool) ?utils.Timer {
+    return if (enabled) utils.Timer.start() else null;
 }
 
 // Heuristic cap to prevent overlap checks from becoming quadratic on huge graphs.
@@ -622,6 +664,7 @@ pub fn buildGraph(
     // Synchronization: only insert a full memory barrier when a real hazard is detected.
     // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: dependency tracking in `ggml_vk_build_graph`.
     {
+        const hazard_check_timer = startBuildPerfTimer(ctx.trace_perf);
         const dev = ctx.device orelse return GraphComputeError.NoDevice;
         const vkd = dev.vkd orelse return GraphComputeError.NoDevice;
         const subctx = ctx.compute_ctx orelse return GraphComputeError.NoComputeContext;
@@ -643,10 +686,12 @@ pub fn buildGraph(
             const writes_to_memory = (ctx.fused_ops_write_mask & bit) != 0;
 
             if (writes_to_memory) {
-                const dst_tr = getTensorRange(buf_ctx, cur_node) catch return GraphComputeError.OutOfMemory;
+                const dst_tr = getTensorRangeTracked(ctx, buf_ctx, cur_node) catch return GraphComputeError.OutOfMemory;
                 const unsynced_read = ctx.unsynced_nodes_read.items[0..ctx.unsynced_nodes_read_active];
                 const unsynced_written = ctx.unsynced_nodes_written.items[0..ctx.unsynced_nodes_written_active];
-                if (overlapsAnyBuckets(dst_tr, unsynced_read) or overlapsAnyBuckets(dst_tr, unsynced_written)) {
+                if (overlapsAnyBuckets(dst_tr, unsynced_read, &ctx.unsynced_nodes_read_bucket_map) or
+                    overlapsAnyBuckets(dst_tr, unsynced_written, &ctx.unsynced_nodes_written_bucket_map))
+                {
                     need_sync = true;
                     break;
                 }
@@ -654,14 +699,14 @@ pub fn buildGraph(
 
             for (cur_node.src) |src_opt| {
                 const src_t = src_opt orelse continue;
-                const src_tr = getTensorRange(buf_ctx, src_t) catch return GraphComputeError.OutOfMemory;
+                const src_tr = getTensorRangeTracked(ctx, buf_ctx, src_t) catch return GraphComputeError.OutOfMemory;
                 const unsynced_written = ctx.unsynced_nodes_written.items[0..ctx.unsynced_nodes_written_active];
 
                 // DEBUG: Trace why sync is not detected for MUL->MUL_MAT
                 if (env.getString("GGML_TRACE_SYNC_DETECT") != null) {
                     if (src_t.op == types.ggml_op.MUL and cur_node.op == types.ggml_op.MUL_MAT) {
                         std.debug.print("[SYNC_DETECT] Checking MUL->MUL_MAT: src_buf={x} src_range.base={x} src_range.size={} unsynced_buckets={}\n", .{ @intFromPtr(src_tr.buf), src_tr.range.base, src_tr.range.size, unsynced_written.len });
-                        if (findBucket(unsynced_written, src_tr.buf)) |bucket_idx| {
+                        if (findBucket(&ctx.unsynced_nodes_written_bucket_map, src_tr.buf)) |bucket_idx| {
                             const bucket = &unsynced_written[bucket_idx];
                             std.debug.print("  Found bucket[{}] with {} ranges\n", .{ bucket_idx, bucket.ranges.items.len });
                             for (bucket.ranges.items, 0..) |range, idx| {
@@ -673,10 +718,16 @@ pub fn buildGraph(
                     }
                 }
 
-                if (overlapsAnyBuckets(src_tr, unsynced_written)) {
+                if (overlapsAnyBuckets(src_tr, unsynced_written, &ctx.unsynced_nodes_written_bucket_map)) {
                     need_sync = true;
                     break;
                 }
+            }
+        }
+
+        if (ctx.trace_perf) {
+            if (hazard_check_timer) |t| {
+                ctx.build_phase_stats.hazard_check_ns +|= t.read();
             }
         }
 
@@ -714,15 +765,28 @@ pub fn buildGraph(
         }
 
         if (need_sync) {
-            context_mod.ctx_end(subctx, vkd) catch return GraphComputeError.SyncFailed;
-            context_mod.execute_staging_inputs(subctx);
-            context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch return GraphComputeError.SyncFailed;
-            vkd.deviceWaitIdle(dev.device) catch return GraphComputeError.SyncFailed;
-            context_mod.queue_command_pools_cleanup(dev, vkd) catch return GraphComputeError.SyncFailed;
-            context_mod.ctx_begin(subctx, dev.device, vkd) catch return GraphComputeError.SyncFailed;
+            const forced_sync_timer = startBuildPerfTimer(ctx.trace_perf);
+            clearTrackedHazardState(ctx);
+            if (env.getBoolValue("GGML_VK_LEGACY_FORCED_SYNC", false)) {
+                context_mod.ctx_end(subctx, vkd) catch return GraphComputeError.SyncFailed;
+                context_mod.execute_staging_inputs(subctx);
+                context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch return GraphComputeError.SyncFailed;
+                vkd.deviceWaitIdle(dev.device) catch return GraphComputeError.SyncFailed;
+                context_mod.queue_command_pools_cleanup(dev, vkd) catch return GraphComputeError.SyncFailed;
+                context_mod.ctx_begin(subctx, dev.device, vkd) catch return GraphComputeError.SyncFailed;
+            } else {
+                insertComputeBarrier(ctx) catch return GraphComputeError.SyncFailed;
+            }
+            if (ctx.trace_perf) {
+                ctx.build_phase_stats.forced_sync_count +|= 1;
+                if (forced_sync_timer) |t| {
+                    ctx.build_phase_stats.forced_sync_ns +|= t.read();
+                }
+            }
         }
 
         // Record ranges touched by this fused group for subsequent dependency checks.
+        const hazard_record_timer = startBuildPerfTimer(ctx.trace_perf);
         i = 0;
         while (i <= additional_fused_ops) : (i += 1) {
             const cur_node_ptr = cgraph.getNode(node_idx + i) orelse break;
@@ -731,9 +795,11 @@ pub fn buildGraph(
             const bit = @as(u32, 1) << @as(u5, @intCast(i));
             const writes_to_memory = (ctx.fused_ops_write_mask & bit) != 0;
             if (writes_to_memory) {
-                const dst_tr = getTensorRange(buf_ctx, cur_node) catch return GraphComputeError.OutOfMemory;
-                recordTensorRange(
+                const dst_tr = getTensorRangeTracked(ctx, buf_ctx, cur_node) catch return GraphComputeError.OutOfMemory;
+                recordTensorRangeTracked(
+                    ctx,
                     &ctx.unsynced_nodes_written,
+                    &ctx.unsynced_nodes_written_bucket_map,
                     &ctx.unsynced_nodes_written_active,
                     &ctx.unsynced_nodes_written_range_count,
                     ctx.allocator,
@@ -743,14 +809,22 @@ pub fn buildGraph(
 
             for (cur_node.src) |src_opt| {
                 const src_t = src_opt orelse continue;
-                const src_tr = getTensorRange(buf_ctx, src_t) catch return GraphComputeError.OutOfMemory;
-                recordTensorRange(
+                const src_tr = getTensorRangeTracked(ctx, buf_ctx, src_t) catch return GraphComputeError.OutOfMemory;
+                recordTensorRangeTracked(
+                    ctx,
                     &ctx.unsynced_nodes_read,
+                    &ctx.unsynced_nodes_read_bucket_map,
                     &ctx.unsynced_nodes_read_active,
                     &ctx.unsynced_nodes_read_range_count,
                     ctx.allocator,
                     src_tr,
                 ) catch return GraphComputeError.OutOfMemory;
+            }
+        }
+
+        if (ctx.trace_perf) {
+            if (hazard_record_timer) |t| {
+                ctx.build_phase_stats.hazard_record_ns +|= t.read();
             }
         }
 
@@ -764,6 +838,14 @@ pub fn buildGraph(
     }
 
     // Dispatch based on operation type
+    const dispatch_timer = startBuildPerfTimer(ctx.trace_perf);
+    defer {
+        if (ctx.trace_perf) {
+            if (dispatch_timer) |t| {
+                ctx.build_phase_stats.dispatch_ns +|= t.read();
+            }
+        }
+    }
     switch (vk_op) {
         .repeat => {
             try dispatchRepeat(ctx, src0, node);
@@ -883,7 +965,14 @@ pub fn buildGraph(
             try dispatchDiagMaskInf(ctx, src0, node);
         },
         .soft_max => {
-            try dispatchSoftMax(ctx, src0, src1, src2, node);
+            if (ops.numAdditionalOpsToTopkMoeMode(@intCast(ctx.num_additional_fused_ops))) |mode| {
+                switch (mode) {
+                    .early_softmax_norm, .early_softmax => try dispatchTopkMoe(ctx, cgraph, node_idx),
+                    .late_softmax, .count => try dispatchSoftMax(ctx, src0, src1, src2, node),
+                }
+            } else {
+                try dispatchSoftMax(ctx, src0, src1, src2, node);
+            }
         },
         .rope, .rope_back => {
             if (ctx.num_additional_fused_ops >= 2) {
@@ -896,7 +985,14 @@ pub fn buildGraph(
             try dispatchSum(ctx, src0, node);
         },
         .argsort => {
-            try dispatchArgsort(ctx, src0, node);
+            if (ops.numAdditionalOpsToTopkMoeMode(@intCast(ctx.num_additional_fused_ops))) |mode| {
+                switch (mode) {
+                    .late_softmax => try dispatchTopkMoe(ctx, cgraph, node_idx),
+                    .early_softmax_norm, .early_softmax, .count => try dispatchArgsort(ctx, src0, node),
+                }
+            } else {
+                try dispatchArgsort(ctx, src0, node);
+            }
         },
         .mul_mat => {
             if (ctx.num_additional_fused_ops > 0) {
@@ -906,7 +1002,11 @@ pub fn buildGraph(
             }
         },
         .mul_mat_id => {
-            try dispatchMulMatId(ctx, src0, src1, src2, src3, node);
+            if (ctx.num_additional_fused_ops > 0) {
+                try dispatchMulMatIdFused(ctx, cgraph, node_idx);
+            } else {
+                try dispatchMulMatId(ctx, src0, src1, src2, src3, node);
+            }
         },
         .flash_attn_ext => {
             try dispatchFlashAttn(ctx, src0, src1, src2, src3, src4, node);
@@ -963,10 +1063,7 @@ pub fn buildGraph(
     if (env.getBoolValue("GGML_VK_BARRIER_EVERY_OP", false)) {
         try insertComputeBarrier(ctx);
         // When we force barriers, we don't need to keep growing the hazard trackers.
-        ctx.unsynced_nodes_written_active = 0;
-        ctx.unsynced_nodes_read_active = 0;
-        ctx.unsynced_nodes_written_range_count = 0;
-        ctx.unsynced_nodes_read_range_count = 0;
+        clearTrackedHazardState(ctx);
     }
 
     return true;
@@ -1601,15 +1698,17 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
 
         const ff_t = if (ff_tensor) |ff_ptr| ff_ptr else pos_tensor;
 
-        // Setup push constants with RMS epsilon and ROPE parameters
+        // Setup push constants with RMS epsilon and ROPE parameters.
+        // Vendor builds the binary push constants against the intermediate MUL
+        // output, not the final ROPE destination.
         var pc = push_constants.OpRmsNormMulRopePushConstants{};
 
         // Binary part (RMS + MUL dims/strides)
         const src0_type_size = op_impl.getTypeSize(op_impl.toVkType(rms_src.type_));
         const scale_type_size = op_impl.getTypeSize(op_impl.toVkType(scale_tensor.?.type_));
-        const dst_type_size = op_impl.getTypeSize(op_impl.toVkType(rope_node.type_));
+        const mul_type_size = op_impl.getTypeSize(op_impl.toVkType(mul_node.type_));
 
-        pc.bin.ne = @intCast(op_impl.tensorNElements(rope_node));
+        pc.bin.ne = @intCast(op_impl.tensorNElements(rms_src));
         pc.bin.ne00 = @intCast(rms_src.dims[0]);
         pc.bin.ne01 = @intCast(rms_src.dims[1]);
         pc.bin.ne02 = @intCast(rms_src.dims[2]);
@@ -1628,14 +1727,14 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
         pc.bin.nb12 = op_impl.strideInElements(scale_tensor.?.strides[2], scale_type_size);
         pc.bin.nb13 = op_impl.strideInElements(scale_tensor.?.strides[3], scale_type_size);
 
-        pc.bin.ne20 = @intCast(rope_node.dims[0]);
-        pc.bin.ne21 = @intCast(rope_node.dims[1]);
-        pc.bin.ne22 = @intCast(rope_node.dims[2]);
-        pc.bin.ne23 = @intCast(rope_node.dims[3]);
-        pc.bin.nb20 = op_impl.strideInElements(rope_node.strides[0], dst_type_size);
-        pc.bin.nb21 = op_impl.strideInElements(rope_node.strides[1], dst_type_size);
-        pc.bin.nb22 = op_impl.strideInElements(rope_node.strides[2], dst_type_size);
-        pc.bin.nb23 = op_impl.strideInElements(rope_node.strides[3], dst_type_size);
+        pc.bin.ne20 = @intCast(mul_node.dims[0]);
+        pc.bin.ne21 = @intCast(mul_node.dims[1]);
+        pc.bin.ne22 = @intCast(mul_node.dims[2]);
+        pc.bin.ne23 = @intCast(mul_node.dims[3]);
+        pc.bin.nb20 = op_impl.strideInElements(mul_node.strides[0], mul_type_size);
+        pc.bin.nb21 = op_impl.strideInElements(mul_node.strides[1], mul_type_size);
+        pc.bin.nb22 = op_impl.strideInElements(mul_node.strides[2], mul_type_size);
+        pc.bin.nb23 = op_impl.strideInElements(mul_node.strides[3], mul_type_size);
 
         pc.bin.misalign_offsets = 0;
         // Vendor parity: RMS epsilon is stored in the RMS_NORM node op_params[0].
@@ -1646,7 +1745,7 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
         // ROPE part
         // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_make_rope_constants`
         // Keep the ROPE constants fully populated (p_delta_rows, YaRN params, etc.).
-        pc.rope = op_impl.makeRopePushConstants(rms_src, rope_node, ff_tensor != null, false, 0);
+        pc.rope = op_impl.makeRopePushConstants(mul_node, rope_node, ff_tensor != null, false, 0);
 
         // DEBUG: Trace RoPE push constants for position indexing bug
         if (env.getString("GGML_TRACE_ROPE_PC") != null) {
@@ -1881,6 +1980,72 @@ fn dispatchSum(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) 
     op_impl.dispatchSum(ctx, src0, dst) catch |err| return mapOpError(err);
 }
 
+fn dispatchTopkMoe(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, node_idx: usize) GraphComputeError!void {
+    const mode = ops.numAdditionalOpsToTopkMoeMode(@intCast(ctx.num_additional_fused_ops)) orelse {
+        return GraphComputeError.InvalidGraph;
+    };
+
+    const base_ptr = cgraph.getNode(node_idx) orelse return GraphComputeError.InvalidGraph;
+    const base_node: *GgmlTensor = @ptrCast(@alignCast(base_ptr));
+    const logits = base_node.src[0] orelse return GraphComputeError.InvalidGraph;
+    const dev = ctx.device orelse return GraphComputeError.NoDevice;
+    const registry = &dev.pipeline_registry;
+
+    const weights_idx = switch (mode) {
+        .early_softmax_norm => node_idx + 9,
+        .early_softmax => node_idx + 4,
+        .late_softmax => node_idx + 5,
+        .count => return GraphComputeError.InvalidGraph,
+    };
+    const ids_idx = switch (mode) {
+        .late_softmax => node_idx + 1,
+        else => node_idx + 3,
+    };
+
+    const weights_ptr = cgraph.getNode(weights_idx) orelse return GraphComputeError.InvalidGraph;
+    const ids_ptr = cgraph.getNode(ids_idx) orelse return GraphComputeError.InvalidGraph;
+    const weights: *GgmlTensor = @ptrCast(@alignCast(weights_ptr));
+    const ids: *GgmlTensor = @ptrCast(@alignCast(ids_ptr));
+
+    if (logits.type_ != .F32 or weights.type_ != .F32 or ids.type_ != .I32) {
+        return GraphComputeError.DispatchFailed;
+    }
+
+    const n_experts: u32 = @intCast(logits.dims[0]);
+    if (n_experts == 0 or (n_experts & (n_experts - 1)) != 0) {
+        return GraphComputeError.DispatchFailed;
+    }
+
+    const pipeline_idx = std.math.log2_int(u32, n_experts);
+    const pipeline_ptr = registry.getOrCreateTopkMoePipeline(pipeline_idx, mode) orelse {
+        return GraphComputeError.DispatchFailed;
+    };
+
+    var pc = push_constants.OpTopkMoePushConstants{
+        .n_rows = @intCast(logits.dims[1]),
+        .n_expert_used = @intCast(weights.dims[1]),
+    };
+
+    if (mode == .early_softmax_norm) {
+        const clamp_ptr = cgraph.getNode(node_idx + 7) orelse return GraphComputeError.InvalidGraph;
+        const clamp_node: *GgmlTensor = @ptrCast(@alignCast(clamp_ptr));
+        pc.clamp_min = @as(f32, @bitCast(clamp_node.op_params[0]));
+        pc.clamp_max = @as(f32, @bitCast(clamp_node.op_params[1]));
+    }
+
+    const descriptor_infos = [_]vk.DescriptorBufferInfo{
+        op_impl.getBufferInfo(logits, dev),
+        op_impl.getBufferInfo(weights, dev),
+        op_impl.getBufferInfo(ids, dev),
+    };
+    const rows_per_block: u32 = 4;
+    const elements = [3]u32{ (pc.n_rows + rows_per_block - 1) / rows_per_block, 1, 1 };
+
+    op_impl.dispatchPipeline(ctx, pipeline_ptr, &descriptor_infos, std.mem.asBytes(&pc), elements) catch |err| {
+        return mapOpError(err);
+    };
+}
+
 fn dispatchArgsort(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
     op_impl.dispatchArgsort(ctx, src0, dst) catch |err| return mapOpError(err);
 }
@@ -1949,6 +2114,10 @@ fn dispatchMulMatFused(ctx: *GraphComputeContext, cgraph: *const ComputationGrap
 
 fn dispatchMulMatId(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, src2: ?*GgmlTensor, src3: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
     op_impl.dispatchMulMatId(ctx, src0, src1, src2, src3, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchMulMatIdFused(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, node_idx: usize) GraphComputeError!void {
+    op_impl.dispatchMulMatIdFused(ctx, cgraph, node_idx) catch |err| return mapOpError(err);
 }
 
 fn dispatchFlashAttn(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, src2: ?*GgmlTensor, src3: ?*GgmlTensor, src4: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
@@ -2113,10 +2282,15 @@ test "graph: reset clears counters and transient flags" {
     ctx.descriptor_set_idx = 7;
     ctx.semaphore_idx = 5;
     ctx.almost_ready_fence_pending = true;
+    ctx.prealloc_x_need_sync = true;
+    ctx.prealloc_y_need_sync = true;
+    ctx.prealloc_z_need_sync = true;
     ctx.unsynced_nodes_written_active = 4;
     ctx.unsynced_nodes_read_active = 2;
     ctx.unsynced_nodes_written_range_count = 11;
     ctx.unsynced_nodes_read_range_count = 6;
+    try ctx.unsynced_nodes_written_bucket_map.put(@ptrFromInt(0x1000), 0);
+    try ctx.unsynced_nodes_read_bucket_map.put(@ptrFromInt(0x2000), 0);
 
     try ctx.reset(2);
 
@@ -2126,10 +2300,83 @@ test "graph: reset clears counters and transient flags" {
     try std.testing.expectEqual(@as(u32, 0), ctx.descriptor_set_idx);
     try std.testing.expectEqual(@as(u32, 0), ctx.semaphore_idx);
     try std.testing.expect(!ctx.almost_ready_fence_pending);
+    try std.testing.expect(!ctx.prealloc_x_need_sync);
+    try std.testing.expect(!ctx.prealloc_y_need_sync);
+    try std.testing.expect(!ctx.prealloc_z_need_sync);
     try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_written_active);
     try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_read_active);
     try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_written_range_count);
     try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_read_range_count);
+    try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_written_bucket_map.count());
+    try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_read_bucket_map.count());
+}
+
+test "graph: clearTrackedHazardState resets active hazard bookkeeping" {
+    const allocator = std.testing.allocator;
+    var ctx = GraphComputeContext.init(allocator);
+    defer ctx.deinit();
+
+    try ctx.reset(0);
+    ctx.unsynced_nodes_written_active = 3;
+    ctx.unsynced_nodes_read_active = 2;
+    ctx.unsynced_nodes_written_range_count = 9;
+    ctx.unsynced_nodes_read_range_count = 7;
+    try ctx.unsynced_nodes_written_bucket_map.put(@ptrFromInt(0x1000), 0);
+    try ctx.unsynced_nodes_read_bucket_map.put(@ptrFromInt(0x2000), 1);
+    ctx.num_additional_fused_ops = 4;
+    ctx.fused_ops_write_mask = 11;
+
+    clearTrackedHazardState(&ctx);
+
+    try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_written_active);
+    try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_read_active);
+    try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_written_range_count);
+    try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_read_range_count);
+    try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_written_bucket_map.count());
+    try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_read_bucket_map.count());
+    try std.testing.expectEqual(@as(i32, 4), ctx.num_additional_fused_ops);
+    try std.testing.expectEqual(@as(u32, 11), ctx.fused_ops_write_mask);
+}
+
+test "graph: bucket maps reuse buffer indices" {
+    const allocator = std.testing.allocator;
+    var ctx = GraphComputeContext.init(allocator);
+    defer ctx.deinit();
+
+    try ctx.reset(0);
+
+    var buf_a: buffer.VkBuffer = undefined;
+    var buf_b: buffer.VkBuffer = undefined;
+
+    try recordTensorRange(
+        &ctx.unsynced_nodes_written,
+        &ctx.unsynced_nodes_written_bucket_map,
+        &ctx.unsynced_nodes_written_active,
+        &ctx.unsynced_nodes_written_range_count,
+        allocator,
+        .{ .buf = &buf_a, .range = .{ .base = 0, .size = 16 } },
+    );
+    try recordTensorRange(
+        &ctx.unsynced_nodes_written,
+        &ctx.unsynced_nodes_written_bucket_map,
+        &ctx.unsynced_nodes_written_active,
+        &ctx.unsynced_nodes_written_range_count,
+        allocator,
+        .{ .buf = &buf_a, .range = .{ .base = 16, .size = 16 } },
+    );
+    try recordTensorRange(
+        &ctx.unsynced_nodes_written,
+        &ctx.unsynced_nodes_written_bucket_map,
+        &ctx.unsynced_nodes_written_active,
+        &ctx.unsynced_nodes_written_range_count,
+        allocator,
+        .{ .buf = &buf_b, .range = .{ .base = 64, .size = 16 } },
+    );
+
+    try std.testing.expectEqual(@as(usize, 2), ctx.unsynced_nodes_written_active);
+    try std.testing.expectEqual(@as(?usize, 0), findBucket(&ctx.unsynced_nodes_written_bucket_map, &buf_a));
+    try std.testing.expectEqual(@as(?usize, 1), findBucket(&ctx.unsynced_nodes_written_bucket_map, &buf_b));
+    try std.testing.expectEqual(@as(usize, 2), ctx.unsynced_nodes_written_bucket_map.count());
 }
 
 test "isOpSupported" {

@@ -34,6 +34,10 @@ const toVkType = h.toVkType;
 const getTypeSize = h.getTypeSize;
 const tensorNElements = h.tensorNElements;
 const strideInElements = h.strideInElements;
+const computeMisalignInfo = h.computeMisalignInfo;
+const packUnaryMisalign = h.packUnaryMisalign;
+const initUnaryPushConstants = h.initUnaryPushConstants;
+const calcStandardElements = h.calcStandardElements;
 const getPipelineForMulMat = h.getPipelineForMulMat;
 const getPipelineForMulMatId = h.getPipelineForMulMatId;
 const getPipelineForMulMatVec = h.getPipelineForMulMatVec;
@@ -57,6 +61,216 @@ var g_p021_selected_trace_counter = std.atomic.Value(u32).init(0);
 var matvec_trace_emitted: u32 = 0;
 // Emitted-trace counter for V@softmax-specific matvec tracing.
 var vsoftmax_trace_emitted: u32 = 0;
+// Emitted-trace counter for matrix-id decode-path tracing.
+var matmul_id_trace_emitted: u32 = 0;
+
+pub const MulMatIdRouteStats = struct {
+    vec_id: u64 = 0,
+    vec_id_fused: u64 = 0,
+    vec_id_quantize_y: u64 = 0,
+    vec_id_x_staged: u64 = 0,
+    vec_id_ns: u64 = 0,
+    vec_id_candidate_fallback: u64 = 0,
+    per_batch_slice: u64 = 0,
+    per_batch_slice_ns: u64 = 0,
+    per_expert_slot: u64 = 0,
+    per_expert_slot_ns: u64 = 0,
+    direct: u64 = 0,
+    direct_quantize_y: u64 = 0,
+    direct_staged_lowp: u64 = 0,
+    direct_ns: u64 = 0,
+};
+
+pub const MatVecScratchStats = struct {
+    nc_direct_calls: u64 = 0,
+    regular_noncontig_calls: u64 = 0,
+    regular_x_staged: u64 = 0,
+    regular_y_staged: u64 = 0,
+    regular_dst_copyback: u64 = 0,
+    regular_q8_1_y_quantized: u64 = 0,
+    regular_x_stage_ns: u64 = 0,
+    regular_q8_1_quantize_ns: u64 = 0,
+    regular_x_reuse_sync_calls: u64 = 0,
+    regular_x_reuse_sync_ns: u64 = 0,
+    regular_y_reuse_sync_calls: u64 = 0,
+    regular_y_reuse_sync_ns: u64 = 0,
+    regular_z_reuse_sync_calls: u64 = 0,
+    regular_z_reuse_sync_ns: u64 = 0,
+    regular_pre_dispatch_sync_calls: u64 = 0,
+    regular_pre_dispatch_sync_ns: u64 = 0,
+    regular_pre_dispatch_sync_collapsed: u64 = 0,
+    nc_cpu_upload_calls: u64 = 0,
+    nc_cpu_x_upload: u64 = 0,
+    nc_cpu_y_upload: u64 = 0,
+    nc_cpu_dst_copyback: u64 = 0,
+};
+
+var mul_mat_id_route_stats: MulMatIdRouteStats = .{};
+var matvec_scratch_stats: MatVecScratchStats = .{};
+
+pub fn resetMulMatIdRouteStats() void {
+    mul_mat_id_route_stats = .{};
+}
+
+pub fn snapshotMulMatIdRouteStats() MulMatIdRouteStats {
+    return mul_mat_id_route_stats;
+}
+
+pub fn resetMatVecScratchStats() void {
+    matvec_scratch_stats = .{};
+}
+
+pub fn snapshotMatVecScratchStats() MatVecScratchStats {
+    return matvec_scratch_stats;
+}
+
+fn shouldTraceMatVecScratchStats() bool {
+    return env.getString(env.Vars.TRACE_MATVEC_SCRATCH_STATS) != null;
+}
+
+fn startMatVecScratchStatsTimer() ?utils.Timer {
+    return if (shouldTraceMatVecScratchStats()) utils.Timer.start() else null;
+}
+
+fn recordMatVecRegularNonContigRoute(stage_x: bool, stage_y: bool, copy_back_dst: bool) void {
+    matvec_scratch_stats.regular_noncontig_calls += 1;
+    if (stage_x) matvec_scratch_stats.regular_x_staged += 1;
+    if (stage_y) matvec_scratch_stats.regular_y_staged += 1;
+    if (copy_back_dst) matvec_scratch_stats.regular_dst_copyback += 1;
+}
+
+fn recordMatVecNcDirectRoute() void {
+    matvec_scratch_stats.nc_direct_calls += 1;
+}
+
+fn recordMatVecRegularQ8_1QuantizedY() void {
+    matvec_scratch_stats.regular_q8_1_y_quantized += 1;
+}
+
+fn recordMatVecRegularXStageTime(timer: ?utils.Timer) void {
+    if (timer) |t| {
+        matvec_scratch_stats.regular_x_stage_ns += t.read();
+    }
+}
+
+fn recordMatVecRegularQ8_1QuantizeTime(timer: ?utils.Timer) void {
+    if (timer) |t| {
+        matvec_scratch_stats.regular_q8_1_quantize_ns += t.read();
+    }
+}
+
+fn recordMatVecRegularXReuseSyncTime(timer: ?utils.Timer) void {
+    matvec_scratch_stats.regular_x_reuse_sync_calls += 1;
+    if (timer) |t| {
+        matvec_scratch_stats.regular_x_reuse_sync_ns += t.read();
+    }
+}
+
+fn recordMatVecRegularYReuseSyncTime(timer: ?utils.Timer) void {
+    matvec_scratch_stats.regular_y_reuse_sync_calls += 1;
+    if (timer) |t| {
+        matvec_scratch_stats.regular_y_reuse_sync_ns += t.read();
+    }
+}
+
+fn recordMatVecRegularZReuseSyncTime(timer: ?utils.Timer) void {
+    matvec_scratch_stats.regular_z_reuse_sync_calls += 1;
+    if (timer) |t| {
+        matvec_scratch_stats.regular_z_reuse_sync_ns += t.read();
+    }
+}
+
+fn recordMatVecRegularPreDispatchSyncTime(timer: ?utils.Timer) void {
+    matvec_scratch_stats.regular_pre_dispatch_sync_calls += 1;
+    if (timer) |t| {
+        matvec_scratch_stats.regular_pre_dispatch_sync_ns += t.read();
+    }
+}
+
+fn recordMatVecRegularPreDispatchSyncCollapsed() void {
+    matvec_scratch_stats.regular_pre_dispatch_sync_collapsed += 1;
+}
+
+fn recordMatVecNcCpuUploadRoute(stage_x: bool, stage_y: bool, copy_back_dst: bool) void {
+    matvec_scratch_stats.nc_cpu_upload_calls += 1;
+    if (stage_x) matvec_scratch_stats.nc_cpu_x_upload += 1;
+    if (stage_y) matvec_scratch_stats.nc_cpu_y_upload += 1;
+    if (copy_back_dst) matvec_scratch_stats.nc_cpu_dst_copyback += 1;
+}
+
+fn recordMulMatVecIdRoute(quantize_y: bool, x_non_contig: bool, fusion_flags: u32) void {
+    mul_mat_id_route_stats.vec_id += 1;
+    if (fusion_flags != 0) mul_mat_id_route_stats.vec_id_fused += 1;
+    if (quantize_y) mul_mat_id_route_stats.vec_id_quantize_y += 1;
+    if (x_non_contig) mul_mat_id_route_stats.vec_id_x_staged += 1;
+}
+
+fn recordMulMatVecIdRouteTime(timer: ?utils.Timer) void {
+    if (timer) |t| {
+        mul_mat_id_route_stats.vec_id_ns += t.read();
+    }
+}
+
+fn recordMulMatIdVecIdCandidateFallback() void {
+    mul_mat_id_route_stats.vec_id_candidate_fallback += 1;
+}
+
+fn recordMulMatIdPerBatchSliceRoute() void {
+    mul_mat_id_route_stats.per_batch_slice += 1;
+}
+
+fn recordMulMatIdPerBatchSliceRouteTime(timer: ?utils.Timer) void {
+    if (timer) |t| {
+        mul_mat_id_route_stats.per_batch_slice_ns += t.read();
+    }
+}
+
+fn recordMulMatIdPerExpertSlotRoute() void {
+    mul_mat_id_route_stats.per_expert_slot += 1;
+}
+
+fn recordMulMatIdPerExpertSlotRouteTime(timer: ?utils.Timer) void {
+    if (timer) |t| {
+        mul_mat_id_route_stats.per_expert_slot_ns += t.read();
+    }
+}
+
+fn recordMulMatIdDirectRoute(quantize_y: bool, staged_lowp: bool) void {
+    mul_mat_id_route_stats.direct += 1;
+    if (quantize_y) mul_mat_id_route_stats.direct_quantize_y += 1;
+    if (staged_lowp) mul_mat_id_route_stats.direct_staged_lowp += 1;
+}
+
+fn recordMulMatIdDirectRouteTime(timer: ?utils.Timer) void {
+    if (timer) |t| {
+        mul_mat_id_route_stats.direct_ns += t.read();
+    }
+}
+
+fn shouldTraceMulMatId() bool {
+    return env.getString(env.Vars.TRACE_MATMUL_ID) != null;
+}
+
+fn shouldTraceMulMatIdStats() bool {
+    return env.getString(env.Vars.TRACE_MATMUL_ID_STATS) != null;
+}
+
+fn startMulMatIdStatsTimer() ?utils.Timer {
+    return if (shouldTraceMulMatIdStats()) utils.Timer.start() else null;
+}
+
+fn takeMulMatIdTraceSlot() bool {
+    if (!shouldTraceMulMatId()) return false;
+    if (matmul_id_trace_emitted >= 48) return false;
+
+    matmul_id_trace_emitted += 1;
+    return true;
+}
+
+fn pipelineNameOrNone(p: ?*pipeline.VkPipeline) []const u8 {
+    if (p) |pp| return pp.name;
+    return "none";
+}
 
 fn offsetHostData(data: ?*anyopaque, byte_offset: usize) ?*anyopaque {
     const base = data orelse return null;
@@ -119,6 +333,172 @@ fn makeContigScratchAsTypeWithPaddedDim1(
     return out;
 }
 
+fn descriptorInfoFromSubbuffer(buf: *buffer.VkBuffer, offset: u64, size: u64) vk.DescriptorBufferInfo {
+    return .{
+        .buffer = buf.buffer,
+        .offset = offset,
+        .range = size,
+    };
+}
+
+fn waitAndRecreateReusableScratch(
+    ctx: *graph.GraphComputeContext,
+    current: ?*buffer.VkBuffer,
+    size: u64,
+) OpError!*buffer.VkBuffer {
+    const dev = ctx.device orelse return OpError.NoDevice;
+
+    if (current) |buf| {
+        if (buf.size >= size) return buf;
+    }
+
+    const new_buf = buffer.createBufferDevice(dev.allocator, dev, size) catch |err| switch (err) {
+        error.OutOfMemory, error.AllocationFailed => return OpError.OutOfMemory,
+        else => return OpError.DispatchFailed,
+    };
+
+    if (current) |buf| {
+        buffer_context.deferDestroyBuffer(dev.idx, buf);
+    }
+
+    return new_buf;
+}
+
+fn ensureMulMatYScratchBuffer(ctx: *graph.GraphComputeContext, size: u64) OpError!*buffer.VkBuffer {
+    if (ctx.prealloc_y) |scratch| {
+        if (scratch.size >= size) {
+            ctx.prealloc_size_y = size;
+            return scratch;
+        }
+    }
+
+    ctx.prealloc_size_y = size;
+    ctx.prealloc_y = try waitAndRecreateReusableScratch(ctx, ctx.prealloc_y, size);
+    return ctx.prealloc_y.?;
+}
+
+fn ensureMulMatZScratchBuffer(ctx: *graph.GraphComputeContext, size: u64) OpError!*buffer.VkBuffer {
+    if (ctx.prealloc_z) |scratch| {
+        if (scratch.size >= size) {
+            ctx.prealloc_size_z = size;
+            return scratch;
+        }
+    }
+
+    ctx.prealloc_size_z = size;
+    ctx.prealloc_z = try waitAndRecreateReusableScratch(ctx, ctx.prealloc_z, size);
+    return ctx.prealloc_z.?;
+}
+
+fn ensureMulMatXScratchBuffer(ctx: *graph.GraphComputeContext, size: u64) OpError!*buffer.VkBuffer {
+    if (ctx.prealloc_x) |scratch| {
+        if (scratch.size >= size) {
+            ctx.prealloc_size_x = size;
+            return scratch;
+        }
+    }
+
+    ctx.prealloc_size_x = size;
+    ctx.prealloc_x = try waitAndRecreateReusableScratch(ctx, ctx.prealloc_x, size);
+    return ctx.prealloc_x.?;
+}
+
+const MatVecIdFusion = struct {
+    flags: u32 = 0,
+    fuse0: ?*graph.GgmlTensor = null,
+    fuse1: ?*graph.GgmlTensor = null,
+};
+
+fn dispatchCopyToScratchBuffer(
+    ctx: *graph.GraphComputeContext,
+    src: *graph.GgmlTensor,
+    dst_meta: *const graph.GgmlTensor,
+    dst_buf: *buffer.VkBuffer,
+    dst_size: u64,
+) OpError!void {
+    const dev = ctx.device orelse return OpError.NoDevice;
+    const pip = getPipelineForCopy(ctx, toVkType(src.type_), toVkType(dst_meta.type_)) orelse return OpError.NoPipeline;
+
+    var pc = initUnaryPushConstants(src, dst_meta);
+    var ne: u32 = @intCast(tensorNElements(src));
+    if (toVkType(src.type_).isQuantized() and toVkType(dst_meta.type_).isQuantized()) {
+        const blck_size = toVkType(src.type_).blockSize();
+        const type_size = getTypeSize(toVkType(src.type_));
+        ne /= blck_size;
+        if ((type_size % 4) == 0) {
+            ne *= type_size / 4;
+        } else {
+            ne *= type_size / 2;
+        }
+    }
+    pc.ne = ne;
+
+    const src_info = try computeMisalignInfo(src, dev, getTypeSize(toVkType(src.type_)));
+    pc.misalign_offsets = try packUnaryMisalign(src_info.elem_offset, 0);
+
+    const desc_infos = [_]vk.DescriptorBufferInfo{
+        src_info.info,
+        descriptorInfoFromSubbuffer(dst_buf, 0, dst_size),
+    };
+
+    try dispatchPipeline(ctx, pip, &desc_infos, std.mem.asBytes(&pc), calcStandardElements(ne));
+}
+
+fn dispatchCopyFromScratchBuffer(
+    ctx: *graph.GraphComputeContext,
+    src_meta: *const graph.GgmlTensor,
+    src_buf: *buffer.VkBuffer,
+    src_size: u64,
+    dst: *graph.GgmlTensor,
+) OpError!void {
+    const dev = ctx.device orelse return OpError.NoDevice;
+    const pip = getPipelineForCopy(ctx, toVkType(src_meta.type_), toVkType(dst.type_)) orelse return OpError.NoPipeline;
+
+    var pc = initUnaryPushConstants(src_meta, dst);
+    var ne: u32 = @intCast(tensorNElements(src_meta));
+    if (toVkType(src_meta.type_).isQuantized() and toVkType(dst.type_).isQuantized()) {
+        const blck_size = toVkType(src_meta.type_).blockSize();
+        const type_size = getTypeSize(toVkType(src_meta.type_));
+        ne /= blck_size;
+        if ((type_size % 4) == 0) {
+            ne *= type_size / 4;
+        } else {
+            ne *= type_size / 2;
+        }
+    }
+    pc.ne = ne;
+
+    const dst_info = try computeMisalignInfo(dst, dev, getTypeSize(toVkType(dst.type_)));
+    pc.misalign_offsets = try packUnaryMisalign(0, dst_info.elem_offset);
+
+    const desc_infos = [_]vk.DescriptorBufferInfo{
+        descriptorInfoFromSubbuffer(src_buf, 0, src_size),
+        dst_info.info,
+    };
+
+    try dispatchPipeline(ctx, pip, &desc_infos, std.mem.asBytes(&pc), calcStandardElements(ne));
+}
+
+fn dispatchQuantizeQ8_1ToScratchBuffer(
+    ctx: *graph.GraphComputeContext,
+    src: *graph.GgmlTensor,
+    dst_buf: *buffer.VkBuffer,
+    dst_size: u64,
+) OpError!void {
+    const dev = ctx.device orelse return OpError.NoDevice;
+
+    const p = getPipelineForQuantizeQ8_1(ctx) orelse return OpError.NoPipeline;
+    const pc = push_constants.QuantizeQ8_1PushConstants{
+        .ne = @intCast(tensorNElements(src)),
+    };
+    const desc_infos = [_]vk.DescriptorBufferInfo{
+        getBufferInfo(src, dev),
+        descriptorInfoFromSubbuffer(dst_buf, 0, dst_size),
+    };
+
+    try dispatchPipeline(ctx, p, &desc_infos, std.mem.asBytes(&pc), .{ pc.ne, 1, 1 });
+}
+
 fn selectMatVecFallbackChunkCols(
     alignment_bytes: u64,
     src1_col_stride_bytes: usize,
@@ -166,6 +546,26 @@ fn isTensorTransposedConst(t: *const graph.GgmlTensor) bool {
     return t.strides[0] > t.strides[1];
 }
 
+fn isDecodeStyleMatVecNcSource0(t: *const graph.GgmlTensor) bool {
+    // Decode-style V-cache views arrive as:
+    //   view_4d(head_dim, n_head_kv, n_ctx, batch)
+    //   -> permute(0, 2, 1, 3)
+    //   -> permute(1, 0, 2, 3)
+    // That produces a row-major per-token block where:
+    // - dim0 walks tokens/sequence positions,
+    // - dim1 is contiguous within a KV head,
+    // - dim2 selects the KV head block.
+    if (t.dims[1] <= 0 or t.dims[2] <= 0) return false;
+
+    const elem_size = @sizeOf(f16);
+    const dim1: usize = @intCast(t.dims[1]);
+    const dim2: usize = @intCast(t.dims[2]);
+
+    return t.strides[1] == elem_size and
+        t.strides[2] == dim1 * elem_size and
+        t.strides[0] == dim1 * dim2 * elem_size;
+}
+
 fn shouldUseMatVecNcPath(
     src0: *const graph.GgmlTensor,
     src1: *const graph.GgmlTensor,
@@ -181,8 +581,8 @@ fn shouldUseMatVecNcPath(
         dst_type == .f32 and
         dst.dims[1] == 1 and
         !isDim01ContiguousTensor(src0) and
-        !isTensorTransposedConst(src1) and
         !isTensorPermutedConst(src0) and
+        !isTensorTransposedConst(src1) and
         !isTensorPermutedConst(src1);
 }
 
@@ -275,23 +675,25 @@ fn shouldUseMulMatVecIdPath(
     dst_type: ops.GgmlType,
     fused_ops: i32,
 ) bool {
+    _ = src0;
+    _ = src1;
+    _ = fused_ops;
+
     // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
     // `ggml_vk_use_mul_mat_vec_id` plus the current Zig-supported runtime subset.
     const supports_q8_1_src0 = supportsQ8_1MatVecSrcType(src0_type);
     const supported_src1 = src1_type == .f32 or (src1_type == .q8_1 and supports_q8_1_src0);
 
-    return fused_ops == 0 and
-        ids.dims[1] == 1 and
+    return ids.dims[1] == 1 and
         supported_src1 and
         dst_type == .f32 and
-        (src0_type == .f32 or src0_type == .f16 or src0_type == .bf16 or src0_type.isQuantized()) and
-        isDim01ContiguousTensor(src0) and
-        isDim01ContiguousTensor(src1);
+        (src0_type == .f32 or src0_type == .f16 or src0_type == .bf16 or src0_type.isQuantized());
 }
 
 fn shouldUseMulMatIdQuantizeY(
     dev: *const device_mod.VkDevice,
     src0_type: ops.GgmlType,
+    m: u32,
     src1: *const graph.GgmlTensor,
     src1_type: ops.GgmlType,
     dst_type: ops.GgmlType,
@@ -300,9 +702,9 @@ fn shouldUseMulMatIdQuantizeY(
     // `ggml_vk_mul_mat_id_q_f16` quantize_y gate, with an extra row-alignment
     // guard so the current contiguous Q8_1 scratch layout stays well-defined.
     const q8_1_block_size: i64 = @intCast(ops.GgmlType.q8_1.blockSize());
+    _ = m;
 
     return dev.integer_dot_product and
-        !dev.coopmat2 and
         src0_type != .bf16 and
         src1_type == .f32 and
         dst_type == .f32 and
@@ -310,6 +712,24 @@ fn shouldUseMulMatIdQuantizeY(
         isDim01ContiguousTensor(src1) and
         @mod(src1.dims[0], q8_1_block_size) == 0 and
         @mod(src1.dims[0] * src1.dims[1], 4) == 0;
+}
+
+fn shouldUseMulMatVecIdQuantizeY(
+    dev: *const device_mod.VkDevice,
+    src0_type: ops.GgmlType,
+    m: u32,
+    src1: *const graph.GgmlTensor,
+    src1_type: ops.GgmlType,
+) bool {
+    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
+    // `ggml_vk_mul_mat_vec_id_q_f16` quantize_y gate.
+    return src1_type == .f32 and
+        supportsQ8_1MatVecSrcType(src0_type) and
+        dev.integer_dot_product and
+        @constCast(src1).is_contiguous() and
+        isDim01ContiguousTensor(src1) and
+        @mod(src1.dims[0] * src1.dims[1], 4) == 0 and
+        shouldUseMmvq(dev, m, @intCast(src1.dims[2]), @intCast(src1.dims[0]), src0_type);
 }
 
 fn shouldStageMulMatIdSrc1ToF16(
@@ -432,7 +852,7 @@ fn canDispatchMulMatIdSingleSlot(
     const global_buf_ctx = buffer_context.getGlobalContext();
 
     if (global_buf_ctx != null and
-        shouldUseMulMatIdQuantizeY(dev, src0_type, &slot_src1, src1_type, dst_type) and
+        shouldUseMulMatIdQuantizeY(dev, src0_type, @intCast(src0.dims[1]), &slot_src1, src1_type, dst_type) and
         quantized_pipeline != null and
         getPipelineForQuantizeQ8_1(ctx) != null)
     {
@@ -1389,6 +1809,15 @@ fn dispatchMulMatNoMSplit(
 
         var use_scratch = false;
         var copy_back_dst = false;
+        var need_regular_pre_dispatch_sync = false;
+        var regular_x_reuse_pending = false;
+        var regular_y_reuse_pending = false;
+        var regular_z_reuse_pending = false;
+        var used_regular_x_scratch = false;
+        var used_regular_y_scratch = false;
+        var used_regular_z_scratch = false;
+        var regular_dst_scratch_buf: ?*buffer.VkBuffer = null;
+        var regular_dst_scratch_size: u64 = 0;
         if (use_nc_path and global_buf_ctx != null) {
             // CRITICAL FIX: Only use scratch buffers for CPU tensors that need GPU upload
             // For GPU tensors (s0.buffer != null means already on GPU), use NC shader directly
@@ -1402,6 +1831,8 @@ fn dispatchMulMatNoMSplit(
                 // GPU tensors: NC shader will use original buffers with non-contiguous strides
                 // No scratch needed - strides already calculated correctly from s0/s1
             } else if (use_scratch) {
+                recordMatVecNcCpuUploadRoute(s0.dims[0] > 0, s1.dims[0] > 0, dst.dims[0] > 0);
+
                 // CPU tensors: need scratch buffers and CPU-to-GPU upload
                 // Create contiguous scratch versions for src0/src1/dst
                 s0_temp = makeContigScratch(s0);
@@ -1450,56 +1881,114 @@ fn dispatchMulMatNoMSplit(
             // Non-contiguous decode-style views should be copied into contiguous scratch buffers
             // before using the regular mat-vec kernel. The NC kernel is not a generic fallback
             // for permuted tensors.
-            const buf_ctx = global_buf_ctx.?;
+            recordMatVecRegularNonContigRoute(!s0_contig, !s1_contig, !dst_contig);
+
             var staged_any = false;
 
             if (!s0_contig) {
                 s0_temp = makeContigScratch(s0);
-                _ = buf_ctx.allocateForTensor(&s0_temp) catch return OpError.OutOfMemory;
-                have_s0_temp = true;
-                try dispatchCpy(ctx, s0, &s0_temp);
-                s0_buf = getBufferInfo(&s0_temp, dev);
+                const scratch_size: u64 = @intCast(s0_temp.nbytes());
+                const reuse_existing_x = ctx.prealloc_x != null and ctx.prealloc_x.?.size >= scratch_size;
+                const scratch_buf = try ensureMulMatXScratchBuffer(ctx, scratch_size);
+                if (reuse_existing_x and ctx.prealloc_x_need_sync) {
+                    regular_x_reuse_pending = true;
+                }
+
+                const x_stage_timer = startMatVecScratchStatsTimer();
+                try dispatchCopyToScratchBuffer(ctx, s0, &s0_temp, scratch_buf, scratch_size);
+                recordMatVecRegularXStageTime(x_stage_timer);
+                s0_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
                 staged_any = true;
+                need_regular_pre_dispatch_sync = true;
+                used_regular_x_scratch = true;
             }
 
-            if (!s1_contig) {
+            if (!s1_contig and effective_src1_type != .q8_1) {
                 s1_temp = makeContigScratch(s1);
-                _ = buf_ctx.allocateForTensor(&s1_temp) catch return OpError.OutOfMemory;
-                have_s1_temp = true;
-                try dispatchCpy(ctx, s1, &s1_temp);
-                s1_buf = getBufferInfo(&s1_temp, dev);
+                const scratch_size: u64 = @intCast(s1_temp.nbytes());
+                const reuse_existing_y = ctx.prealloc_y != null and ctx.prealloc_y.?.size >= scratch_size;
+                const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
+                if (reuse_existing_y and ctx.prealloc_y_need_sync) {
+                    regular_y_reuse_pending = true;
+                }
+
+                try dispatchCopyToScratchBuffer(ctx, s1, &s1_temp, scratch_buf, scratch_size);
+                s1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
                 staged_any = true;
+                need_regular_pre_dispatch_sync = true;
+                used_regular_y_scratch = true;
             }
 
             if (!dst_contig) {
                 dst_temp = makeContigScratch(dst);
-                _ = buf_ctx.allocateForTensor(&dst_temp) catch return OpError.OutOfMemory;
-                have_dst_temp = true;
-                dst_buf = getBufferInfo(&dst_temp, dev);
-                copy_back_dst = true;
-            }
+                regular_dst_scratch_size = @intCast(dst_temp.nbytes());
+                const reuse_existing_z = ctx.prealloc_z != null and ctx.prealloc_z.?.size >= regular_dst_scratch_size;
+                const scratch_buf = try ensureMulMatZScratchBuffer(ctx, regular_dst_scratch_size);
+                if (reuse_existing_z and ctx.prealloc_z_need_sync) {
+                    regular_z_reuse_pending = true;
+                }
 
-            if (staged_any) {
-                const vkd = dev.vkd orelse return OpError.NoDevice;
-                const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
-                context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+                regular_dst_scratch_buf = scratch_buf;
+                dst_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, regular_dst_scratch_size);
+                copy_back_dst = true;
+                need_regular_pre_dispatch_sync = need_regular_pre_dispatch_sync or regular_z_reuse_pending;
+                used_regular_z_scratch = true;
             }
 
             use_scratch = staged_any or copy_back_dst;
         }
 
         if (!use_nc_path and effective_src1_type == .q8_1 and global_buf_ctx != null) {
-            const buf_ctx = global_buf_ctx.?;
+            recordMatVecRegularQ8_1QuantizedY();
+
             s1_temp = makeContigScratchAsType(s1, .Q8_1);
-            _ = buf_ctx.allocateForTensor(&s1_temp) catch return OpError.OutOfMemory;
-            have_s1_temp = true;
-            try dispatchQuantizeQ8_1(ctx, s1, &s1_temp);
-            s1_buf = getBufferInfo(&s1_temp, dev);
+            const scratch_size: u64 = @intCast(s1_temp.nbytes());
+            const reuse_existing_y = ctx.prealloc_y != null and ctx.prealloc_y.?.size >= scratch_size;
+            const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
+            if (reuse_existing_y and ctx.prealloc_y_need_sync) {
+                regular_y_reuse_pending = true;
+            }
+
+            if (need_regular_pre_dispatch_sync) {
+                recordMatVecRegularPreDispatchSyncCollapsed();
+            }
+
+            const quantize_timer = startMatVecScratchStatsTimer();
+            try dispatchQuantizeQ8_1ToScratchBuffer(ctx, s1, scratch_buf, scratch_size);
+            recordMatVecRegularQ8_1QuantizeTime(quantize_timer);
+            s1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
             use_scratch = true;
+            need_regular_pre_dispatch_sync = true;
+            used_regular_y_scratch = true;
+        }
+
+        if (!use_nc_path and need_regular_pre_dispatch_sync) {
+            const sync_timer = startMatVecScratchStatsTimer();
+            context_mod.sync_buffers(null, ctx.compute_ctx orelse return OpError.NoDevice, false, dev.vkd orelse return OpError.NoDevice) catch return OpError.DispatchFailed;
+            const sync_elapsed_ns = if (sync_timer) |t| t.read() else 0;
+            recordMatVecRegularPreDispatchSyncTime(null);
+            matvec_scratch_stats.regular_pre_dispatch_sync_ns += sync_elapsed_ns;
+
+            if (regular_x_reuse_pending) {
+                recordMatVecRegularXReuseSyncTime(null);
+                matvec_scratch_stats.regular_x_reuse_sync_ns += sync_elapsed_ns;
+                ctx.prealloc_x_need_sync = false;
+            }
+            if (regular_y_reuse_pending) {
+                recordMatVecRegularYReuseSyncTime(null);
+                matvec_scratch_stats.regular_y_reuse_sync_ns += sync_elapsed_ns;
+                ctx.prealloc_y_need_sync = false;
+            }
+            if (regular_z_reuse_pending) {
+                recordMatVecRegularZReuseSyncTime(null);
+                matvec_scratch_stats.regular_z_reuse_sync_ns += sync_elapsed_ns;
+                ctx.prealloc_z_need_sync = false;
+            }
         }
 
         // Build push constants based on path (NC or regular)
         if (use_nc_path) {
+            recordMatVecNcDirectRoute();
             // NC path: use MatVecNcPushConstants with row/channel strides
             // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_mul_mat_vec_nc_f16_f32
             const pc = push_constants.MatVecNcPushConstants{
@@ -1848,7 +2337,18 @@ fn dispatchMulMatNoMSplit(
         try dispatchPipeline(ctx, p_vec, &descriptor_infos, std.mem.asBytes(&pc), elements);
 
         if (copy_back_dst) {
-            try dispatchCpy(ctx, &dst_temp, dst);
+            const scratch_buf = regular_dst_scratch_buf orelse return OpError.DispatchFailed;
+            try dispatchCopyFromScratchBuffer(ctx, &dst_temp, scratch_buf, regular_dst_scratch_size, dst);
+        }
+
+        if (used_regular_x_scratch) {
+            ctx.prealloc_x_need_sync = true;
+        }
+        if (used_regular_y_scratch) {
+            ctx.prealloc_y_need_sync = true;
+        }
+        if (used_regular_z_scratch) {
+            ctx.prealloc_z_need_sync = true;
         }
 
         // DEBUG: Check logits output immediately after dispatch
@@ -2033,42 +2533,56 @@ fn dispatchMulMatNoMSplit(
         (src1_type == .f16 or src1_type == .f32);
 
     var effective_s0: *graph.GgmlTensor = s0;
+    var effective_src0_buf: ?vk.DescriptorBufferInfo = null;
     var effective_s1: *graph.GgmlTensor = s1;
     var effective_src0_type = src0_type;
     var effective_src1_type = src1_type;
+    var effective_src1_buf: ?vk.DescriptorBufferInfo = null;
 
     var scratch_s0: graph.GgmlTensor = undefined;
     var scratch_s1: graph.GgmlTensor = undefined;
-    var have_scratch_s0 = false;
-    var have_scratch_s1 = false;
 
     if (can_stage_float_matmat and (!mat_s0_contig or !mat_s1_contig or src0_type != .f32 or src1_type != .f32)) {
-        const buf_ctx = global_buf_ctx orelse return OpError.NoDevice;
+        _ = global_buf_ctx orelse return OpError.NoDevice;
+        const vkd = dev.vkd orelse return OpError.NoDevice;
+        const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
         var staged_any = false;
 
         if (src0_type != .f32 or !mat_s0_contig) {
             scratch_s0 = makeContigScratchAsType(s0, .F32);
-            _ = buf_ctx.allocateForTensor(&scratch_s0) catch return OpError.OutOfMemory;
-            try dispatchCpy(ctx, s0, &scratch_s0);
+            const scratch_size: u64 = @intCast(scratch_s0.nbytes());
+            const scratch_buf = try ensureMulMatXScratchBuffer(ctx, scratch_size);
+
+            if (ctx.prealloc_x_need_sync) {
+                context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+                ctx.prealloc_x_need_sync = false;
+            }
+
+            try dispatchCopyToScratchBuffer(ctx, s0, &scratch_s0, scratch_buf, scratch_size);
             effective_s0 = &scratch_s0;
+            effective_src0_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
             effective_src0_type = .f32;
-            have_scratch_s0 = true;
             staged_any = true;
         }
 
         if (src1_type != .f32 or !mat_s1_contig) {
             scratch_s1 = makeContigScratchAsType(s1, .F32);
-            _ = buf_ctx.allocateForTensor(&scratch_s1) catch return OpError.OutOfMemory;
-            try dispatchCpy(ctx, s1, &scratch_s1);
+            const scratch_size: u64 = @intCast(scratch_s1.nbytes());
+            const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
+
+            if (ctx.prealloc_y_need_sync) {
+                context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+                ctx.prealloc_y_need_sync = false;
+            }
+
+            try dispatchCopyToScratchBuffer(ctx, s1, &scratch_s1, scratch_buf, scratch_size);
             effective_s1 = &scratch_s1;
+            effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
             effective_src1_type = .f32;
-            have_scratch_s1 = true;
             staged_any = true;
         }
 
         if (staged_any) {
-            const vkd = dev.vkd orelse return OpError.NoDevice;
-            const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
             context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
 
             if (env.getString("GGML_TRACE_MATMUL_STAGE") != null) {
@@ -2092,13 +2606,6 @@ fn dispatchMulMatNoMSplit(
                     },
                 );
             }
-        }
-    }
-
-    defer {
-        if (global_buf_ctx) |buf_ctx| {
-            if (have_scratch_s1) buf_ctx.deferFreeTensorBuffer(&scratch_s1);
-            if (have_scratch_s0) buf_ctx.deferFreeTensorBuffer(&scratch_s0);
         }
     }
 
@@ -2149,8 +2656,8 @@ fn dispatchMulMatNoMSplit(
     };
 
     // Get buffer info
-    const src0_buf = getBufferInfo(effective_s0, dev);
-    const src1_buf = getBufferInfo(effective_s1, dev);
+    const src0_buf = effective_src0_buf orelse getBufferInfo(effective_s0, dev);
+    const src1_buf = effective_src1_buf orelse getBufferInfo(effective_s1, dev);
     const dst_buf = getBufferInfo(dst, dev);
 
     const descriptor_infos = [_]vk.DescriptorBufferInfo{
@@ -2167,6 +2674,13 @@ fn dispatchMulMatNoMSplit(
 
     // Dispatch
     try dispatchPipeline(ctx, p, &descriptor_infos, std.mem.asBytes(&pc), elements);
+
+    if (effective_src0_buf != null) {
+        ctx.prealloc_x_need_sync = true;
+    }
+    if (effective_src1_buf != null) {
+        ctx.prealloc_y_need_sync = true;
+    }
 }
 
 /// Dispatch matrix multiplication with expert routing (MoE)
@@ -2212,12 +2726,67 @@ pub fn dispatchMulMatId(
     if (src1_type == .bf16 and src0_type != .bf16) return OpError.NoPipeline;
     if ((src1_type == .bf16 or src1_type == .q8_1) and !src1_dim01_contig) return OpError.NoPipeline;
 
-    if (shouldUseMulMatVecIdPath(s0, s1, ids, src0_type, src1_type, dst_type, ctx.num_additional_fused_ops)) {
-        return dispatchMulMatVecId(ctx, s0, s1, ids, dst, src0_type, src1_type, dst_type);
+    const try_matvec_id_path = shouldUseMulMatVecIdPath(s0, s1, ids, src0_type, src1_type, dst_type, ctx.num_additional_fused_ops);
+    if (try_matvec_id_path) {
+        const route_timer = startMulMatIdStatsTimer();
+        var vec_id_dispatched = true;
+        dispatchMulMatVecId(ctx, s0, s1, ids, dst, src0_type, src1_type, dst_type, .{}) catch |err| switch (err) {
+            OpError.NoPipeline => {
+                vec_id_dispatched = false;
+                recordMulMatIdVecIdCandidateFallback();
+                if (takeMulMatIdTraceSlot()) {
+                    std.debug.print(
+                        "mul_mat_id-trace: vec_id_candidate_fallback src0={s} src1={s} dst={s} M={} K={} tokens={} experts={} ids_width={} fused_ops={} src1_batches=({},{})\n",
+                        .{
+                            @tagName(src0_type),
+                            @tagName(src1_type),
+                            @tagName(dst_type),
+                            ne01,
+                            ne10,
+                            nei0,
+                            ne02,
+                            nei1,
+                            ctx.num_additional_fused_ops,
+                            ne11,
+                            s1.dims[2],
+                        },
+                    );
+                }
+            },
+            else => return err,
+        };
+
+        if (vec_id_dispatched) {
+            recordMulMatVecIdRouteTime(route_timer);
+            return;
+        }
     }
 
-    if (shouldDispatchMulMatIdPerBatchSlice(s1, ids, dst, src1_type)) {
-        return dispatchMulMatIdPerExpertSlot(ctx, dev, s0, s1, ids, dst, src0_type, src1_type, dst_type);
+    const dispatch_per_batch_slice = shouldDispatchMulMatIdPerBatchSlice(s1, ids, dst, src1_type);
+    if (dispatch_per_batch_slice) {
+        const route_timer = startMulMatIdStatsTimer();
+        recordMulMatIdPerBatchSliceRoute();
+        if (takeMulMatIdTraceSlot()) {
+            std.debug.print(
+                "mul_mat_id-trace: route=per_batch_slice src0={s} src1={s} dst={s} M={} K={} tokens={} experts={} ids_width={} src1_batches=({},{}) src1_contig={}\n",
+                .{
+                    @tagName(src0_type),
+                    @tagName(src1_type),
+                    @tagName(dst_type),
+                    ne01,
+                    ne10,
+                    nei0,
+                    ne02,
+                    nei1,
+                    ne11,
+                    s1.dims[2],
+                    src1_dim01_contig,
+                },
+            );
+        }
+        try dispatchMulMatIdPerExpertSlot(ctx, dev, s0, s1, ids, dst, src0_type, src1_type, dst_type);
+        recordMulMatIdPerBatchSliceRouteTime(route_timer);
+        return;
     }
 
     const global_buf_ctx = buffer_context.getGlobalContext();
@@ -2234,25 +2803,57 @@ pub fn dispatchMulMatId(
     else
         null;
     const quantize_y_available = global_buf_ctx != null and
-        shouldUseMulMatIdQuantizeY(dev, src0_type, s1, src1_type, dst_type) and
+        shouldUseMulMatIdQuantizeY(dev, src0_type, @intCast(ne01), s1, src1_type, dst_type) and
         quantized_pipeline != null and
         getPipelineForQuantizeQ8_1(ctx) != null;
 
-    if (shouldDispatchMulMatIdPerExpertSlot(
+    const dispatch_per_expert_slot = shouldDispatchMulMatIdPerExpertSlot(
         s1,
         ids,
         dst,
         src1_type,
         direct_pipeline != null,
         quantize_y_available,
-    )) {
-        return dispatchMulMatIdPerExpertSlot(ctx, dev, s0, s1, ids, dst, src0_type, src1_type, dst_type);
+    );
+    if (dispatch_per_expert_slot) {
+        const route_timer = startMulMatIdStatsTimer();
+        recordMulMatIdPerExpertSlotRoute();
+        if (takeMulMatIdTraceSlot()) {
+            std.debug.print(
+                "mul_mat_id-trace: route=per_expert_slot src0={s} src1={s} dst={s} M={} K={} tokens={} experts={} ids_width={} src1_batches=({},{}) src1_contig={} direct={s} q8={s} staged_f16={s} staged_bf16={s} qy_available={}\n",
+                .{
+                    @tagName(src0_type),
+                    @tagName(src1_type),
+                    @tagName(dst_type),
+                    ne01,
+                    ne10,
+                    nei0,
+                    ne02,
+                    nei1,
+                    ne11,
+                    s1.dims[2],
+                    src1_dim01_contig,
+                    pipelineNameOrNone(direct_pipeline),
+                    pipelineNameOrNone(quantized_pipeline),
+                    pipelineNameOrNone(staged_f16_pipeline),
+                    pipelineNameOrNone(staged_bf16_pipeline),
+                    quantize_y_available,
+                },
+            );
+        }
+        try dispatchMulMatIdPerExpertSlot(ctx, dev, s0, s1, ids, dst, src0_type, src1_type, dst_type);
+        recordMulMatIdPerExpertSlotRouteTime(route_timer);
+        return;
     }
+
+    const vkd = dev.vkd orelse return OpError.NoDevice;
+    const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
+    const route_timer = startMulMatIdStatsTimer();
 
     var effective_s1: *graph.GgmlTensor = s1;
     var effective_src1_type = src1_type;
+    var effective_src1_buf: ?vk.DescriptorBufferInfo = null;
     var scratch_s1: graph.GgmlTensor = undefined;
-    var have_scratch_s1 = false;
     var padded_n: i64 = ne11;
     var staged_src1_to_lowp = false;
     var selected_pipeline: ?*pipeline.VkPipeline = direct_pipeline;
@@ -2261,13 +2862,18 @@ pub fn dispatchMulMatId(
         // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
         // `ggml_vk_mul_mat_id_q_f16` quantize_y path for the current local
         // Q8_1-backed matrix-id family.
-        const buf_ctx = global_buf_ctx.?;
         scratch_s1 = makeContigScratchAsType(s1, .Q8_1);
-        _ = buf_ctx.allocateForTensor(&scratch_s1) catch return OpError.OutOfMemory;
-        have_scratch_s1 = true;
-        try dispatchQuantizeQ8_1(ctx, s1, &scratch_s1);
+        const scratch_size: u64 = @intCast(scratch_s1.nbytes());
+        const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
+        if (ctx.prealloc_y_need_sync) {
+            context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+            ctx.prealloc_y_need_sync = false;
+        }
+        try dispatchQuantizeQ8_1ToScratchBuffer(ctx, s1, scratch_buf, scratch_size);
+        context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
         effective_s1 = &scratch_s1;
         effective_src1_type = .q8_1;
+        effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
         selected_pipeline = quantized_pipeline;
     } else if (global_buf_ctx != null and shouldStageMulMatIdSrc1ToBf16(
         src0_type,
@@ -2279,18 +2885,20 @@ pub fn dispatchMulMatId(
         // current local `y_non_contig` / `qy_needs_dequant` subset for
         // BF16-weight matrix-id when the RHS is F32 and must be normalized
         // into a padded BF16 scratch before dispatch.
-        const buf_ctx = global_buf_ctx.?;
         const staged_pipeline = staged_bf16_pipeline orelse return OpError.NoPipeline;
         padded_n = paddedMulMatIdN(ne11, staged_pipeline.wg_denoms[1]);
         scratch_s1 = makeContigScratchAsTypeWithPaddedDim1(s1, .BF16, padded_n);
-        _ = buf_ctx.allocateForTensor(&scratch_s1) catch return OpError.OutOfMemory;
-        have_scratch_s1 = true;
-        try dispatchCpy(ctx, s1, &scratch_s1);
-        const vkd = dev.vkd orelse return OpError.NoDevice;
-        const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
+        const scratch_size: u64 = @intCast(scratch_s1.nbytes());
+        const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
+        if (ctx.prealloc_y_need_sync) {
+            context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+            ctx.prealloc_y_need_sync = false;
+        }
+        try dispatchCopyToScratchBuffer(ctx, s1, &scratch_s1, scratch_buf, scratch_size);
         context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
         effective_s1 = &scratch_s1;
         effective_src1_type = .bf16;
+        effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
         staged_src1_to_lowp = true;
         selected_pipeline = staged_pipeline;
     } else if (global_buf_ctx != null and shouldStageMulMatIdSrc1ToF16(
@@ -2303,28 +2911,24 @@ pub fn dispatchMulMatId(
         // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
         // local `qy_needs_dequant` subset for matrix-id, using the existing
         // F16 copy path and padded-N scratch allocation.
-        const buf_ctx = global_buf_ctx.?;
         const staged_pipeline = staged_f16_pipeline orelse return OpError.NoPipeline;
         padded_n = paddedMulMatIdN(ne11, staged_pipeline.wg_denoms[1]);
         scratch_s1 = makeContigScratchAsTypeWithPaddedDim1(s1, .F16, padded_n);
-        _ = buf_ctx.allocateForTensor(&scratch_s1) catch return OpError.OutOfMemory;
-        have_scratch_s1 = true;
-        try dispatchCpy(ctx, s1, &scratch_s1);
-        const vkd = dev.vkd orelse return OpError.NoDevice;
-        const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
+        const scratch_size: u64 = @intCast(scratch_s1.nbytes());
+        const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
+        if (ctx.prealloc_y_need_sync) {
+            context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+            ctx.prealloc_y_need_sync = false;
+        }
+        try dispatchCopyToScratchBuffer(ctx, s1, &scratch_s1, scratch_buf, scratch_size);
         context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
         effective_s1 = &scratch_s1;
         effective_src1_type = .f16;
+        effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
         staged_src1_to_lowp = true;
         selected_pipeline = staged_pipeline;
     } else if ((src1_type == .f16 or src1_type == .f32) and !src1_dim01_contig) {
         return OpError.NoPipeline;
-    }
-
-    defer {
-        if (global_buf_ctx) |buf_ctx| {
-            if (have_scratch_s1) buf_ctx.deferFreeTensorBuffer(&scratch_s1);
-        }
     }
 
     // Calculate strides
@@ -2342,6 +2946,39 @@ pub fn dispatchMulMatId(
     // Get pipeline for MoE matmul
     const p = selected_pipeline orelse
         return OpError.NoPipeline;
+
+    if (takeMulMatIdTraceSlot()) {
+        const mode: []const u8 = if (effective_src1_type == .q8_1)
+            "quantize_y"
+        else if (staged_src1_to_lowp)
+            "staged_lowp"
+        else
+            "direct";
+        std.debug.print(
+            "mul_mat_id-trace: route=direct pipeline={s} mode={s} src0={s} src1={s} effective_src1={s} dst={s} M={} K={} tokens={} experts={} ids_width={} src1_batches=({},{}) src1_contig={} direct={s} q8={s} staged_f16={s} staged_bf16={s} padded_n={}\n",
+            .{
+                p.name,
+                mode,
+                @tagName(src0_type),
+                @tagName(src1_type),
+                @tagName(effective_src1_type),
+                @tagName(dst_type),
+                ne01,
+                ne10,
+                nei0,
+                ne02,
+                nei1,
+                ne11,
+                s1.dims[2],
+                src1_dim01_contig,
+                pipelineNameOrNone(direct_pipeline),
+                pipelineNameOrNone(quantized_pipeline),
+                pipelineNameOrNone(staged_f16_pipeline),
+                pipelineNameOrNone(staged_bf16_pipeline),
+                padded_n,
+            },
+        );
+    }
 
     // Initialize push constants for mul_mat_id
     // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_matmul_id
@@ -2366,7 +3003,7 @@ pub fn dispatchMulMatId(
 
     // Get buffer info
     const src0_buf = getBufferInfo(s0, dev);
-    const src1_buf = getBufferInfo(effective_s1, dev);
+    const src1_buf = effective_src1_buf orelse getBufferInfo(effective_s1, dev);
     const ids_buf = getBufferInfo(ids, dev);
     const dst_buf = getBufferInfo(dst, dev);
 
@@ -2381,6 +3018,89 @@ pub fn dispatchMulMatId(
     // Vendor dispatch: { M, nei1, ne02 } where ne02 is expert count
     const elements = [3]u32{ @intCast(ne01), @intCast(nei1), @intCast(ne02) };
     try dispatchPipeline(ctx, p, &descriptor_infos, std.mem.asBytes(&pc), elements);
+
+    if (effective_src1_buf != null) {
+        ctx.prealloc_y_need_sync = true;
+    }
+
+    recordMulMatIdDirectRoute(effective_src1_type == .q8_1, staged_src1_to_lowp);
+    recordMulMatIdDirectRouteTime(route_timer);
+}
+
+pub fn dispatchMulMatIdFused(
+    ctx: *graph.GraphComputeContext,
+    cgraph: *const graph.ComputationGraph,
+    node_idx: usize,
+) OpError!void {
+    const base_ptr = cgraph.getNode(node_idx) orelse return OpError.InvalidTensor;
+    const base_node: *graph.GgmlTensor = @ptrCast(@alignCast(base_ptr));
+    if (base_node.op != .MUL_MAT_ID) return OpError.InvalidTensor;
+
+    const s0 = base_node.src[0] orelse return OpError.InvalidTensor;
+    const s1 = base_node.src[1] orelse return OpError.InvalidTensor;
+    const ids = base_node.src[2] orelse return OpError.InvalidTensor;
+
+    var fusion = MatVecIdFusion{};
+    var final_dst: *graph.GgmlTensor = base_node;
+
+    switch (ctx.num_additional_fused_ops) {
+        1 => {
+            const next_ptr = cgraph.getNode(node_idx + 1) orelse return OpError.InvalidTensor;
+            const next_node: *graph.GgmlTensor = @ptrCast(@alignCast(next_ptr));
+            final_dst = next_node;
+
+            switch (next_node.op) {
+                .ADD_ID => {
+                    fusion.fuse0 = next_node.src[1] orelse return OpError.InvalidTensor;
+                    fusion.flags = push_constants.MatVecFusionFlags.Bias0.toInt();
+                },
+                .MUL => {
+                    fusion.fuse0 = if (next_node.src[0] == base_node)
+                        next_node.src[1]
+                    else if (next_node.src[1] == base_node)
+                        next_node.src[0]
+                    else
+                        null;
+                    if (fusion.fuse0 == null) return OpError.InvalidTensor;
+                    fusion.flags = push_constants.MatVecFusionFlags.Scale0.toInt();
+                },
+                else => return OpError.NoPipeline,
+            }
+        },
+        2 => {
+            const add_ptr = cgraph.getNode(node_idx + 1) orelse return OpError.InvalidTensor;
+            const mul_ptr = cgraph.getNode(node_idx + 2) orelse return OpError.InvalidTensor;
+            const add_node: *graph.GgmlTensor = @ptrCast(@alignCast(add_ptr));
+            const mul_node: *graph.GgmlTensor = @ptrCast(@alignCast(mul_ptr));
+
+            if (add_node.op != .ADD_ID or mul_node.op != .MUL) return OpError.NoPipeline;
+
+            fusion.fuse0 = add_node.src[1] orelse return OpError.InvalidTensor;
+            fusion.fuse1 = if (mul_node.src[0] == add_node)
+                mul_node.src[1]
+            else if (mul_node.src[1] == add_node)
+                mul_node.src[0]
+            else
+                null;
+            if (fusion.fuse1 == null) return OpError.InvalidTensor;
+
+            fusion.flags = (@as(push_constants.MatVecFusionFlags, .{ .bias0 = true, .scale1 = true })).toInt();
+            final_dst = mul_node;
+        },
+        else => return OpError.NoPipeline,
+    }
+
+    return dispatchMulMatVecId(
+        ctx,
+        s0,
+        s1,
+        ids,
+        final_dst,
+        toVkType(s0.type_),
+        toVkType(s1.type_),
+        toVkType(final_dst.type_),
+        fusion,
+    );
 }
 
 fn dispatchMulMatVecId(
@@ -2392,8 +3112,12 @@ fn dispatchMulMatVecId(
     src0_type: ops.GgmlType,
     src1_type: ops.GgmlType,
     dst_type: ops.GgmlType,
+    fusion: MatVecIdFusion,
 ) OpError!void {
     const dev = ctx.device orelse return OpError.NoDevice;
+    const vkd = dev.vkd orelse return OpError.NoDevice;
+    const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
+    const route_timer = startMulMatIdStatsTimer();
 
     const ne00 = s0.dims[0];
     const ne01 = s0.dims[1];
@@ -2406,13 +3130,55 @@ fn dispatchMulMatVecId(
 
     if (nei1 != 1) return OpError.NoPipeline;
 
-    const p = getPipelineForMulMatVecId(ctx, src0_type, src1_type, dst_type, @intCast(ne20), @intCast(ne00)) orelse
+    var effective_s0: *graph.GgmlTensor = s0;
+    var effective_src0_buf: ?vk.DescriptorBufferInfo = null;
+    var effective_s1: *graph.GgmlTensor = s1;
+    var effective_src1_type = src1_type;
+    var effective_src1_buf: ?vk.DescriptorBufferInfo = null;
+
+    const x_non_contig = !isDim01ContiguousTensor(s0);
+    if (x_non_contig) {
+        var scratch_s0 = makeContigScratchAsType(s0, s0.type_);
+        const scratch_size: u64 = @intCast(scratch_s0.nbytes());
+        const scratch_buf = try ensureMulMatXScratchBuffer(ctx, scratch_size);
+
+        if (ctx.prealloc_x_need_sync) {
+            context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+            ctx.prealloc_x_need_sync = false;
+        }
+
+        try dispatchCopyToScratchBuffer(ctx, s0, &scratch_s0, scratch_buf, scratch_size);
+        context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+        effective_s0 = &scratch_s0;
+        effective_src0_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
+    }
+
+    const quantize_y = shouldUseMulMatVecIdQuantizeY(dev, src0_type, @intCast(ne01), s1, src1_type);
+
+    if (quantize_y) {
+        var scratch_s1 = makeContigScratchAsType(s1, .Q8_1);
+        const scratch_size: u64 = @intCast(scratch_s1.nbytes());
+        const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
+
+        if (ctx.prealloc_y_need_sync) {
+            context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+            ctx.prealloc_y_need_sync = false;
+        }
+
+        try dispatchQuantizeQ8_1ToScratchBuffer(ctx, s1, scratch_buf, scratch_size);
+        context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+        effective_s1 = &scratch_s1;
+        effective_src1_type = .q8_1;
+        effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
+    }
+
+    const p = getPipelineForMulMatVecId(ctx, src0_type, effective_src1_type, dst_type, @intCast(ne20), @intCast(ne00)) orelse
         return OpError.NoPipeline;
 
-    const src1_type_size = getTypeSize(src1_type);
+    const src1_type_size = getTypeSize(effective_src1_type);
     var stride_batch_y: u32 = @intCast(ne10 * ne11);
-    if (!isDim01ContiguousTensor(s1)) {
-        stride_batch_y = strideInElements(s1.strides[0], src1_type_size);
+    if (!isDim01ContiguousTensor(effective_s1) and effective_src1_type != .q8_1) {
+        stride_batch_y = strideInElements(effective_s1.strides[0], src1_type_size);
     }
 
     const pc = push_constants.MatVecIdPushConstants{
@@ -2423,22 +3189,24 @@ fn dispatchMulMatVecId(
         .batch_stride_a = @intCast(ne00 * ne01),
         .batch_stride_b = stride_batch_y,
         .batch_stride_d = @intCast(ne20 * ne21),
-        .fusion_flags = 0,
+        .fusion_flags = fusion.flags,
         .nei0 = @intCast(nei0),
         .ne11 = @intCast(ne11),
     };
 
-    const src0_buf = getBufferInfo(s0, dev);
-    const src1_buf = getBufferInfo(s1, dev);
+    const src0_buf = effective_src0_buf orelse getBufferInfo(effective_s0, dev);
+    const src1_buf = effective_src1_buf orelse getBufferInfo(effective_s1, dev);
     const dst_buf = getBufferInfo(dst, dev);
+    const fuse0_buf = if (fusion.fuse0) |t| getBufferInfo(t, dev) else dst_buf;
+    const fuse1_buf = if (fusion.fuse1) |t| getBufferInfo(t, dev) else dst_buf;
     const ids_buf = getBufferInfo(ids, dev);
 
     const descriptor_infos = [_]vk.DescriptorBufferInfo{
         src0_buf,
         src1_buf,
         dst_buf,
-        dst_buf,
-        dst_buf,
+        fuse0_buf,
+        fuse1_buf,
         ids_buf,
     };
 
@@ -2451,7 +3219,41 @@ fn dispatchMulMatVecId(
     }
 
     const elements = [3]u32{ groups_x, @intCast(nei0), groups_z };
+    if (takeMulMatIdTraceSlot()) {
+        std.debug.print(
+            "mul_mat_vec_id-trace: pipeline={s} src0={s} src1={s} effective_src1={s} dst={s} M={} K={} tokens={} ids_width={} src1_batches=({},{}) qy={} x_non_contig={} fusion_flags=0x{x} stride_batch_y={} groups_x={} groups_z={}\n",
+            .{
+                p.name,
+                @tagName(src0_type),
+                @tagName(src1_type),
+                @tagName(effective_src1_type),
+                @tagName(dst_type),
+                ne20,
+                ne00,
+                nei0,
+                nei1,
+                ne11,
+                s1.dims[2],
+                quantize_y,
+                x_non_contig,
+                fusion.flags,
+                stride_batch_y,
+                groups_x,
+                groups_z,
+            },
+        );
+    }
     try dispatchPipeline(ctx, p, &descriptor_infos, std.mem.asBytes(&pc), elements);
+
+    if (effective_src0_buf != null) {
+        ctx.prealloc_x_need_sync = true;
+    }
+    if (effective_src1_buf != null) {
+        ctx.prealloc_y_need_sync = true;
+    }
+
+    recordMulMatVecIdRoute(quantize_y, x_non_contig, fusion.flags);
+    recordMulMatVecIdRouteTime(route_timer);
 }
 
 fn dispatchQuantizeQ8_1(
@@ -2516,7 +3318,7 @@ test "isDim01ContiguousTensor matches vendor stride contract" {
     try testing.expect(!isDim01ContiguousTensor(&bad_q_ne0));
 }
 
-test "shouldUseMatVecNcPath rejects permuted decode-style source" {
+test "shouldUseMatVecNcPath rejects permuted decode-style source0" {
     const allocator = testing.allocator;
     const ctx = try ggml.ggml_init(allocator, .{ .mem_size = 1024 * 1024, .no_alloc = false, .pool_allocator = null });
     defer ggml.ggml_free(ctx);
@@ -2537,7 +3339,23 @@ test "shouldUseMatVecNcPath rejects permuted decode-style source" {
     const out = ggml.ggml_mul_mat(ctx, v_perm, probs);
 
     try testing.expect(isTensorPermutedConst(v_perm));
+    try testing.expect(isDecodeStyleMatVecNcSource0(v_perm));
     try testing.expect(!shouldUseMatVecNcPath(v_perm, probs, out, .f16, .f32, .f32));
+}
+
+test "shouldUseMatVecNcPath rejects unrelated permuted source0" {
+    const allocator = testing.allocator;
+    const ctx = try ggml.ggml_init(allocator, .{ .mem_size = 1024 * 1024, .no_alloc = false, .pool_allocator = null });
+    defer ggml.ggml_free(ctx);
+
+    const base = ggml.ggml_new_tensor_4d(ctx, .F16, 4, 8, 2, 1);
+    const src0 = ggml.ggml_permute(ctx, base, 1, 0, 2, 3);
+    const src1 = ggml.ggml_new_tensor_4d(ctx, .F32, 8, 1, 4, 1);
+    const dst = ggml.ggml_mul_mat(ctx, src0, src1);
+
+    try testing.expect(isTensorPermutedConst(src0));
+    try testing.expect(!isDecodeStyleMatVecNcSource0(src0));
+    try testing.expect(!shouldUseMatVecNcPath(src0, src1, dst, .f16, .f32, .f32));
 }
 
 test "matVecNcDispatchElements matches vendor contract" {
@@ -2634,6 +3452,99 @@ test "shouldUseMulMatVecIdPath accepts supported Q8_1 source family" {
     try testing.expect(shouldUseMulMatVecIdPath(src0, src1, ids, .q4_0, .q8_1, .f32, 0));
 }
 
+test "shouldUseMulMatVecIdPath allows non-contiguous src0 for staged route" {
+    const allocator = testing.allocator;
+    const ctx = try ggml.ggml_init(allocator, .{ .mem_size = 1024 * 1024, .no_alloc = false, .pool_allocator = null });
+    defer ggml.ggml_free(ctx);
+
+    const src0 = ggml.ggml_new_tensor_2d(ctx, .Q4_0, 32, 4);
+    const src1 = ggml.ggml_new_tensor_2d(ctx, .F32, 32, 1);
+    const ids = ggml.ggml_new_tensor_2d(ctx, .I32, 1, 1);
+
+    var noncontig_src0 = src0.*;
+    noncontig_src0.strides[1] += noncontig_src0.type_.type_size();
+
+    try testing.expect(shouldUseMulMatVecIdPath(&noncontig_src0, src1, ids, .q4_0, .f32, .f32, 0));
+}
+
+test "shouldUseMulMatVecIdPath ignores fused op count" {
+    const allocator = testing.allocator;
+    const ctx = try ggml.ggml_init(allocator, .{ .mem_size = 1024 * 1024, .no_alloc = false, .pool_allocator = null });
+    defer ggml.ggml_free(ctx);
+
+    const src0 = ggml.ggml_new_tensor_2d(ctx, .Q4_0, 32, 4);
+    const src1 = ggml.ggml_new_tensor_2d(ctx, .F32, 32, 1);
+    const ids = ggml.ggml_new_tensor_2d(ctx, .I32, 1, 1);
+
+    try testing.expect(shouldUseMulMatVecIdPath(src0, src1, ids, .q4_0, .f32, .f32, 2));
+}
+
+test "mul_mat_id route stats capture routing modes" {
+    resetMulMatIdRouteStats();
+
+    recordMulMatVecIdRoute(true, true, 1);
+    recordMulMatIdVecIdCandidateFallback();
+    recordMulMatIdPerBatchSliceRoute();
+    recordMulMatIdPerExpertSlotRoute();
+    recordMulMatIdDirectRoute(true, true);
+
+    const stats = snapshotMulMatIdRouteStats();
+    try testing.expectEqual(@as(u64, 1), stats.vec_id);
+    try testing.expectEqual(@as(u64, 1), stats.vec_id_fused);
+    try testing.expectEqual(@as(u64, 1), stats.vec_id_quantize_y);
+    try testing.expectEqual(@as(u64, 1), stats.vec_id_x_staged);
+    try testing.expectEqual(@as(u64, 1), stats.vec_id_candidate_fallback);
+    try testing.expectEqual(@as(u64, 1), stats.per_batch_slice);
+    try testing.expectEqual(@as(u64, 1), stats.per_expert_slot);
+    try testing.expectEqual(@as(u64, 1), stats.direct);
+    try testing.expectEqual(@as(u64, 1), stats.direct_quantize_y);
+    try testing.expectEqual(@as(u64, 1), stats.direct_staged_lowp);
+
+    resetMulMatIdRouteStats();
+    const cleared = snapshotMulMatIdRouteStats();
+    try testing.expectEqual(@as(u64, 0), cleared.vec_id);
+    try testing.expectEqual(@as(u64, 0), cleared.direct);
+}
+
+test "matvec scratch stats capture routes" {
+    resetMatVecScratchStats();
+
+    recordMatVecNcDirectRoute();
+    recordMatVecRegularNonContigRoute(true, false, true);
+    recordMatVecRegularQ8_1QuantizedY();
+    recordMatVecRegularXStageTime(null);
+    recordMatVecRegularQ8_1QuantizeTime(null);
+    recordMatVecRegularXReuseSyncTime(null);
+    recordMatVecRegularYReuseSyncTime(null);
+    recordMatVecRegularZReuseSyncTime(null);
+    recordMatVecRegularPreDispatchSyncTime(null);
+    recordMatVecRegularPreDispatchSyncCollapsed();
+    recordMatVecNcCpuUploadRoute(true, true, false);
+
+    const stats = snapshotMatVecScratchStats();
+    try testing.expectEqual(@as(u64, 1), stats.nc_direct_calls);
+    try testing.expectEqual(@as(u64, 1), stats.regular_noncontig_calls);
+    try testing.expectEqual(@as(u64, 1), stats.regular_x_staged);
+    try testing.expectEqual(@as(u64, 0), stats.regular_y_staged);
+    try testing.expectEqual(@as(u64, 1), stats.regular_dst_copyback);
+    try testing.expectEqual(@as(u64, 1), stats.regular_q8_1_y_quantized);
+    try testing.expectEqual(@as(u64, 1), stats.regular_x_reuse_sync_calls);
+    try testing.expectEqual(@as(u64, 1), stats.regular_y_reuse_sync_calls);
+    try testing.expectEqual(@as(u64, 1), stats.regular_z_reuse_sync_calls);
+    try testing.expectEqual(@as(u64, 1), stats.regular_pre_dispatch_sync_calls);
+    try testing.expectEqual(@as(u64, 1), stats.regular_pre_dispatch_sync_collapsed);
+    try testing.expectEqual(@as(u64, 1), stats.nc_cpu_upload_calls);
+    try testing.expectEqual(@as(u64, 1), stats.nc_cpu_x_upload);
+    try testing.expectEqual(@as(u64, 1), stats.nc_cpu_y_upload);
+    try testing.expectEqual(@as(u64, 0), stats.nc_cpu_dst_copyback);
+
+    resetMatVecScratchStats();
+    const cleared = snapshotMatVecScratchStats();
+    try testing.expectEqual(@as(u64, 0), cleared.nc_direct_calls);
+    try testing.expectEqual(@as(u64, 0), cleared.regular_noncontig_calls);
+    try testing.expectEqual(@as(u64, 0), cleared.nc_cpu_upload_calls);
+}
+
 test "shouldUseMulMatVecIdPath rejects unsupported Q8_1 source family" {
     const allocator = testing.allocator;
     const ctx = try ggml.ggml_init(allocator, .{ .mem_size = 1024 * 1024, .no_alloc = false, .pool_allocator = null });
@@ -2680,19 +3591,20 @@ test "shouldUseMulMatIdQuantizeY matches vendor base restrictions" {
 
     const src1 = ggml.ggml_new_tensor_3d(ctx, .F32, 32, 2, 1);
     var dev: device_mod.VkDevice = undefined;
+    dev.mmvq_mode = 1;
     dev.integer_dot_product = true;
     dev.coopmat2 = false;
 
-    try testing.expect(shouldUseMulMatIdQuantizeY(&dev, .q4_0, src1, .f32, .f32));
+    try testing.expect(shouldUseMulMatIdQuantizeY(&dev, .q4_0, 2, src1, .f32, .f32));
 
     dev.coopmat2 = true;
-    try testing.expect(!shouldUseMulMatIdQuantizeY(&dev, .q4_0, src1, .f32, .f32));
+    try testing.expect(shouldUseMulMatIdQuantizeY(&dev, .q4_0, 2, src1, .f32, .f32));
 
     dev.coopmat2 = false;
-    try testing.expect(!shouldUseMulMatIdQuantizeY(&dev, .bf16, src1, .f32, .f32));
+    try testing.expect(!shouldUseMulMatIdQuantizeY(&dev, .bf16, 2, src1, .f32, .f32));
 
     dev.integer_dot_product = false;
-    try testing.expect(!shouldUseMulMatIdQuantizeY(&dev, .q4_0, src1, .f32, .f32));
+    try testing.expect(!shouldUseMulMatIdQuantizeY(&dev, .q4_0, 2, src1, .f32, .f32));
 }
 
 test "shouldUseMulMatIdQuantizeY keeps local q8_1 row alignment guard" {
@@ -2702,10 +3614,65 @@ test "shouldUseMulMatIdQuantizeY keeps local q8_1 row alignment guard" {
 
     const misaligned_src1 = ggml.ggml_new_tensor_3d(ctx, .F32, 36, 1, 1);
     var dev: device_mod.VkDevice = undefined;
+    dev.mmvq_mode = 1;
     dev.integer_dot_product = true;
     dev.coopmat2 = false;
 
-    try testing.expect(!shouldUseMulMatIdQuantizeY(&dev, .q4_0, misaligned_src1, .f32, .f32));
+    try testing.expect(!shouldUseMulMatIdQuantizeY(&dev, .q4_0, 1, misaligned_src1, .f32, .f32));
+}
+
+test "shouldUseMulMatIdQuantizeY does not depend on MMVQ batch heuristic" {
+    const allocator = testing.allocator;
+    const ctx = try ggml.ggml_init(allocator, .{ .mem_size = 1024 * 1024, .no_alloc = false, .pool_allocator = null });
+    defer ggml.ggml_free(ctx);
+
+    const src1_single = ggml.ggml_new_tensor_3d(ctx, .F32, 1024, 1, 1);
+    const src1_multi = ggml.ggml_new_tensor_3d(ctx, .F32, 1024, 1, 4);
+
+    var nvidia: device_mod.VkDevice = undefined;
+    nvidia.mmvq_mode = 0;
+    nvidia.vendor_id = constants.VK_VENDOR_ID_NVIDIA;
+    nvidia.architecture = .NVIDIA_TURING;
+    nvidia.integer_dot_product = true;
+    nvidia.coopmat2 = false;
+
+    try testing.expect(shouldUseMulMatIdQuantizeY(&nvidia, .q4_0, 1024, src1_single, .f32, .f32));
+    try testing.expect(shouldUseMulMatIdQuantizeY(&nvidia, .q4_0, 1024, src1_multi, .f32, .f32));
+}
+
+test "shouldUseMulMatIdQuantizeY allows q6_k without MMVQ" {
+    const allocator = testing.allocator;
+    const ctx = try ggml.ggml_init(allocator, .{ .mem_size = 1024 * 1024, .no_alloc = false, .pool_allocator = null });
+    defer ggml.ggml_free(ctx);
+
+    const src1 = ggml.ggml_new_tensor_3d(ctx, .F32, 256, 1, 1);
+    var nvidia: device_mod.VkDevice = undefined;
+    nvidia.mmvq_mode = 0;
+    nvidia.vendor_id = constants.VK_VENDOR_ID_NVIDIA;
+    nvidia.architecture = .NVIDIA_AMPERE;
+    nvidia.integer_dot_product = true;
+    nvidia.coopmat2 = false;
+
+    try testing.expect(shouldUseMulMatIdQuantizeY(&nvidia, .q6_k, 8, src1, .f32, .f32));
+}
+
+test "shouldUseMulMatVecIdQuantizeY uses src1 batch dimension for MMVQ heuristic" {
+    const allocator = testing.allocator;
+    const ctx = try ggml.ggml_init(allocator, .{ .mem_size = 1024 * 1024, .no_alloc = false, .pool_allocator = null });
+    defer ggml.ggml_free(ctx);
+
+    const src1_single = ggml.ggml_new_tensor_3d(ctx, .F32, 1024, 1, 1);
+    const src1_multi = ggml.ggml_new_tensor_3d(ctx, .F32, 1024, 1, 4);
+
+    var nvidia: device_mod.VkDevice = undefined;
+    nvidia.mmvq_mode = 0;
+    nvidia.vendor_id = constants.VK_VENDOR_ID_NVIDIA;
+    nvidia.architecture = .NVIDIA_TURING;
+    nvidia.integer_dot_product = true;
+    nvidia.coopmat2 = false;
+
+    try testing.expect(!shouldUseMulMatVecIdQuantizeY(&nvidia, .q4_0, 1024, src1_single, .f32));
+    try testing.expect(shouldUseMulMatVecIdQuantizeY(&nvidia, .q4_0, 1024, src1_multi, .f32));
 }
 
 test "shouldStageMulMatIdSrc1ToF16 matches local staged fallback subset" {

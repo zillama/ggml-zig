@@ -223,11 +223,13 @@ pub fn planFromWeights(
 
     const n_devs = weights.len;
 
-    const counts = try allocator.alloc(u32, n_devs);
-    errdefer allocator.free(counts);
-
-    const fracs = try allocator.alloc(f64, n_devs);
-    defer allocator.free(fracs);
+    // Stack-backed temp arrays — bounded by max_stack_devs, no dynamic allocation.
+    const max_stack_devs = 64;
+    if (n_devs > max_stack_devs) return error.OutOfMemory;
+    var counts_buf: [max_stack_devs]u32 = undefined;
+    var fracs_buf: [max_stack_devs]f64 = undefined;
+    const counts = counts_buf[0..n_devs];
+    const fracs = fracs_buf[0..n_devs];
 
     var used: u32 = 0;
     for (weights, 0..) |w, i| {
@@ -253,9 +255,7 @@ pub fn planFromWeights(
         fracs[best_i] = 0;
     }
 
-    const plan = try planFromCounts(allocator, n_layers, counts);
-    allocator.free(counts);
-    return plan;
+    return try planFromCounts(allocator, n_layers, counts);
 }
 
 /// Compute a split plan using per-device weights, but emit contiguous ranges in an explicit
@@ -283,12 +283,14 @@ pub fn planFromWeightsWithOrder(
 
     const n_devs = weights.len;
 
-    const counts = try allocator.alloc(u32, n_devs);
-    errdefer allocator.free(counts);
+    // Stack-backed temp arrays — bounded by max_stack_devs, no dynamic allocation.
+    const max_stack_devs = 64;
+    if (n_devs > max_stack_devs) return error.OutOfMemory;
+    var counts_buf: [max_stack_devs]u32 = undefined;
+    var fracs_buf: [max_stack_devs]f64 = undefined;
+    const counts = counts_buf[0..n_devs];
     @memset(counts, 0);
-
-    const fracs = try allocator.alloc(f64, n_devs);
-    defer allocator.free(fracs);
+    const fracs = fracs_buf[0..n_devs];
     @memset(fracs, 0);
 
     var used: u32 = 0;
@@ -338,7 +340,6 @@ pub fn planFromWeightsWithOrder(
     if (cur != n_layers) return error.FitFirstCannotPlaceAllLayers;
 
     const owned = try ranges.toOwnedSlice(allocator);
-    allocator.free(counts);
     return LayerSplitPlan{ .ranges = owned, .n_layers = n_layers };
 }
 

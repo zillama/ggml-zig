@@ -25,7 +25,13 @@ const context_mod = @import("core/context.zig");
 const env = @import("env.zig");
 const pipeline_registry = @import("pipeline/pipeline_registry.zig");
 const autotune_mul_mat = @import("pipeline/autotune_mul_mat.zig");
+const utils = @import("utils.zig");
 const tensor_mod = @import("../../tensor.zig");
+const ggml_root = @import("../../ggml.zig");
+const compute_ops = @import("compute/ops.zig");
+const matmul_ops = @import("compute/ops/matmul.zig");
+const row_ops = @import("compute/ops/row.zig");
+const tensor_ops = @import("compute/ops/tensor.zig");
 
 // GGML type imports from parent module
 const ggml_types = @import("../../types.zig");
@@ -107,6 +113,106 @@ pub const VkDeviceContext = struct {
 
 /// Vulkan backend context
 /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct ggml_backend_vk_context` (line 1046)
+const GraphPerfStats = struct {
+    optimize_graph_ns: u64 = 0,
+    fusion_detect_ns: u64 = 0,
+    build_graph_ns: u64 = 0,
+    submit_ns: u64 = 0,
+    staging_input_ns: u64 = 0,
+    synchronize_ns: u64 = 0,
+    wait_almost_ready_fence_ns: u64 = 0,
+    wait_fence_ns: u64 = 0,
+    wait_queue_compute_ns: u64 = 0,
+    wait_queue_transfer_ns: u64 = 0,
+    staging_output_ns: u64 = 0,
+    cleanup_ns: u64 = 0,
+    submit_calls: u32 = 0,
+    almost_ready_submit_calls: u32 = 0,
+    fence_submit_calls: u32 = 0,
+    unfenced_submit_calls: u32 = 0,
+    staging_input_memcpy_ops: u32 = 0,
+    staging_input_memcpy_bytes: u64 = 0,
+    staging_input_memset_ops: u32 = 0,
+    staging_input_memset_bytes: u64 = 0,
+};
+
+const GraphBuildOpPerfStats = struct {
+    mul_mat_calls: u32 = 0,
+    mul_mat_ns: u64 = 0,
+    mul_mat_id_calls: u32 = 0,
+    mul_mat_id_ns: u64 = 0,
+    get_rows_calls: u32 = 0,
+    get_rows_ns: u64 = 0,
+    rope_calls: u32 = 0,
+    rope_ns: u64 = 0,
+    rms_norm_calls: u32 = 0,
+    rms_norm_ns: u64 = 0,
+    other_calls: u32 = 0,
+    other_ns: u64 = 0,
+};
+
+const ScheduledNodeMap = std.AutoHashMap(*ggml_root.ggml_tensor_struct, void);
+const TensorUseCountMap = std.AutoHashMap(*const ggml_root.ggml_tensor_struct, u32);
+
+const GraphScratch = struct {
+    allocator: std.mem.Allocator,
+    new_order: std.ArrayList(*ggml_root.ggml_tensor_struct) = .empty,
+    used: std.ArrayList(bool) = .empty,
+    current_set: std.ArrayList(usize) = .empty,
+    current_set_flags: std.ArrayList(bool) = .empty,
+    scheduled_nodes: ScheduledNodeMap,
+    src_use_count: TensorUseCountMap,
+
+    fn init(allocator: std.mem.Allocator) GraphScratch {
+        return .{
+            .allocator = allocator,
+            .scheduled_nodes = ScheduledNodeMap.init(allocator),
+            .src_use_count = TensorUseCountMap.init(allocator),
+        };
+    }
+
+    fn deinit(self: *GraphScratch) void {
+        self.new_order.deinit(self.allocator);
+        self.used.deinit(self.allocator);
+        self.current_set.deinit(self.allocator);
+        self.current_set_flags.deinit(self.allocator);
+        self.scheduled_nodes.deinit();
+        self.src_use_count.deinit();
+    }
+
+    fn prepareOrder(self: *GraphScratch, n_nodes: usize) !void {
+        try self.new_order.resize(self.allocator, n_nodes);
+        try self.used.resize(self.allocator, n_nodes);
+        try self.current_set_flags.resize(self.allocator, n_nodes);
+        @memset(self.used.items, false);
+        @memset(self.current_set_flags.items, false);
+        self.current_set.clearRetainingCapacity();
+        self.scheduled_nodes.clearRetainingCapacity();
+    }
+
+    fn resetCurrentSet(self: *GraphScratch) void {
+        for (self.current_set.items) |idx| {
+            self.current_set_flags.items[idx] = false;
+        }
+        self.current_set.clearRetainingCapacity();
+    }
+
+    fn appendCurrentSet(self: *GraphScratch, idx: usize) !void {
+        if (self.current_set_flags.items[idx]) return;
+        self.current_set_flags.items[idx] = true;
+        try self.current_set.append(self.allocator, idx);
+    }
+
+    fn currentSetContains(self: *const GraphScratch, idx: usize) bool {
+        return self.current_set_flags.items[idx];
+    }
+
+    fn prepareUseCounts(self: *GraphScratch) *TensorUseCountMap {
+        self.src_use_count.clearRetainingCapacity();
+        return &self.src_use_count;
+    }
+};
+
 pub const VkBackendContext = struct {
     name: [64]u8 = undefined,
     name_len: usize = 0,
@@ -118,6 +224,7 @@ pub const VkBackendContext = struct {
     // Synchronization
     fence: vk.Fence = .null_handle,
     fence_pending: bool = false,
+    almost_ready_fence: vk.Fence = .null_handle,
     semaphore_idx: u32 = 0,
     event_idx: u32 = 0,
 
@@ -127,6 +234,14 @@ pub const VkBackendContext = struct {
     // Statistics
     disable_gpu: bool = false,
     submit_count: u64 = 0,
+    last_total_mul_mat_bytes: u64 = 0,
+    trace_graph_perf: bool = false,
+    trace_matmul_id_stats: bool = false,
+    trace_matvec_scratch_stats: bool = false,
+    trace_get_rows_scratch_stats: bool = false,
+    trace_repeat_scratch_stats: bool = false,
+    graph_perf_stats: GraphPerfStats = .{},
+    graph_scratch: ?*GraphScratch = null,
 
     pub fn getName(self: *const VkBackendContext) []const u8 {
         return self.name[0..self.name_len];
@@ -188,6 +303,718 @@ pub const BACKEND_API_VERSION: u32 = 1;
 /// Vulkan backend name prefix
 pub const VK_NAME_PREFIX = "Vulkan";
 
+const SubmitTraceKind = enum {
+    almost_ready,
+    fence,
+    unfenced,
+};
+
+fn startPerfTimer(enabled: bool) ?utils.Timer {
+    return if (enabled) utils.Timer.start() else null;
+}
+
+fn recordGraphSubmit(ctx: *VkBackendContext, kind: SubmitTraceKind, timer: ?utils.Timer) void {
+    if (!ctx.trace_graph_perf) return;
+
+    ctx.graph_perf_stats.submit_calls += 1;
+    ctx.submit_count += 1;
+    if (timer) |t| {
+        ctx.graph_perf_stats.submit_ns += t.read();
+    }
+
+    switch (kind) {
+        .almost_ready => ctx.graph_perf_stats.almost_ready_submit_calls += 1,
+        .fence => ctx.graph_perf_stats.fence_submit_calls += 1,
+        .unfenced => ctx.graph_perf_stats.unfenced_submit_calls += 1,
+    }
+}
+
+fn sumStagingMemcpyBytes(memcpys: []const context_mod.VkStagingMemcpy) u64 {
+    var total: u64 = 0;
+    for (memcpys) |op| {
+        total +|= @as(u64, @intCast(op.n));
+    }
+    return total;
+}
+
+fn sumStagingMemsetBytes(memsets: []const context_mod.VkStagingMemset) u64 {
+    var total: u64 = 0;
+    for (memsets) |op| {
+        total +|= @as(u64, @intCast(op.n));
+    }
+    return total;
+}
+
+fn executeStagingInputsWithPerf(ctx: *VkBackendContext, vkctx: *context_mod.VkContext) void {
+    if (!ctx.trace_graph_perf) {
+        context_mod.execute_staging_inputs(vkctx);
+        return;
+    }
+
+    ctx.graph_perf_stats.staging_input_memcpy_ops +|= @as(u32, @intCast(vkctx.in_memcpys.items.len));
+    ctx.graph_perf_stats.staging_input_memcpy_bytes +|= sumStagingMemcpyBytes(vkctx.in_memcpys.items);
+    ctx.graph_perf_stats.staging_input_memset_ops +|= @as(u32, @intCast(vkctx.memsets.items.len));
+    ctx.graph_perf_stats.staging_input_memset_bytes +|= sumStagingMemsetBytes(vkctx.memsets.items);
+
+    const staging_timer = startPerfTimer(true);
+    context_mod.execute_staging_inputs(vkctx);
+    if (staging_timer) |t| {
+        ctx.graph_perf_stats.staging_input_ns +|= t.read();
+    }
+}
+
+fn logGraphTraceSummary(
+    ctx: *VkBackendContext,
+    total_ns: u64,
+    n_nodes: usize,
+    multi_device: bool,
+    total_mul_mat_bytes: u64,
+    build_ops: GraphBuildOpPerfStats,
+    build_phases: graph.BuildGraphPhasePerfStats,
+) void {
+    if (ctx.trace_graph_perf) {
+        const perf = ctx.graph_perf_stats;
+        std.debug.print(
+            "vk graph-perf: nodes={} multi_device={} submits={} unfenced={} fence={} almost_ready={} optimize_ns={} fusion_detect_ns={} build_ns={} staging_input_ns={} submit_ns={} sync_ns={} wait_almost_ready_ns={} wait_fence_ns={} wait_queue_compute_ns={} wait_queue_transfer_ns={} staging_output_ns={} cleanup_ns={} total_ns={} mul_mat_bytes={}\n",
+            .{
+                n_nodes,
+                multi_device,
+                perf.submit_calls,
+                perf.unfenced_submit_calls,
+                perf.fence_submit_calls,
+                perf.almost_ready_submit_calls,
+                perf.optimize_graph_ns,
+                perf.fusion_detect_ns,
+                perf.build_graph_ns,
+                perf.staging_input_ns,
+                perf.submit_ns,
+                perf.synchronize_ns,
+                perf.wait_almost_ready_fence_ns,
+                perf.wait_fence_ns,
+                perf.wait_queue_compute_ns,
+                perf.wait_queue_transfer_ns,
+                perf.staging_output_ns,
+                perf.cleanup_ns,
+                total_ns,
+                total_mul_mat_bytes,
+            },
+        );
+        std.debug.print(
+            "vk graph-staging: input_ns={} input_memcpy_ops={} input_memcpy_bytes={} input_memset_ops={} input_memset_bytes={} output_ns={}\n",
+            .{
+                perf.staging_input_ns,
+                perf.staging_input_memcpy_ops,
+                perf.staging_input_memcpy_bytes,
+                perf.staging_input_memset_ops,
+                perf.staging_input_memset_bytes,
+                perf.staging_output_ns,
+            },
+        );
+        std.debug.print(
+            "vk graph-build: mul_mat_calls={} mul_mat_ns={} mul_mat_id_calls={} mul_mat_id_ns={} get_rows_calls={} get_rows_ns={} rope_calls={} rope_ns={} rms_norm_calls={} rms_norm_ns={} other_calls={} other_ns={}\n",
+            .{
+                build_ops.mul_mat_calls,
+                build_ops.mul_mat_ns,
+                build_ops.mul_mat_id_calls,
+                build_ops.mul_mat_id_ns,
+                build_ops.get_rows_calls,
+                build_ops.get_rows_ns,
+                build_ops.rope_calls,
+                build_ops.rope_ns,
+                build_ops.rms_norm_calls,
+                build_ops.rms_norm_ns,
+                build_ops.other_calls,
+                build_ops.other_ns,
+            },
+        );
+        std.debug.print(
+            "vk graph-build-phases: hazard_check_ns={} hazard_record_ns={} forced_sync_ns={} forced_sync_count={} dispatch_ns={} tensor_range_queries={} tensor_range_records={}\n",
+            .{
+                build_phases.hazard_check_ns,
+                build_phases.hazard_record_ns,
+                build_phases.forced_sync_ns,
+                build_phases.forced_sync_count,
+                build_phases.dispatch_ns,
+                build_phases.tensor_range_queries,
+                build_phases.tensor_range_records,
+            },
+        );
+    }
+
+    if (ctx.trace_matmul_id_stats) {
+        const stats = matmul_ops.snapshotMulMatIdRouteStats();
+        const total_routes = stats.vec_id + stats.vec_id_candidate_fallback + stats.per_batch_slice + stats.per_expert_slot + stats.direct;
+        std.debug.print(
+            "mul_mat_id-stats: graph_mul_mat_id_calls={} total_routes={} vec_id={} vec_id_fused={} vec_id_quantize_y={} vec_id_x_staged={} vec_id_ns={} vec_id_candidate_fallback={} per_batch_slice={} per_batch_slice_ns={} per_expert_slot={} per_expert_slot_ns={} direct={} direct_quantize_y={} direct_staged_lowp={} direct_ns={}\n",
+            .{
+                build_ops.mul_mat_id_calls,
+                total_routes,
+                stats.vec_id,
+                stats.vec_id_fused,
+                stats.vec_id_quantize_y,
+                stats.vec_id_x_staged,
+                stats.vec_id_ns,
+                stats.vec_id_candidate_fallback,
+                stats.per_batch_slice,
+                stats.per_batch_slice_ns,
+                stats.per_expert_slot,
+                stats.per_expert_slot_ns,
+                stats.direct,
+                stats.direct_quantize_y,
+                stats.direct_staged_lowp,
+                stats.direct_ns,
+            },
+        );
+    }
+
+    if (ctx.trace_matvec_scratch_stats) {
+        const stats = matmul_ops.snapshotMatVecScratchStats();
+        std.debug.print(
+            "matvec_scratch-stats: nc_direct_calls={} regular_noncontig_calls={} regular_x_staged={} regular_y_staged={} regular_dst_copyback={} regular_q8_1_y_quantized={} regular_x_stage_ns={} regular_q8_1_quantize_ns={} regular_x_reuse_sync_calls={} regular_x_reuse_sync_ns={} regular_y_reuse_sync_calls={} regular_y_reuse_sync_ns={} regular_z_reuse_sync_calls={} regular_z_reuse_sync_ns={} regular_pre_dispatch_sync_calls={} regular_pre_dispatch_sync_ns={} regular_pre_dispatch_sync_collapsed={} nc_cpu_upload_calls={} nc_cpu_x_upload={} nc_cpu_y_upload={} nc_cpu_dst_copyback={}\n",
+            .{
+                stats.nc_direct_calls,
+                stats.regular_noncontig_calls,
+                stats.regular_x_staged,
+                stats.regular_y_staged,
+                stats.regular_dst_copyback,
+                stats.regular_q8_1_y_quantized,
+                stats.regular_x_stage_ns,
+                stats.regular_q8_1_quantize_ns,
+                stats.regular_x_reuse_sync_calls,
+                stats.regular_x_reuse_sync_ns,
+                stats.regular_y_reuse_sync_calls,
+                stats.regular_y_reuse_sync_ns,
+                stats.regular_z_reuse_sync_calls,
+                stats.regular_z_reuse_sync_ns,
+                stats.regular_pre_dispatch_sync_calls,
+                stats.regular_pre_dispatch_sync_ns,
+                stats.regular_pre_dispatch_sync_collapsed,
+                stats.nc_cpu_upload_calls,
+                stats.nc_cpu_x_upload,
+                stats.nc_cpu_y_upload,
+                stats.nc_cpu_dst_copyback,
+            },
+        );
+    }
+
+    if (ctx.trace_get_rows_scratch_stats) {
+        const stats = row_ops.snapshotGetRowsScratchStats();
+        std.debug.print(
+            "get_rows_scratch-stats: s1_host_upload_calls={} s1_host_upload_bytes={} s1_device_copy_calls={} s1_device_copy_bytes={} dst_copyback_calls={} dst_copyback_bytes={}\n",
+            .{
+                stats.scratch_s1_host_upload_calls,
+                stats.scratch_s1_host_upload_bytes,
+                stats.scratch_s1_device_copy_calls,
+                stats.scratch_s1_device_copy_bytes,
+                stats.scratch_dst_copyback_calls,
+                stats.scratch_dst_copyback_bytes,
+            },
+        );
+    }
+
+    if (ctx.trace_repeat_scratch_stats) {
+        const stats = tensor_ops.snapshotRepeatScratchStats();
+        std.debug.print(
+            "repeat_scratch-stats: f16_fallback_calls={} src_scratch_bytes={} dst_scratch_bytes={}\n",
+            .{
+                stats.f16_fallback_calls,
+                stats.src_scratch_bytes,
+                stats.dst_scratch_bytes,
+            },
+        );
+    }
+}
+
+fn finishSynchronizeCleanup(ctx: *VkBackendContext, dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper) BackendError!void {
+    const cleanup_timer = startPerfTimer(ctx.trace_graph_perf);
+    buffer_context.flushDeferredDestroys(dev.idx);
+    context_mod.queue_command_pools_cleanup(dev, vkd) catch return BackendError.SyncFailed;
+    if (ctx.trace_graph_perf) {
+        if (cleanup_timer) |t| {
+            ctx.graph_perf_stats.cleanup_ns += t.read();
+        }
+    }
+}
+
+fn isPowerOfTwoU32(value: u32) bool {
+    return value != 0 and (value & (value - 1)) == 0;
+}
+
+fn isContiguousTensor(t: *const ggml_root.ggml_tensor_struct) bool {
+    return @constCast(t).is_contiguous();
+}
+
+fn trackedMulMatBytes(node: *const ggml_root.ggml_tensor_struct) u64 {
+    return switch (node.op) {
+        .MUL_MAT, .MUL_MAT_ID => blk: {
+            const src0 = node.src[0] orelse break :blk 0;
+            break :blk @as(u64, @intCast(src0.nbytes()));
+        },
+        else => 0,
+    };
+}
+
+fn toComputeType(t: ggml_type) compute_ops.GgmlType {
+    return @enumFromInt(@as(u32, @intCast(@intFromEnum(t))));
+}
+
+fn supportsQ8_1MatVecSrcTypeBackend(src0_type: compute_ops.GgmlType) bool {
+    return switch (src0_type) {
+        .q4_0,
+        .q4_1,
+        .q5_0,
+        .q5_1,
+        .q8_0,
+        .q2_k,
+        .q3_k,
+        .q4_k,
+        .q5_k,
+        .q6_k,
+        => true,
+        else => false,
+    };
+}
+
+fn canUseMulMatVecIdFusionPath(mmid: *const ggml_root.ggml_tensor_struct) bool {
+    const src0 = mmid.src[0] orelse return false;
+    const src1 = mmid.src[1] orelse return false;
+    const ids = mmid.src[2] orelse return false;
+
+    const src0_type = toComputeType(src0.type_);
+    const src1_type = toComputeType(src1.type_);
+    const dst_type = toComputeType(mmid.type_);
+
+    const supported_src1 = src1_type == .f32 or (src1_type == .q8_1 and supportsQ8_1MatVecSrcTypeBackend(src0_type));
+
+    return ids.dims[1] == 1 and
+        supported_src1 and
+        dst_type == .f32 and
+        (src0_type == .f32 or src0_type == .f16 or src0_type == .bf16 or src0_type.isQuantized());
+}
+
+fn isStandaloneContiguousTensor(t: *const ggml_root.ggml_tensor_struct) bool {
+    return isContiguousTensor(t) and t.view_offs == 0;
+}
+
+fn canFuseMulMatIdMulCommon(
+    mmid: *const ggml_root.ggml_tensor_struct,
+    mul: *const ggml_root.ggml_tensor_struct,
+) bool {
+    if (mul.op != .MUL) return false;
+
+    const scale = blk: {
+        if (mul.src[0] == mmid) break :blk mul.src[1];
+        if (mul.src[1] == mmid) break :blk mul.src[0];
+        break :blk null;
+    } orelse return false;
+
+    if (scale.buffer == null) return false;
+    if (mmid.type_ != scale.type_) return false;
+    if (!isStandaloneContiguousTensor(scale)) return false;
+    if (!sameTensorLayoutTensor(mmid, mul)) return false;
+
+    if (scale.dims[0] != 1 or
+        scale.dims[1] != mul.dims[1] or
+        scale.dims[2] != 1 or
+        scale.dims[3] != 1)
+    {
+        return false;
+    }
+
+    return true;
+}
+
+fn sameTensorLayoutTensor(a: *const ggml_root.ggml_tensor_struct, b: *const ggml_root.ggml_tensor_struct) bool {
+    if (a.type_ != b.type_) return false;
+    if (!std.mem.eql(i64, a.dims[0..], b.dims[0..])) return false;
+    if (!std.mem.eql(usize, a.strides[0..], b.strides[0..])) return false;
+    return true;
+}
+
+fn buildTensorUseCountMap(
+    counts: *TensorUseCountMap,
+    cgraph: *const ggml_root.ggml_cgraph,
+    n_nodes: usize,
+) !void {
+    counts.clearRetainingCapacity();
+
+    var i: usize = 0;
+    while (i < n_nodes) : (i += 1) {
+        const node = cgraph.graph.nodes[i];
+        if (node.op == .NONE or node.op == .VIEW or node.op == .RESHAPE) continue;
+
+        for (node.src) |maybe_src| {
+            const src_t = maybe_src orelse continue;
+            if (src_t.buffer == null) continue;
+
+            const gop = try counts.getOrPut(src_t);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            gop.value_ptr.* += 1;
+        }
+    }
+}
+
+fn tensorUserCount(counts: *const TensorUseCountMap, needle: *const ggml_root.ggml_tensor_struct) u32 {
+    return counts.get(needle) orelse 0;
+}
+
+fn canFuseMulMatIdAdditionalOps(
+    cgraph: *const ggml_root.ggml_cgraph,
+    start_idx: usize,
+    n_nodes: usize,
+    num_ops: usize,
+    counts: *const TensorUseCountMap,
+) bool {
+    if (start_idx + num_ops >= n_nodes) return false;
+
+    const mmid = cgraph.graph.nodes[start_idx];
+    if (mmid.op != .MUL_MAT_ID or mmid.buffer == null) return false;
+    if (!canUseMulMatVecIdFusionPath(mmid)) return false;
+
+    const first = cgraph.graph.nodes[start_idx + 1];
+    if (tensorUserCount(counts, mmid) != 1) return false;
+
+    if (num_ops == 1 and first.op == .ADD_ID) {
+        const bias = first.src[1] orelse return false;
+        if (first.src[0] != mmid) return false;
+        if (bias.buffer == null) return false;
+        if (mmid.type_ != bias.type_) return false;
+        if (!isStandaloneContiguousTensor(bias)) return false;
+        if (mmid.src[2] != first.src[2]) return false;
+        if (!sameTensorLayoutTensor(mmid, first)) return false;
+        return true;
+    }
+
+    if (num_ops == 1 and first.op == .MUL) {
+        return canFuseMulMatIdMulCommon(mmid, first);
+    }
+
+    if (num_ops == 2 and first.op == .ADD_ID) {
+        const bias = first.src[1] orelse return false;
+        const mul = cgraph.graph.nodes[start_idx + 2];
+        if (first.src[0] != mmid) return false;
+        if (bias.buffer == null) return false;
+        if (mmid.type_ != bias.type_) return false;
+        if (!isStandaloneContiguousTensor(bias)) return false;
+        if (mmid.src[2] != first.src[2]) return false;
+        if (!sameTensorLayoutTensor(mmid, first)) return false;
+        if (tensorUserCount(counts, first) != 1) return false;
+        return canFuseMulMatIdMulCommon(first, mul);
+    }
+
+    return false;
+}
+
+fn detectMulMatIdAdditionalFusedOps(
+    cgraph: *const ggml_root.ggml_cgraph,
+    start_idx: usize,
+    n_nodes: usize,
+    counts: *const TensorUseCountMap,
+) i32 {
+    if (canFuseMulMatIdAdditionalOps(cgraph, start_idx, n_nodes, 2, counts)) return 2;
+    if (canFuseMulMatIdAdditionalOps(cgraph, start_idx, n_nodes, 1, counts)) return 1;
+    return 0;
+}
+
+fn isSupportedRopeFusionMode(mode: i32) bool {
+    return mode == 0 or mode == 2;
+}
+
+fn tensorsOverlapButNotEqual(
+    a: *const ggml_root.ggml_tensor_struct,
+    b: *const ggml_root.ggml_tensor_struct,
+) bool {
+    if (a.buffer == null or b.buffer == null) return false;
+
+    const global_ctx = buffer_context.getGlobalContext() orelse return false;
+    const a_buf = global_ctx.getTensorBuffer(@constCast(a)) orelse return false;
+    const b_buf = global_ctx.getTensorBuffer(@constCast(b)) orelse return false;
+    if (a_buf != b_buf) return false;
+
+    const a_base = global_ctx.getTensorOffset(@constCast(a)) + @as(u64, @intCast(a.view_offs));
+    const b_base = global_ctx.getTensorOffset(@constCast(b)) + @as(u64, @intCast(b.view_offs));
+    const a_size: u64 = @intCast(@constCast(a).nbytes());
+    const b_size: u64 = @intCast(@constCast(b).nbytes());
+
+    if (a_base == b_base and a_size == b_size) return false;
+
+    return (b_base <= a_base and a_base < b_base + b_size) or
+        (a_base <= b_base and b_base < a_base + a_size);
+}
+
+fn canFuseRmsNormMulBase(
+    cgraph: *const ggml_root.ggml_cgraph,
+    start_idx: usize,
+    n_nodes: usize,
+) bool {
+    if (start_idx + 1 >= n_nodes) return false;
+
+    const rms = cgraph.graph.nodes[start_idx];
+    if (rms.op != .RMS_NORM or rms.buffer == null) return false;
+    const rms_src0 = rms.src[0] orelse return false;
+    if (rms_src0.buffer == null) return false;
+
+    const mul = cgraph.graph.nodes[start_idx + 1];
+    if (mul.op != .MUL or mul.buffer == null) return false;
+    const mul_src0 = mul.src[0] orelse return false;
+    const mul_src1 = mul.src[1] orelse return false;
+
+    if (mul_src0 != rms and mul_src1 != rms) return false;
+
+    const scale = if (mul_src0 == rms) mul_src1 else mul_src0;
+    if (scale.buffer == null) return false;
+
+    if (!sameTensorLayoutTensor(rms, mul)) return false;
+    if (!sameTensorLayoutTensor(scale, mul)) return false;
+
+    return true;
+}
+
+fn canFuseRmsNormMulRopeBase(
+    cgraph: *const ggml_root.ggml_cgraph,
+    start_idx: usize,
+    n_nodes: usize,
+) bool {
+    if (!canFuseRmsNormMulBase(cgraph, start_idx, n_nodes)) return false;
+    if (start_idx + 2 >= n_nodes) return false;
+
+    const rms = cgraph.graph.nodes[start_idx + 0];
+    const mul = cgraph.graph.nodes[start_idx + 1];
+    const rope = cgraph.graph.nodes[start_idx + 2];
+
+    if (rope.op != .ROPE or rope.buffer == null) return false;
+    if (rope.src[0] != mul) return false;
+
+    const rope_pos = rope.src[1] orelse return false;
+    if (rope_pos.buffer == null) return false;
+
+    if (!isContiguousTensor(rms) or !isContiguousTensor(mul) or !isContiguousTensor(rope)) {
+        return false;
+    }
+
+    if (!isSupportedRopeFusionMode(rope.op_params[2])) return false;
+    if (mul.dims[0] > 1024) return false;
+
+    const rms_src0 = rms.src[0] orelse return false;
+    const other_src = if (mul.src[0] == rms)
+        mul.src[1] orelse return false
+    else
+        mul.src[0] orelse return false;
+
+    if (tensorsOverlapButNotEqual(rms_src0, rope) or tensorsOverlapButNotEqual(other_src, rope)) {
+        return false;
+    }
+
+    return true;
+}
+
+fn canFuseRopeSetRowsBase(
+    cgraph: *const ggml_root.ggml_cgraph,
+    start_idx: usize,
+    n_nodes: usize,
+) bool {
+    if (start_idx + 2 >= n_nodes) return false;
+
+    const rope = cgraph.graph.nodes[start_idx + 0];
+    const view = cgraph.graph.nodes[start_idx + 1];
+    const set_rows = cgraph.graph.nodes[start_idx + 2];
+
+    if (rope.op != .ROPE or rope.buffer == null) return false;
+    if (view.op != .VIEW) return false;
+    if (set_rows.op != .SET_ROWS or set_rows.buffer == null) return false;
+    if (view.src[0] != rope or set_rows.src[0] != view) return false;
+
+    const rope_src0 = rope.src[0] orelse return false;
+    if (rope_src0.dims[3] != 1) return false;
+
+    const rope_pos = rope.src[1] orelse return false;
+    if (rope_pos.buffer == null) return false;
+
+    if (set_rows.type_ != .F32 and set_rows.type_ != .F16) return false;
+
+    const row_indices = set_rows.src[1] orelse return false;
+    if (row_indices.type_ != .I64 or row_indices.buffer == null) return false;
+
+    if (!isContiguousTensor(view) or view.dims[0] != rope.dims[0] * rope.dims[1]) {
+        return false;
+    }
+
+    if (!isSupportedRopeFusionMode(rope.op_params[2])) return false;
+
+    return true;
+}
+
+fn canFuseTopkMoeCommon(
+    dev: *const device_mod.VkDevice,
+    softmax: *const ggml_root.ggml_tensor_struct,
+    weights: *const ggml_root.ggml_tensor_struct,
+    ids: *const ggml_root.ggml_tensor_struct,
+) bool {
+    const logits = softmax.src[0] orelse return false;
+
+    if (softmax.buffer == null or logits.buffer == null or weights.buffer == null or ids.buffer == null) {
+        return false;
+    }
+    if (logits.type_ != .F32 or weights.type_ != .F32 or ids.type_ != .I32) {
+        return false;
+    }
+    if (!isContiguousTensor(logits) or !isContiguousTensor(weights)) {
+        return false;
+    }
+
+    const scale = @as(f32, @bitCast(softmax.op_params[0]));
+    const max_bias = @as(f32, @bitCast(softmax.op_params[1]));
+    if (scale != 1.0 or max_bias != 0.0) {
+        return false;
+    }
+    if (softmax.src[1] != null or softmax.src[2] != null) {
+        return false;
+    }
+
+    const n_expert: u32 = @intCast(softmax.dims[0]);
+    if (!isPowerOfTwoU32(n_expert) or n_expert > (@as(u32, 1) << @intCast(compute_ops.NUM_TOPK_MOE_PIPELINES - 1))) {
+        return false;
+    }
+
+    const ids_type_size = ids.type_.type_size();
+    if (ids_type_size == 0 or ids.strides[1] / ids_type_size != n_expert) {
+        return false;
+    }
+
+    if (!dev.subgroup_arithmetic or !dev.subgroup_shuffle or !dev.subgroup_require_full_support or dev.disable_fusion) {
+        return false;
+    }
+
+    return true;
+}
+
+fn canFuseTopkMoeEarlySoftmax(
+    dev: *const device_mod.VkDevice,
+    cgraph: *const ggml_root.ggml_cgraph,
+    start_idx: usize,
+    n_nodes: usize,
+    with_norm: bool,
+    counts: *const TensorUseCountMap,
+) bool {
+    const last_rel: usize = if (with_norm) 9 else 4;
+    if (start_idx + last_rel >= n_nodes) return false;
+
+    const softmax = cgraph.graph.nodes[start_idx + 0];
+    const reshape0 = cgraph.graph.nodes[start_idx + 1];
+    const argsort = cgraph.graph.nodes[start_idx + 2];
+    const view = cgraph.graph.nodes[start_idx + 3];
+    const get_rows = cgraph.graph.nodes[start_idx + 4];
+
+    if (softmax.op != .SOFT_MAX or reshape0.op != .RESHAPE or argsort.op != .ARGSORT or view.op != .VIEW or get_rows.op != .GET_ROWS) {
+        return false;
+    }
+    if (reshape0.src[0] != softmax or argsort.src[0] != softmax or view.src[0] != argsort or get_rows.src[0] != reshape0 or get_rows.src[1] != view) {
+        return false;
+    }
+    if (tensorUserCount(counts, softmax) != 2 or
+        tensorUserCount(counts, reshape0) != 1 or
+        tensorUserCount(counts, argsort) != 1)
+    {
+        return false;
+    }
+
+    if (with_norm) {
+        const reshape1 = cgraph.graph.nodes[start_idx + 5];
+        const sum_rows = cgraph.graph.nodes[start_idx + 6];
+        const clamp = cgraph.graph.nodes[start_idx + 7];
+        const div = cgraph.graph.nodes[start_idx + 8];
+        const reshape2 = cgraph.graph.nodes[start_idx + 9];
+
+        if (reshape1.op != .RESHAPE or sum_rows.op != .SUM_ROWS or clamp.op != .CLAMP or div.op != .DIV or reshape2.op != .RESHAPE) {
+            return false;
+        }
+        if (reshape1.src[0] != get_rows or sum_rows.src[0] != reshape1 or clamp.src[0] != sum_rows or div.src[0] != reshape1 or div.src[1] != clamp or reshape2.src[0] != div) {
+            return false;
+        }
+        if (tensorUserCount(counts, get_rows) != 1 or
+            tensorUserCount(counts, reshape1) != 2 or
+            tensorUserCount(counts, sum_rows) != 1 or
+            tensorUserCount(counts, clamp) != 1 or
+            tensorUserCount(counts, div) != 1)
+        {
+            return false;
+        }
+
+        return canFuseTopkMoeCommon(dev, softmax, reshape2, view);
+    }
+
+    return canFuseTopkMoeCommon(dev, softmax, get_rows, view);
+}
+
+fn canFuseTopkMoeLateSoftmax(
+    dev: *const device_mod.VkDevice,
+    cgraph: *const ggml_root.ggml_cgraph,
+    start_idx: usize,
+    n_nodes: usize,
+    counts: *const TensorUseCountMap,
+) bool {
+    if (start_idx + 5 >= n_nodes) return false;
+
+    const argsort = cgraph.graph.nodes[start_idx + 0];
+    const view = cgraph.graph.nodes[start_idx + 1];
+    const get_rows = cgraph.graph.nodes[start_idx + 2];
+    const reshape0 = cgraph.graph.nodes[start_idx + 3];
+    const softmax = cgraph.graph.nodes[start_idx + 4];
+    const reshape1 = cgraph.graph.nodes[start_idx + 5];
+
+    if (argsort.op != .ARGSORT or view.op != .VIEW or get_rows.op != .GET_ROWS or reshape0.op != .RESHAPE or softmax.op != .SOFT_MAX or reshape1.op != .RESHAPE) {
+        return false;
+    }
+    if (view.src[0] != argsort or get_rows.src[1] != view or reshape0.src[0] != get_rows or softmax.src[0] != reshape0 or reshape1.src[0] != softmax) {
+        return false;
+    }
+    if (tensorUserCount(counts, argsort) != 1 or
+        tensorUserCount(counts, get_rows) != 1 or
+        tensorUserCount(counts, reshape0) != 1 or
+        tensorUserCount(counts, softmax) != 1)
+    {
+        return false;
+    }
+
+    const logits = argsort.src[0] orelse return false;
+    if (!isContiguousTensor(logits)) return false;
+
+    return canFuseTopkMoeCommon(dev, softmax, reshape1, view);
+}
+
+fn detectTopkMoeAdditionalFusedOps(
+    dev: *const device_mod.VkDevice,
+    cgraph: *const ggml_root.ggml_cgraph,
+    start_idx: usize,
+    n_nodes: usize,
+    counts: *const TensorUseCountMap,
+) i32 {
+    const node = cgraph.graph.nodes[start_idx];
+    return switch (node.op) {
+        .SOFT_MAX => blk: {
+            if (canFuseTopkMoeEarlySoftmax(dev, cgraph, start_idx, n_nodes, true, counts)) break :blk 9;
+            if (canFuseTopkMoeEarlySoftmax(dev, cgraph, start_idx, n_nodes, false, counts)) break :blk 4;
+            break :blk 0;
+        },
+        .ARGSORT => if (canFuseTopkMoeLateSoftmax(dev, cgraph, start_idx, n_nodes, counts)) 5 else 0,
+        else => 0,
+    };
+}
+
+fn fusedWriteMaskForAdditionalOps(additional_ops: i32) u32 {
+    if (additional_ops < 0) return 0;
+
+    var mask: u32 = @as(u32, 1) << @as(u5, @intCast(additional_ops));
+    if (compute_ops.numAdditionalOpsToTopkMoeMode(@intCast(additional_ops))) |mode| {
+        switch (mode) {
+            .early_softmax_norm, .early_softmax => mask |= @as(u32, 1) << 3,
+            .late_softmax => mask |= @as(u32, 1) << 1,
+            .count => {},
+        }
+    }
+    return mask;
+}
+
 // ============================================================================
 // Backend Initialization
 // ============================================================================
@@ -212,6 +1039,10 @@ pub fn backendVkInit(allocator: std.mem.Allocator, dev_num: usize) BackendError!
         .device_idx = dev_num,
     };
     errdefer backendVkFree(allocator, ctx);
+
+    const graph_scratch = allocator.create(GraphScratch) catch return BackendError.OutOfMemory;
+    graph_scratch.* = GraphScratch.init(allocator);
+    ctx.graph_scratch = graph_scratch;
 
     // Set backend name
     var name_buf: [64]u8 = undefined;
@@ -258,6 +1089,7 @@ pub fn backendVkInit(allocator: std.mem.Allocator, dev_num: usize) BackendError!
     if (ctx.device) |d| {
         if (d.vkd) |vkd| {
             ctx.fence = vkd.createFence(d.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch return BackendError.VulkanError;
+            ctx.almost_ready_fence = vkd.createFence(d.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch return BackendError.VulkanError;
             ctx.fence_pending = false;
         }
     }
@@ -360,6 +1192,11 @@ fn selfTestMulMatVecQ4_0(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
     // This probe can optionally disable integer dot product if it finds a mismatch.
     // We still run it even when integer dot product is disabled to catch broader issues.
 
+    // Arena for all temporary host allocations in this self-test.
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
     const ggml_mod = @import("../../ggml.zig");
 
     const ggml_ctx = ggml_mod.ggml_init(allocator, .{ .mem_size = 8 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return true;
@@ -394,12 +1231,9 @@ fn selfTestMulMatVecQ4_0(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
     const row_bytes: usize = ggml_mod.ggml_type.row_size(.Q4_0, @intCast(K));
     if (row_bytes != 144) return true; // unexpected layout; skip probe
 
-    const host_w = allocator.alloc(u8, row_bytes * M) catch return true;
-    defer allocator.free(host_w);
-    const host_w_f32 = allocator.alloc(f32, K * M) catch return true;
-    defer allocator.free(host_w_f32);
-    const host_x = allocator.alloc(f32, K) catch return true;
-    defer allocator.free(host_x);
+    const host_w = aa.alloc(u8, row_bytes * M) catch return true;
+    const host_w_f32 = aa.alloc(f32, K * M) catch return true;
+    const host_x = aa.alloc(f32, K) catch return true;
 
     for (0..K) |k| {
         host_x[k] = @as(f32, @floatFromInt(k)) * 0.001;
@@ -449,8 +1283,8 @@ fn selfTestMulMatVecQ4_0(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
     _ = buf_ctx.allocateForTensor(y_f) catch return true;
     _ = buf_ctx.allocateForTensor(y_sum) catch return true;
 
-    var cgraph = ggml_mod.ggml_cgraph.init(allocator, 32) catch return true;
-    defer cgraph.deinit(allocator);
+    var cgraph = ggml_mod.ggml_cgraph.init(aa, 32) catch return true;
+    defer cgraph.deinit(aa);
     cgraph.build_forward_expand(y_sum) catch return true;
 
     backendGraphCompute(ctx, @ptrCast(&cgraph)) catch {
@@ -458,10 +1292,8 @@ fn selfTestMulMatVecQ4_0(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
         return true;
     };
 
-    const got_q = readTensorF32AllocAny(allocator, y_q, buf_ctx) catch return true;
-    defer allocator.free(got_q);
-    const got_f = readTensorF32AllocAny(allocator, y_f, buf_ctx) catch return true;
-    defer allocator.free(got_f);
+    const got_q = readTensorF32AllocAny(aa, y_q, buf_ctx) catch return true;
+    const got_f = readTensorF32AllocAny(aa, y_f, buf_ctx) catch return true;
 
     var max_abs_q: f32 = 0;
     var max_abs_f: f32 = 0;
@@ -531,6 +1363,11 @@ fn selfTestMulMatVecQ6_K(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
     };
     const buf_ctx = buffer_context.getGlobalContext() orelse return true;
 
+    // Arena for all temporary host allocations in this self-test.
+    var arena_q6 = std.heap.ArenaAllocator.init(allocator);
+    defer arena_q6.deinit();
+    const aa = arena_q6.allocator();
+
     const ggml_mod = @import("../../ggml.zig");
 
     const ggml_ctx = ggml_mod.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return true;
@@ -550,10 +1387,8 @@ fn selfTestMulMatVecQ6_K(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
     const row_bytes: usize = ggml_mod.ggml_type.row_size(.Q6_K, @intCast(K));
     if (row_bytes != 210) return true; // unexpected layout; skip probe
 
-    const host_w = allocator.alloc(u8, row_bytes * M) catch return true;
-    defer allocator.free(host_w);
-    const host_x = allocator.alloc(f32, K) catch return true;
-    defer allocator.free(host_x);
+    const host_w = aa.alloc(u8, row_bytes * M) catch return true;
+    const host_x = aa.alloc(f32, K) catch return true;
 
     for (0..K) |k| {
         host_x[k] = @as(f32, @floatFromInt(k)) * 0.001;
@@ -607,8 +1442,8 @@ fn selfTestMulMatVecQ6_K(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
     _ = buf_ctx.allocateAndUpload(x) catch return true;
     _ = buf_ctx.allocateForTensor(y) catch return true;
 
-    var cgraph = ggml_mod.ggml_cgraph.init(allocator, 32) catch return true;
-    defer cgraph.deinit(allocator);
+    var cgraph = ggml_mod.ggml_cgraph.init(aa, 32) catch return true;
+    defer cgraph.deinit(aa);
     cgraph.build_forward_expand(y) catch return true;
 
     backendGraphCompute(ctx, @ptrCast(&cgraph)) catch {
@@ -616,8 +1451,7 @@ fn selfTestMulMatVecQ6_K(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
         return false;
     };
 
-    const got = readTensorF32AllocAny(allocator, y, buf_ctx) catch return true;
-    defer allocator.free(got);
+    const got = readTensorF32AllocAny(aa, y, buf_ctx) catch return true;
 
     var max_abs: f32 = 0;
     for (0..M) |m| {
@@ -654,6 +1488,11 @@ fn selfTestRmsNormF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
     };
     const buf_ctx = buffer_context.getGlobalContext() orelse return true;
 
+    // Arena for all temporary host allocations in this self-test.
+    var arena_rms = std.heap.ArenaAllocator.init(allocator);
+    defer arena_rms.deinit();
+    const aa = arena_rms.allocator();
+
     const ggml_mod = @import("../../ggml.zig");
 
     const ggml_ctx = ggml_mod.ggml_init(allocator, .{ .mem_size = 2 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return true;
@@ -668,8 +1507,7 @@ fn selfTestRmsNormF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
     defer buf_ctx.freeTensorBuffer(y);
     defer buf_ctx.freeTensorBuffer(x);
 
-    const host_x = allocator.alloc(f32, N) catch return true;
-    defer allocator.free(host_x);
+    const host_x = aa.alloc(f32, N) catch return true;
     for (0..N) |i| {
         host_x[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 128)) * 0.01;
     }
@@ -678,8 +1516,8 @@ fn selfTestRmsNormF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
     _ = buf_ctx.allocateAndUpload(x) catch return true;
     _ = buf_ctx.allocateForTensor(y) catch return true;
 
-    var cgraph = ggml_mod.ggml_cgraph.init(allocator, 32) catch return true;
-    defer cgraph.deinit(allocator);
+    var cgraph = ggml_mod.ggml_cgraph.init(aa, 32) catch return true;
+    defer cgraph.deinit(aa);
     cgraph.build_forward_expand(y) catch return true;
 
     backendGraphCompute(ctx, @ptrCast(&cgraph)) catch {
@@ -687,8 +1525,7 @@ fn selfTestRmsNormF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
         return false;
     };
 
-    const got = readTensorF32AllocAny(allocator, y, buf_ctx) catch return false;
-    defer allocator.free(got);
+    const got = readTensorF32AllocAny(aa, y, buf_ctx) catch return false;
 
     var mean_sq: f32 = 0;
     for (host_x) |v| mean_sq += v * v;
@@ -726,6 +1563,11 @@ fn selfTestSoftmaxF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
     };
     const buf_ctx = buffer_context.getGlobalContext() orelse return true;
 
+    // Arena for all temporary host allocations in this self-test.
+    var arena_sm = std.heap.ArenaAllocator.init(allocator);
+    defer arena_sm.deinit();
+    const aa = arena_sm.allocator();
+
     const ggml_mod = @import("../../ggml.zig");
 
     const ggml_ctx = ggml_mod.ggml_init(allocator, .{ .mem_size = 2 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return true;
@@ -739,8 +1581,7 @@ fn selfTestSoftmaxF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
     defer buf_ctx.freeTensorBuffer(y);
     defer buf_ctx.freeTensorBuffer(x);
 
-    const host_x = allocator.alloc(f32, N) catch return true;
-    defer allocator.free(host_x);
+    const host_x = aa.alloc(f32, N) catch return true;
     for (0..N) |i| {
         // A shaped pattern with both positive and negative values.
         host_x[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 64)) * 0.07;
@@ -750,8 +1591,8 @@ fn selfTestSoftmaxF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
     _ = buf_ctx.allocateAndUpload(x) catch return true;
     _ = buf_ctx.allocateForTensor(y) catch return true;
 
-    var cgraph = ggml_mod.ggml_cgraph.init(allocator, 32) catch return true;
-    defer cgraph.deinit(allocator);
+    var cgraph = ggml_mod.ggml_cgraph.init(aa, 32) catch return true;
+    defer cgraph.deinit(aa);
     cgraph.build_forward_expand(y) catch return true;
 
     backendGraphCompute(ctx, @ptrCast(&cgraph)) catch {
@@ -759,8 +1600,7 @@ fn selfTestSoftmaxF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
         return false;
     };
 
-    const got = readTensorF32AllocAny(allocator, y, buf_ctx) catch return false;
-    defer allocator.free(got);
+    const got = readTensorF32AllocAny(aa, y, buf_ctx) catch return false;
 
     // CPU reference softmax.
     var max_v: f32 = host_x[0];
@@ -769,8 +1609,7 @@ fn selfTestSoftmaxF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
     }
 
     var sum: f32 = 0;
-    var ref = allocator.alloc(f32, N) catch return false;
-    defer allocator.free(ref);
+    const ref = aa.alloc(f32, N) catch return false;
     for (0..N) |i| {
         const e = @exp(host_x[i] - max_v);
         ref[i] = e;
@@ -807,8 +1646,7 @@ fn selfTestSoftmaxF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
         return false;
     };
 
-    const got_edge = readTensorF32AllocAny(allocator, y, buf_ctx) catch return false;
-    defer allocator.free(got_edge);
+    const got_edge = readTensorF32AllocAny(aa, y, buf_ctx) catch return false;
 
     var max_abs_edge: f32 = 0;
     for (0..N) |i| {
@@ -837,6 +1675,15 @@ fn readTensorF32Alloc(
     const data_size = num_elements * @sizeOf(f32);
 
     const result = try allocator.alloc(f32, num_elements);
+    if (buf.device) |dev| {
+        const vkd = dev.vkd orelse return error.NoDeviceWrapper;
+        if (dev.compute_queue.queue != .null_handle) {
+            vkd.queueWaitIdle(dev.compute_queue.queue) catch return error.VulkanError;
+        }
+        if (!dev.single_queue and dev.transfer_queue.queue != .null_handle) {
+            vkd.queueWaitIdle(dev.transfer_queue.queue) catch return error.VulkanError;
+        }
+    }
     const mapped = buf.getMappedSlice() orelse return error.MapFailed;
     const base_off: usize = @intCast(buf_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs)));
     if (mapped.len < base_off + data_size) return error.MapFailed;
@@ -862,6 +1709,15 @@ fn readTensorF32AllocAny(
     const base_off: u64 = buf_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs));
 
     if (buf.isHostVisible()) {
+        if (buf.device) |dev| {
+            const vkd = dev.vkd orelse return error.NoDeviceWrapper;
+            if (dev.compute_queue.queue != .null_handle) {
+                vkd.queueWaitIdle(dev.compute_queue.queue) catch return error.VulkanError;
+            }
+            if (!dev.single_queue and dev.transfer_queue.queue != .null_handle) {
+                vkd.queueWaitIdle(dev.transfer_queue.queue) catch return error.VulkanError;
+            }
+        }
         const mapped = buf.getMappedSlice() orelse return error.MapFailed;
         const base_off_usize: usize = @intCast(base_off);
         if (mapped.len < base_off_usize + data_size) return error.MapFailed;
@@ -898,10 +1754,27 @@ pub fn backendVkFree(allocator: std.mem.Allocator, ctx: *VkBackendContext) void 
         ctx.fence_pending = false;
     }
 
+    if (ctx.almost_ready_fence != .null_handle) {
+        if (ctx.device) |dev| {
+            if (dev.vkd) |vkd| {
+                if (dev.device != .null_handle) {
+                    vkd.destroyFence(dev.device, ctx.almost_ready_fence, null);
+                }
+            }
+        }
+        ctx.almost_ready_fence = .null_handle;
+    }
+
     // Cleanup compute context
     if (ctx.compute_ctx) |cc| {
         cc.deinit();
         allocator.destroy(cc);
+    }
+
+    if (ctx.graph_scratch) |scratch| {
+        scratch.deinit();
+        allocator.destroy(scratch);
+        ctx.graph_scratch = null;
     }
 
     // Cleanup device reference (device is cached globally, not owned by backend)
@@ -1518,6 +2391,266 @@ var registry_mutex: std.Io.Mutex = .init;
 var multi_device_log_mutex: std.Io.Mutex = .init;
 var multi_device_logged: bool = false;
 
+fn isEmptyGraphNode(node: *const ggml_root.ggml_tensor_struct) bool {
+    return node.op == .NONE or node.op == .RESHAPE or node.op == .TRANSPOSE or node.op == .VIEW or node.op == .PERMUTE;
+}
+
+fn viewBaseTensor(node: *const ggml_root.ggml_tensor_struct) *const ggml_root.ggml_tensor_struct {
+    return if (node.view_src) |view_src| view_src else node;
+}
+
+fn isSrcOfNode(dst: *const ggml_root.ggml_tensor_struct, src: *const ggml_root.ggml_tensor_struct) bool {
+    for (dst.src) |maybe_src| {
+        if (maybe_src == src) return true;
+    }
+
+    return viewBaseTensor(dst) == viewBaseTensor(src);
+}
+
+fn matchesPatternAt(
+    cgraph: *const ggml_root.ggml_cgraph,
+    used: []const bool,
+    start_idx: usize,
+    pattern: []const ggml_root.ggml_op,
+) bool {
+    const n_nodes: usize = @as(usize, @intCast(cgraph.graph.n_nodes));
+    if (start_idx + pattern.len > n_nodes) return false;
+
+    var j: usize = 0;
+    while (j < pattern.len) : (j += 1) {
+        if (used[start_idx + j]) return false;
+        if (cgraph.graph.nodes[start_idx + j].op != pattern[j]) return false;
+    }
+
+    return true;
+}
+
+fn optimizeGraphOrder(
+    scratch: *GraphScratch,
+    dev: *const device_mod.VkDevice,
+    cgraph: *ggml_root.ggml_cgraph,
+) !void {
+    if (dev.disable_graph_optimize) return;
+
+    const n_nodes: usize = @as(usize, @intCast(cgraph.graph.n_nodes));
+    if (n_nodes <= 1) return;
+
+    const Tensor = ggml_root.ggml_tensor_struct;
+    const topk_moe_early_softmax_norm = [_]ggml_root.ggml_op{ .SOFT_MAX, .RESHAPE, .ARGSORT, .VIEW, .GET_ROWS, .RESHAPE, .SUM_ROWS, .CLAMP, .DIV, .RESHAPE };
+    const topk_moe_early_softmax = [_]ggml_root.ggml_op{ .SOFT_MAX, .RESHAPE, .ARGSORT, .VIEW, .GET_ROWS };
+    const topk_moe_late_softmax = [_]ggml_root.ggml_op{ .ARGSORT, .VIEW, .GET_ROWS, .RESHAPE, .SOFT_MAX, .RESHAPE };
+    const num_to_check: usize = 20;
+
+    try scratch.prepareOrder(n_nodes);
+    const new_order = scratch.new_order.items;
+    const used = scratch.used.items;
+    const scheduled_nodes = &scratch.scheduled_nodes;
+
+    var out_len: usize = 0;
+    var first_unused: usize = 0;
+
+    while (first_unused < n_nodes) {
+        scratch.resetCurrentSet();
+        const current_set = &scratch.current_set;
+
+        const keepPattern = struct {
+            fn call(
+                cgraph_: *const ggml_root.ggml_cgraph,
+                pattern: []const ggml_root.ggml_op,
+                used_: []bool,
+                new_order_: []*Tensor,
+                out_len_: *usize,
+                first_unused_: *usize,
+                scheduled_nodes_: *ScheduledNodeMap,
+            ) !bool {
+                if (!matchesPatternAt(cgraph_, used_, first_unused_.*, pattern)) return false;
+
+                var j: usize = 0;
+                while (j < pattern.len) : (j += 1) {
+                    const idx = first_unused_.* + j;
+                    const node = cgraph_.graph.nodes[idx];
+                    new_order_[out_len_.*] = node;
+                    out_len_.* += 1;
+                    used_[idx] = true;
+                    try scheduled_nodes_.put(node, {});
+                }
+
+                while (first_unused_.* < used_.len and used_[first_unused_.*]) {
+                    first_unused_.* += 1;
+                }
+
+                return true;
+            }
+        }.call;
+
+        if (try keepPattern(cgraph, &topk_moe_early_softmax_norm, used, new_order, &out_len, &first_unused, scheduled_nodes)) continue;
+        if (try keepPattern(cgraph, &topk_moe_early_softmax, used, new_order, &out_len, &first_unused, scheduled_nodes)) continue;
+        if (try keepPattern(cgraph, &topk_moe_late_softmax, used, new_order, &out_len, &first_unused, scheduled_nodes)) continue;
+
+        try scratch.appendCurrentSet(first_unused);
+
+        var j: usize = first_unused + 1;
+        while (j < @min(first_unused + num_to_check, n_nodes)) : (j += 1) {
+            if (used[j]) continue;
+            if (isEmptyGraphNode(cgraph.graph.nodes[j])) continue;
+            if (matchesPatternAt(cgraph, used, j, &topk_moe_early_softmax_norm) or
+                matchesPatternAt(cgraph, used, j, &topk_moe_early_softmax) or
+                matchesPatternAt(cgraph, used, j, &topk_moe_late_softmax))
+            {
+                continue;
+            }
+
+            var ok = true;
+            var c: usize = first_unused;
+            while (c < j) : (c += 1) {
+                const c_in_current_set = scratch.currentSetContains(c);
+                const current_last = current_set.items[current_set.items.len - 1];
+
+                const allowed_fusion_dependency =
+                    j == c + 1 and c == current_last and ((cgraph.graph.nodes[c].op == .RMS_NORM and cgraph.graph.nodes[j].op == .MUL) or
+                        (cgraph.graph.nodes[c].op == .MUL_MAT and cgraph.graph.nodes[j].op == .ADD) or
+                        (cgraph.graph.nodes[c].op == .MUL_MAT_ID and cgraph.graph.nodes[j].op == .ADD_ID) or
+                        (cgraph.graph.nodes[c].op == .MUL_MAT_ID and cgraph.graph.nodes[j].op == .MUL));
+
+                if (!used[c] and isSrcOfNode(cgraph.graph.nodes[j], cgraph.graph.nodes[c]) and !c_in_current_set and !allowed_fusion_dependency) {
+                    ok = false;
+                    break;
+                }
+            }
+
+            if (!ok) continue;
+
+            try scratch.appendCurrentSet(j);
+
+            var rope_idx = j;
+            if (j > 0 and
+                cgraph.graph.nodes[j].op == .MUL and
+                cgraph.graph.nodes[j - 1].op == .RMS_NORM)
+            {
+                var k: usize = j + 1;
+                while (k < @min(j + 15, n_nodes)) : (k += 1) {
+                    const rope = cgraph.graph.nodes[k];
+                    if (rope.op == .ROPE and
+                        rope.src[0] == cgraph.graph.nodes[j] and
+                        (rope.src[1] == null or rope.src[1].?.op == .NONE) and
+                        (rope.src[2] == null or rope.src[2].?.op == .NONE))
+                    {
+                        rope_idx = k;
+                        try scratch.appendCurrentSet(rope_idx);
+                        used[rope_idx] = true;
+                        break;
+                    }
+                }
+            }
+
+            if (cgraph.graph.nodes[rope_idx].op == .ROPE) {
+                var view_idx: ?usize = null;
+                var set_rows_idx: ?usize = null;
+
+                var k: usize = rope_idx + 1;
+                while (k < @min(rope_idx + 10, n_nodes)) : (k += 1) {
+                    const node = cgraph.graph.nodes[k];
+                    if (view_idx == null and node.op == .VIEW and node.src[0] == cgraph.graph.nodes[rope_idx]) {
+                        view_idx = k;
+                        continue;
+                    }
+                    if (view_idx != null and set_rows_idx == null and node.op == .SET_ROWS and node.src[0] == cgraph.graph.nodes[view_idx.?]) {
+                        set_rows_idx = k;
+                        break;
+                    }
+                }
+
+                if (view_idx) |view_i| {
+                    if (set_rows_idx) |set_rows_i| {
+                        try scratch.appendCurrentSet(view_i);
+                        try scratch.appendCurrentSet(set_rows_i);
+                        used[view_i] = true;
+                        used[set_rows_i] = true;
+                    }
+                }
+            }
+
+            if (j > 0 and
+                cgraph.graph.nodes[j].op == .ADD_ID and
+                cgraph.graph.nodes[j - 1].op == .MUL_MAT_ID)
+            {
+                var k: usize = j + 1;
+                while (k < @min(j + 15, n_nodes)) : (k += 1) {
+                    const node = cgraph.graph.nodes[k];
+                    const src1_ready = if (node.src[1]) |src1|
+                        src1.op == .NONE or scheduled_nodes.contains(src1)
+                    else
+                        false;
+
+                    if (node.op == .MUL and node.src[0] == cgraph.graph.nodes[j] and src1_ready) {
+                        try scratch.appendCurrentSet(k);
+                        used[k] = true;
+                        break;
+                    }
+                }
+            }
+
+            if (j > 0 and
+                cgraph.graph.nodes[j].op == .ADD and
+                cgraph.graph.nodes[j - 1].op == .MUL_MAT)
+            {
+                var k: usize = j + 1;
+                while (k < @min(j + 15, n_nodes)) : (k += 1) {
+                    const node = cgraph.graph.nodes[k];
+                    const src1_ready = if (node.src[1]) |src1|
+                        src1.op == .NONE or scheduled_nodes.contains(src1)
+                    else
+                        false;
+
+                    if (node.op == .ADD and node.src[0] == cgraph.graph.nodes[j] and src1_ready) {
+                        try scratch.appendCurrentSet(k);
+                        used[k] = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const last_idx = current_set.items[current_set.items.len - 1];
+        if (cgraph.graph.nodes[last_idx].op != .ADD) {
+            var j_view: usize = first_unused + 1;
+            while (j_view < @min(first_unused + num_to_check, n_nodes)) : (j_view += 1) {
+                if (used[j_view]) continue;
+                if (!isEmptyGraphNode(cgraph.graph.nodes[j_view])) continue;
+
+                var ok = true;
+                var c: usize = first_unused;
+                while (c < j_view) : (c += 1) {
+                    const c_in_current_set = scratch.currentSetContains(c);
+                    if (!used[c] and isSrcOfNode(cgraph.graph.nodes[j_view], cgraph.graph.nodes[c]) and !c_in_current_set) {
+                        ok = false;
+                        break;
+                    }
+                }
+
+                if (ok) {
+                    try scratch.appendCurrentSet(j_view);
+                }
+            }
+        }
+
+        for (current_set.items) |idx| {
+            const node = cgraph.graph.nodes[idx];
+            new_order[out_len] = node;
+            out_len += 1;
+            used[idx] = true;
+            try scheduled_nodes.put(node, {});
+        }
+
+        while (first_unused < n_nodes and used[first_unused]) {
+            first_unused += 1;
+        }
+    }
+
+    if (out_len != n_nodes) return;
+    @memcpy(cgraph.graph.nodes[0..n_nodes], new_order[0..n_nodes]);
+}
+
 /// Get or create the global Vulkan backend registry
 /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_reg` (line 14255)
 pub fn getRegistry(allocator: std.mem.Allocator) !*BackendRegistry {
@@ -1565,14 +2698,47 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
     const sync_per_submit = env.getBoolValue("GGML_VK_SYNC_PER_SUBMIT", false);
     const sync_log = env.getBoolValue("GGML_VK_SYNC_LOG", false);
     const fence_wait_timeout_ns: u64 = env.getU64("GGML_VK_FENCE_WAIT_TIMEOUT_MS", 10_000) * 1_000_000;
+    // This backend synchronizes before returning, so the old almost-ready split
+    // adds another submit/fence without overlapping caller work. Keep it opt-in
+    // for experiments, but disable it by default on the synchronous path.
+    const enable_almost_ready_split = env.getBoolValue(env.Vars.ENABLE_ALMOST_READY_SPLIT, false);
+    // Vendor uses fence-backed submits only for debug/per-submit sync or the special
+    // almost-ready overlap point. Normal mid-graph submits stay unfenced to avoid
+    // stalling CPU command generation on fence reuse.
     const submit_with_fence = sync_per_submit or env.getBoolValue("GGML_VK_SUBMIT_WITH_FENCE", false);
 
+    ctx.trace_graph_perf = env.getString(env.Vars.TRACE_GRAPH_PERF) != null;
+    ctx.trace_matmul_id_stats = env.getString(env.Vars.TRACE_MATMUL_ID_STATS) != null;
+    ctx.trace_matvec_scratch_stats = env.getString(env.Vars.TRACE_MATVEC_SCRATCH_STATS) != null;
+    ctx.trace_get_rows_scratch_stats = env.getString(env.Vars.TRACE_GET_ROWS_SCRATCH_STATS) != null;
+    ctx.trace_repeat_scratch_stats = env.getString(env.Vars.TRACE_REPEAT_SCRATCH_STATS) != null;
     if (ctx.compute_ctx) |compute_ctx| {
         compute_ctx.trace_ops = trace_ops;
+        compute_ctx.trace_perf = ctx.trace_graph_perf;
     }
+    ctx.graph_perf_stats = .{};
+    matmul_ops.resetMulMatIdRouteStats();
+    matmul_ops.resetMatVecScratchStats();
+    row_ops.resetGetRowsScratchStats();
+    tensor_ops.resetRepeatScratchStats();
+    const total_timer = startPerfTimer(ctx.trace_graph_perf or ctx.trace_matmul_id_stats or ctx.trace_matvec_scratch_stats or ctx.trace_get_rows_scratch_stats or ctx.trace_repeat_scratch_stats);
 
     // Cast opaque pointer to ggml_cgraph
     const cgraph: *ggml_mod.ggml_cgraph = @ptrCast(@alignCast(cgraph_ptr));
+    const dev = ctx.device orelse return BackendError.NotInitialized;
+    const graph_scratch = ctx.graph_scratch orelse return BackendError.NotInitialized;
+    const enable_graph_optimize = env.getBoolValue(env.Vars.ENABLE_GRAPH_OPTIMIZE, false) and !dev.disable_graph_optimize;
+    const enable_additional_fusion = env.getBoolValue(env.Vars.ENABLE_FUSION, false) and !dev.disable_fusion;
+
+    if (enable_graph_optimize) {
+        const optimize_timer = startPerfTimer(ctx.trace_graph_perf);
+        optimizeGraphOrder(graph_scratch, dev, cgraph) catch return BackendError.OutOfMemory;
+        if (ctx.trace_graph_perf) {
+            if (optimize_timer) |t| {
+                ctx.graph_perf_stats.optimize_graph_ns += t.read();
+            }
+        }
+    }
 
     // Detect whether the graph's tensors are distributed across multiple Vulkan devices.
     // If so, use a conservative multi-device scheduler that migrates cross-device inputs.
@@ -1623,11 +2789,14 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
                     .{ctx.device_idx},
                 );
             }
-            return backendGraphComputeMultiDevice(ctx, cgraph);
+            try backendGraphComputeMultiDevice(ctx, cgraph);
+            if (total_timer) |t| {
+                logGraphTraceSummary(ctx, t.read(), n_nodes_probe, true, 0, .{}, .{});
+            }
+            return;
         }
     }
 
-    const dev = ctx.device orelse return BackendError.NotInitialized;
     const vkd = dev.vkd orelse return BackendError.NotInitialized;
     const compute_ctx = ctx.compute_ctx orelse return BackendError.NotInitialized;
     const vkctx = compute_ctx.compute_ctx orelse return BackendError.NotInitialized;
@@ -1641,14 +2810,6 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
     if (buffer_context.getGlobalContext()) |buf_ctx| {
         buf_ctx.flushDeferredZeros() catch return BackendError.SyncFailed;
     }
-
-    // CRITICAL: Full device sync to ensure all prior operations are complete.
-    // On Intel iGPU (Mesa), cross-queue visibility requires explicit device-wide sync.
-    // This is heavy but ensures correctness - can be optimized later with semaphores.
-    if (env.getString("GGML_TRACE_BARRIER") != null) {
-        std.debug.print("[SYNC] deviceWaitIdle at start of graph compute\n", .{});
-    }
-    vkd.deviceWaitIdle(dev.device) catch return BackendError.SyncFailed;
 
     // Reset descriptor allocator usage for this graph.
     if (dev.descriptor_pool_initialized) {
@@ -1687,18 +2848,23 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
     // Initialize graph compute context if needed
     compute_ctx.reset(@as(usize, @intCast(cgraph.graph.n_nodes))) catch return BackendError.OutOfMemory;
 
-    // Node batching for submission (vendor uses 100 nodes or based on matmul bytes)
-    // Debug aid: allow reducing batch size without forcing per-node synchronization.
+    // Even on the synchronous backend, mid-graph submits let GPU execution overlap
+    // with CPU command recording. Keep the vendor-like split heuristics as the
+    // default path and use env overrides only for targeted debugging.
     const nodes_per_submit: usize = if (sync_per_submit)
         1
     else
         @max(@as(usize, 1), env.getUsizeValue("GGML_VK_NODES_PER_SUBMIT", 100));
     var submitted_nodes: usize = 0;
+    var submit_count: u32 = 0;
+    var mul_mat_bytes: u64 = 0;
+    var total_mul_mat_bytes: u64 = 0;
+    var mul_mat_bytes_per_submit: u64 = @min(@as(u64, 100 * 1000 * 1000), ctx.last_total_mul_mat_bytes / 40);
     var has_work: bool = false;
     var i: usize = 0;
 
-    // Minimal fusion detection (currently only multi-add).
-    // Ported intent from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: fusion scanning before dispatch.
+    // Minimal fusion detection for the decode-side fused paths that currently have
+    // working fused dispatch support.
     const Tensor = ggml_mod.ggml_tensor_struct;
 
     // We have fused multi-add variants for 2..8 chained ADD nodes.
@@ -1706,35 +2872,24 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
     // so the maximum supported value here is 7 (8 ADD nodes total).
     const max_additional_fused_ops: i32 = 7;
 
+    const n_nodes: usize = @as(usize, @intCast(cgraph.graph.n_nodes));
+    const src_use_count = graph_scratch.prepareUseCounts();
+    buildTensorUseCountMap(src_use_count, cgraph, n_nodes) catch return BackendError.OutOfMemory;
+
     const sameTensorLayout = struct {
         fn call(a: *const Tensor, b: *const Tensor) bool {
-            if (a.type_ != b.type_) return false;
-            if (!std.mem.eql(i64, a.dims[0..], b.dims[0..])) return false;
-            if (!std.mem.eql(usize, a.strides[0..], b.strides[0..])) return false;
-            return true;
+            return sameTensorLayoutTensor(a, b);
         }
     }.call;
 
-    const tensorIsUsedByOtherNode = struct {
-        fn call(cgraph_: *const ggml_mod.ggml_cgraph, needle: *const Tensor, only_user_idx: usize, n_nodes_: usize) bool {
-            var j: usize = 0;
-            while (j < n_nodes_) : (j += 1) {
-                if (j == only_user_idx) continue;
-                const t = cgraph_.graph.nodes[j];
-                // Ignore nodes that aren't part of compute.
-                if (t.op == .NONE or t.op == .VIEW or t.op == .RESHAPE) continue;
-                for (t.src) |maybe_src| {
-                    if (maybe_src) |src_t| {
-                        if (src_t == needle) return true;
-                    }
-                }
-            }
-            return false;
+    const tensorHasOtherUsers = struct {
+        fn call(counts: *const TensorUseCountMap, needle: *const Tensor) bool {
+            return tensorUserCount(counts, needle) > 1;
         }
     }.call;
 
     const detectMultiAdd = struct {
-        fn call(cgraph_: *const ggml_mod.ggml_cgraph, start_idx: usize, n_nodes_: usize) i32 {
+        fn call(cgraph_: *const ggml_mod.ggml_cgraph, start_idx: usize, n_nodes_: usize, counts: *const TensorUseCountMap) i32 {
             const first = cgraph_.graph.nodes[start_idx];
             if (first.op != .ADD) return 0;
             if (first.buffer == null) return 0;
@@ -1757,7 +2912,7 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
                 if (next_src0 != prev) break;
 
                 // Ensure the intermediate result isn't used elsewhere.
-                if (tensorIsUsedByOtherNode(cgraph_, prev, next_idx, n_nodes_)) break;
+                if (tensorHasOtherUsers(counts, prev)) break;
 
                 // Require compatible layouts between consecutive ADD results.
                 if (!sameTensorLayout(prev, next)) break;
@@ -1771,58 +2926,61 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
     }.call;
 
     const detectRmsNormMul = struct {
-        fn call(cgraph_: *const ggml_mod.ggml_cgraph, start_idx: usize, n_nodes_: usize) i32 {
-            if (start_idx + 1 >= n_nodes_) return 0;
+        fn call(cgraph_: *const ggml_mod.ggml_cgraph, start_idx: usize, n_nodes_: usize, counts: *const TensorUseCountMap) i32 {
+            if (!canFuseRmsNormMulBase(cgraph_, start_idx, n_nodes_)) return 0;
 
             const rms = cgraph_.graph.nodes[start_idx];
-            if (rms.op != .RMS_NORM) return 0;
-            if (rms.buffer == null) return 0;
-            const rms_src0 = rms.src[0] orelse return 0;
-            if (rms_src0.buffer == null) return 0;
-
-            const mul = cgraph_.graph.nodes[start_idx + 1];
-            if (mul.op != .MUL) return 0;
-            if (mul.buffer == null) return 0;
-            const mul_src0 = mul.src[0] orelse return 0;
-            const mul_src1 = mul.src[1] orelse return 0;
-
-            // MUL must consume the RMS_NORM output.
-            if (mul_src0 != rms and mul_src1 != rms) return 0;
-
-            // Scale tensor must exist and be backed.
-            const scale = if (mul_src0 == rms) mul_src1 else mul_src0;
-            if (scale.buffer == null) return 0;
-
-            // Ensure the RMS_NORM output isn't used elsewhere.
-            if (tensorIsUsedByOtherNode(cgraph_, rms, start_idx + 1, n_nodes_)) return 0;
-
-            // Require compatible layouts between RMS and MUL output.
-            if (!sameTensorLayout(rms, mul)) return 0;
-
-            // Also require the scale tensor matches the mul output layout.
-            if (!sameTensorLayout(scale, mul)) return 0;
+            if (tensorHasOtherUsers(counts, rms)) return 0;
 
             return 1;
         }
     }.call;
 
+    const detectRopeSetRows = struct {
+        fn call(cgraph_: *const ggml_mod.ggml_cgraph, start_idx: usize, n_nodes_: usize, counts: *const TensorUseCountMap) i32 {
+            if (!canFuseRopeSetRowsBase(cgraph_, start_idx, n_nodes_)) return 0;
+
+            const rope = cgraph_.graph.nodes[start_idx + 0];
+            const view = cgraph_.graph.nodes[start_idx + 1];
+
+            if (tensorHasOtherUsers(counts, rope)) return 0;
+            if (tensorHasOtherUsers(counts, view)) return 0;
+
+            return 2;
+        }
+    }.call;
+
     const detectAdditionalFusedOps = struct {
-        fn call(cgraph_: *const ggml_mod.ggml_cgraph, start_idx: usize, n_nodes_: usize) i32 {
+        fn call(
+            cgraph_: *const ggml_mod.ggml_cgraph,
+            start_idx: usize,
+            n_nodes_: usize,
+            dev_: *const device_mod.VkDevice,
+            counts: *const TensorUseCountMap,
+        ) i32 {
             const node = cgraph_.graph.nodes[start_idx];
             return switch (node.op) {
-                .ADD => detectMultiAdd(cgraph_, start_idx, n_nodes_),
-                .RMS_NORM => detectRmsNormMul(cgraph_, start_idx, n_nodes_),
+                .ADD => detectMultiAdd(cgraph_, start_idx, n_nodes_, counts),
+                .MUL_MAT_ID => detectMulMatIdAdditionalFusedOps(cgraph_, start_idx, n_nodes_, counts),
+                .RMS_NORM => detectRmsNormMul(cgraph_, start_idx, n_nodes_, counts),
+                .ROPE => detectRopeSetRows(cgraph_, start_idx, n_nodes_, counts),
+                .SOFT_MAX, .ARGSORT => detectTopkMoeAdditionalFusedOps(dev_, cgraph_, start_idx, n_nodes_, counts),
                 else => 0,
             };
         }
     }.call;
 
-    const n_nodes: usize = @as(usize, @intCast(cgraph.graph.n_nodes));
+    var build_ops: GraphBuildOpPerfStats = .{};
     while (i < n_nodes) : (i += 1) {
         const node_idx = i;
+        const node = cgraph.graph.nodes[node_idx];
+
+        const node_mul_mat_bytes = trackedMulMatBytes(node);
+        mul_mat_bytes += node_mul_mat_bytes;
+        total_mul_mat_bytes += node_mul_mat_bytes;
 
         if (trace_ops) {
-            const t = cgraph.graph.nodes[node_idx];
+            const t = node;
             const should_trace = sync_per_submit or trace_every <= 1 or node_idx % trace_every == 0 or node_idx + 1 == n_nodes;
             if (should_trace) {
                 // Print minimal, stable info to correlate with any subsequent DeviceLost.
@@ -1857,23 +3015,71 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
             }
         }
 
-        // Detect multi-add fusion opportunities for this node.
-        compute_ctx.num_additional_fused_ops = detectAdditionalFusedOps(cgraph, node_idx, n_nodes);
-        compute_ctx.fused_ops_write_mask = @as(u32, 1) << @as(u5, @intCast(compute_ctx.num_additional_fused_ops));
+        // Keep fused execution opt-in until the broader decode graph routes are
+        // proven on real-model workloads.
+        if (enable_additional_fusion) {
+            const fusion_detect_timer = startPerfTimer(ctx.trace_graph_perf);
+            compute_ctx.num_additional_fused_ops = detectAdditionalFusedOps(cgraph, node_idx, n_nodes, dev, src_use_count);
+            if (ctx.trace_graph_perf) {
+                if (fusion_detect_timer) |t| {
+                    ctx.graph_perf_stats.fusion_detect_ns += t.read();
+                }
+            }
+        } else {
+            compute_ctx.num_additional_fused_ops = 0;
+        }
+        compute_ctx.fused_ops_write_mask = fusedWriteMaskForAdditionalOps(compute_ctx.num_additional_fused_ops);
 
         // Check if we should submit this batch boundary
-        const is_end = (i + 1 >= n_nodes);
+        const last_fused_node_idx = node_idx + @as(usize, @intCast(@max(compute_ctx.num_additional_fused_ops, 0)));
+        const is_end = (last_fused_node_idx + 1 >= n_nodes);
+        const almost_ready = enable_almost_ready_split and (n_nodes - node_idx) < n_nodes / 5;
         const reached_batch = (submitted_nodes >= nodes_per_submit);
+        const reached_mul_mat_budget = mul_mat_bytes_per_submit != 0 and mul_mat_bytes >= mul_mat_bytes_per_submit;
+        const submit_due_to_almost_ready = almost_ready and !compute_ctx.almost_ready_fence_pending;
+        const should_submit = reached_batch or reached_mul_mat_budget or is_end or submit_due_to_almost_ready;
 
         // Build/dispatch the node
+        const build_timer = startPerfTimer(ctx.trace_graph_perf);
         const enqueued = graph.buildGraph(compute_ctx, cgraph, node_idx, cgraph.graph.nodes[0], // node_begin
             0, // node_idx_begin
             is_end, // last_node
-            false, // almost_ready
-            reached_batch or is_end) catch |err| {
+            almost_ready, should_submit) catch |err| {
             std.debug.print("Graph build failed at node {}: {}\n", .{ i, err });
             return BackendError.GraphComputeFailed;
         };
+        if (ctx.trace_graph_perf) {
+            if (build_timer) |t| {
+                const elapsed_ns = t.read();
+                ctx.graph_perf_stats.build_graph_ns += elapsed_ns;
+                switch (node.op) {
+                    .MUL_MAT => {
+                        build_ops.mul_mat_calls += 1;
+                        build_ops.mul_mat_ns += elapsed_ns;
+                    },
+                    .MUL_MAT_ID => {
+                        build_ops.mul_mat_id_calls += 1;
+                        build_ops.mul_mat_id_ns += elapsed_ns;
+                    },
+                    .GET_ROWS => {
+                        build_ops.get_rows_calls += 1;
+                        build_ops.get_rows_ns += elapsed_ns;
+                    },
+                    .ROPE => {
+                        build_ops.rope_calls += 1;
+                        build_ops.rope_ns += elapsed_ns;
+                    },
+                    .RMS_NORM => {
+                        build_ops.rms_norm_calls += 1;
+                        build_ops.rms_norm_ns += elapsed_ns;
+                    },
+                    else => {
+                        build_ops.other_calls += 1;
+                        build_ops.other_ns += elapsed_ns;
+                    },
+                }
+            }
+        }
 
         if (enqueued) {
             submitted_nodes += 1;
@@ -1884,7 +3090,7 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
             // Debug mode: submit and synchronize immediately after a single node's commands
             // are recorded, so the last printed node identifies the failing dispatch.
             context_mod.ctx_end(vkctx, vkd) catch return BackendError.VulkanError;
-            context_mod.execute_staging_inputs(vkctx);
+            executeStagingInputsWithPerf(ctx, vkctx);
             if (submit_with_fence and ctx.fence != .null_handle) {
                 if (ctx.fence_pending) {
                     _ = vkd.waitForFences(dev.device, &.{ctx.fence}, vk.Bool32.true, fence_wait_timeout_ns) catch |err| {
@@ -1894,10 +3100,14 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
                     ctx.fence_pending = false;
                 }
                 vkd.resetFences(dev.device, &.{ctx.fence}) catch return BackendError.VulkanError;
+                const submit_timer = startPerfTimer(ctx.trace_graph_perf);
                 context_mod.submit(vkctx, ctx.fence, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+                recordGraphSubmit(ctx, .fence, submit_timer);
                 ctx.fence_pending = true;
             } else {
+                const submit_timer = startPerfTimer(ctx.trace_graph_perf);
                 context_mod.submit(vkctx, .null_handle, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+                recordGraphSubmit(ctx, .unfenced, submit_timer);
             }
 
             if (sync_log) {
@@ -1914,10 +3124,12 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
         }
 
         // Submit at boundaries if any work recorded.
-        if (!sync_per_submit and (reached_batch or is_end) and has_work) {
+        if (!sync_per_submit and should_submit and has_work) {
             context_mod.ctx_end(vkctx, vkd) catch return BackendError.VulkanError;
-            context_mod.execute_staging_inputs(vkctx);
-            if (submit_with_fence and ctx.fence != .null_handle) {
+            executeStagingInputsWithPerf(ctx, vkctx);
+            // Always fence the final graph submit so backendSynchronize can drain
+            // all work recorded after any earlier almost-ready split.
+            if (is_end and ctx.fence != .null_handle) {
                 if (ctx.fence_pending) {
                     _ = vkd.waitForFences(dev.device, &.{ctx.fence}, vk.Bool32.true, fence_wait_timeout_ns) catch |err| {
                         if (sync_log) std.debug.print("vk fence wait before reuse: {any}\n", .{err});
@@ -1926,21 +3138,49 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
                     ctx.fence_pending = false;
                 }
                 vkd.resetFences(dev.device, &.{ctx.fence}) catch return BackendError.VulkanError;
+                const submit_timer = startPerfTimer(ctx.trace_graph_perf);
                 context_mod.submit(vkctx, ctx.fence, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+                recordGraphSubmit(ctx, .fence, submit_timer);
+                ctx.fence_pending = true;
+            } else if (submit_due_to_almost_ready and ctx.almost_ready_fence != .null_handle) {
+                vkd.resetFences(dev.device, &.{ctx.almost_ready_fence}) catch return BackendError.VulkanError;
+                const submit_timer = startPerfTimer(ctx.trace_graph_perf);
+                context_mod.submit(vkctx, ctx.almost_ready_fence, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+                recordGraphSubmit(ctx, .almost_ready, submit_timer);
+                compute_ctx.almost_ready_fence_pending = true;
+            } else if (submit_with_fence and ctx.fence != .null_handle) {
+                if (ctx.fence_pending) {
+                    _ = vkd.waitForFences(dev.device, &.{ctx.fence}, vk.Bool32.true, fence_wait_timeout_ns) catch |err| {
+                        if (sync_log) std.debug.print("vk fence wait before reuse: {any}\n", .{err});
+                        return BackendError.SyncFailed;
+                    };
+                    ctx.fence_pending = false;
+                }
+                vkd.resetFences(dev.device, &.{ctx.fence}) catch return BackendError.VulkanError;
+                const submit_timer = startPerfTimer(ctx.trace_graph_perf);
+                context_mod.submit(vkctx, ctx.fence, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+                recordGraphSubmit(ctx, .fence, submit_timer);
                 ctx.fence_pending = true;
             } else {
+                const submit_timer = startPerfTimer(ctx.trace_graph_perf);
                 context_mod.submit(vkctx, .null_handle, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+                recordGraphSubmit(ctx, .unfenced, submit_timer);
             }
 
             if (sync_log) {
                 std.debug.print(
-                    "vk submit batch: end_node={d}/{d} submitted_nodes={d} reached_batch={} is_end={}...\n",
-                    .{ node_idx, n_nodes, submitted_nodes, reached_batch, is_end },
+                    "vk submit batch: end_node={d}/{d} submitted_nodes={d} mul_mat_bytes={d} mul_mat_budget={d} reached_batch={} reached_mul_mat_budget={} almost_ready={} is_end={}...\n",
+                    .{ node_idx, n_nodes, submitted_nodes, mul_mat_bytes, mul_mat_bytes_per_submit, reached_batch, reached_mul_mat_budget, submit_due_to_almost_ready, is_end },
                 );
             }
 
             has_work = false;
             submitted_nodes = 0;
+            mul_mat_bytes = 0;
+            if (submit_count < 3) {
+                mul_mat_bytes_per_submit *|= 2;
+            }
+            submit_count += 1;
 
             if (!is_end) {
                 context_mod.ctx_begin(vkctx, dev.device, vkd) catch return BackendError.VulkanError;
@@ -1956,9 +3196,9 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
     // End and submit any remaining recorded work (or a no-op buffer) so we don't leave
     // unsubmitted command buffers in the context.
     context_mod.ctx_end(vkctx, vkd) catch return BackendError.VulkanError;
-    if (vkctx.seqs.items.len != 0) {
-        context_mod.execute_staging_inputs(vkctx);
-        if (submit_with_fence and ctx.fence != .null_handle) {
+    if (vkctx.submission_count != 0) {
+        executeStagingInputsWithPerf(ctx, vkctx);
+        if (ctx.fence != .null_handle) {
             if (ctx.fence_pending) {
                 _ = vkd.waitForFences(dev.device, &.{ctx.fence}, vk.Bool32.true, fence_wait_timeout_ns) catch |err| {
                     if (sync_log) std.debug.print("vk fence wait before reuse: {any}\n", .{err});
@@ -1967,15 +3207,25 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
                 ctx.fence_pending = false;
             }
             vkd.resetFences(dev.device, &.{ctx.fence}) catch return BackendError.VulkanError;
+            const submit_timer = startPerfTimer(ctx.trace_graph_perf);
             context_mod.submit(vkctx, ctx.fence, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+            recordGraphSubmit(ctx, .fence, submit_timer);
             ctx.fence_pending = true;
         } else {
+            const submit_timer = startPerfTimer(ctx.trace_graph_perf);
             context_mod.submit(vkctx, .null_handle, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+            recordGraphSubmit(ctx, .unfenced, submit_timer);
         }
     }
 
-    // Final synchronization
+    // This backend still presents synchronous graph-compute semantics to callers:
+    // device caps report async_ops=false, the wrapper synchronize path is a stub,
+    // and deferred scratch-buffer destruction relies on backendSynchronize.
     try backendSynchronize(ctx);
+    ctx.last_total_mul_mat_bytes = total_mul_mat_bytes;
+    if (total_timer) |t| {
+        logGraphTraceSummary(ctx, t.read(), n_nodes, false, total_mul_mat_bytes, build_ops, compute_ctx.build_phase_stats);
+    }
 
     // DEBUG: Trace outputs after graph compute
     const trace_graph_state = struct {
@@ -2052,9 +3302,14 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         break :blk compute_ctx.allocator;
     };
 
+    // Arena for per-call scheduling containers (per_device, exec_state, owned).
+    // These are all freed together at the end of the graph compute call.
+    var sched_arena = std.heap.ArenaAllocator.init(sched_alloc);
+    defer sched_arena.deinit();
+    const arena_alloc = sched_arena.allocator();
+
     // Map device_idx -> backend context. We reuse the provided context for its device.
-    var per_device = std.AutoHashMap(usize, *VkBackendContext).init(sched_alloc);
-    defer per_device.deinit();
+    var per_device = std.AutoHashMap(usize, *VkBackendContext).init(arena_alloc);
 
     // Track contexts we created so we can free them.
     var owned = std.ArrayList(*VkBackendContext).empty;
@@ -2063,7 +3318,6 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             // Free any auxiliary device contexts created for this multi-device run.
             backendVkFree(sched_alloc, bctx);
         }
-        owned.deinit(sched_alloc);
     }
 
     per_device.put(root_ctx.device_idx, root_ctx) catch return BackendError.OutOfMemory;
@@ -2075,6 +3329,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             device_idx: usize,
             root: *VkBackendContext,
             allocator: std.mem.Allocator,
+            container_alloc: std.mem.Allocator,
         ) BackendError!*VkBackendContext {
             if (map.get(device_idx)) |existing| return existing;
             if (device_idx == root.device_idx) return root;
@@ -2083,7 +3338,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                 backendVkFree(allocator, bctx);
                 return BackendError.OutOfMemory;
             };
-            owned_list.append(allocator, bctx) catch {
+            owned_list.append(container_alloc, bctx) catch {
                 _ = map.remove(device_idx);
                 backendVkFree(allocator, bctx);
                 return BackendError.OutOfMemory;
@@ -2097,7 +3352,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         fence_pending: bool = false,
     };
 
-    var exec_state = std.AutoHashMap(usize, DeviceExecState).init(sched_alloc);
+    var exec_state = std.AutoHashMap(usize, DeviceExecState).init(arena_alloc);
     defer {
         var it = exec_state.iterator();
         while (it.next()) |entry| {
@@ -2111,7 +3366,6 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                 vkd.destroyFence(dev.device, fence, null);
             }
         }
-        exec_state.deinit();
     }
 
     const ensureDeviceFence = struct {
@@ -2205,22 +3459,11 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
     // Precompute how many times each tensor is referenced as a source.
     // This avoids O(n^2) scans when checking whether an intermediate is used elsewhere.
-    var src_use_count = std.AutoHashMap(*const Tensor, u32).init(sched_alloc);
-    defer src_use_count.deinit();
-    {
-        var j: usize = 0;
-        while (j < n_nodes) : (j += 1) {
-            const node = cgraph.graph.nodes[j];
-            if (node.op == .NONE or node.op == .VIEW or node.op == .RESHAPE) continue;
-            for (node.src) |maybe_src| {
-                const src_t = maybe_src orelse continue;
-                if (src_t.buffer == null) continue;
-                const gop = src_use_count.getOrPut(src_t) catch return BackendError.OutOfMemory;
-                if (!gop.found_existing) gop.value_ptr.* = 0;
-                gop.value_ptr.* += 1;
-            }
-        }
-    }
+    const graph_scratch = root_ctx.graph_scratch orelse return BackendError.NotInitialized;
+    const src_use_count = graph_scratch.prepareUseCounts();
+    buildTensorUseCountMap(src_use_count, cgraph, n_nodes) catch return BackendError.OutOfMemory;
+    const root_device = root_ctx.device orelse return BackendError.NotInitialized;
+    const enable_additional_fusion = env.getBoolValue(env.Vars.ENABLE_FUSION, false) and !root_device.disable_fusion;
 
     const sameTensorLayout = struct {
         fn call(a: *const Tensor, b: *const Tensor) bool {
@@ -2232,8 +3475,8 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
     }.call;
 
     const tensorHasOtherUsers = struct {
-        fn call(counts: *const std.AutoHashMap(*const Tensor, u32), needle: *const Tensor) bool {
-            return (counts.get(needle) orelse 0) > 1;
+        fn call(counts: *const TensorUseCountMap, needle: *const Tensor) bool {
+            return tensorUserCount(counts, needle) > 1;
         }
     }.call;
 
@@ -2242,7 +3485,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             cgraph_: *const @import("../../ggml.zig").ggml_cgraph,
             start_idx: usize,
             n_nodes_: usize,
-            counts: *const std.AutoHashMap(*const Tensor, u32),
+            counts: *const TensorUseCountMap,
         ) i32 {
             const first = cgraph_.graph.nodes[start_idx];
             if (first.op != .ADD) return 0;
@@ -2273,36 +3516,57 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         }
     }.call;
 
+    const nodeRunsOnDevice = struct {
+        fn call(
+            cgraph_: *const @import("../../ggml.zig").ggml_cgraph,
+            node_idx: usize,
+            device_idx: usize,
+            allocator: std.mem.Allocator,
+        ) bool {
+            const t = cgraph_.graph.nodes[node_idx];
+            const t_dev = buffer_context.getTensorDeviceIdx(t) orelse
+                buffer_context.predictDeviceForTensor(allocator, t) orelse
+                device_idx;
+            return t_dev == device_idx;
+        }
+    }.call;
+
     const detectRmsNormMul = struct {
         fn call(
             cgraph_: *const @import("../../ggml.zig").ggml_cgraph,
             start_idx: usize,
             n_nodes_: usize,
-            counts: *const std.AutoHashMap(*const Tensor, u32),
+            counts: *const TensorUseCountMap,
         ) i32 {
-            if (start_idx + 1 >= n_nodes_) return 0;
+            if (!canFuseRmsNormMulBase(cgraph_, start_idx, n_nodes_)) return 0;
 
             const rms = cgraph_.graph.nodes[start_idx];
-            if (rms.op != .RMS_NORM) return 0;
-            if (rms.buffer == null) return 0;
-            const rms_src0 = rms.src[0] orelse return 0;
-            if (rms_src0.buffer == null) return 0;
-
-            const mul = cgraph_.graph.nodes[start_idx + 1];
-            if (mul.op != .MUL) return 0;
-            if (mul.buffer == null) return 0;
-            const mul_src0 = mul.src[0] orelse return 0;
-            const mul_src1 = mul.src[1] orelse return 0;
-
-            if (mul_src0 != rms and mul_src1 != rms) return 0;
-
-            const scale = if (mul_src0 == rms) mul_src1 else mul_src0;
-            if (scale.buffer == null) return 0;
             if (tensorHasOtherUsers(counts, rms)) return 0;
-            if (!sameTensorLayout(rms, mul)) return 0;
-            if (!sameTensorLayout(scale, mul)) return 0;
 
             return 1;
+        }
+    }.call;
+
+    const detectRopeSetRowsSameDevice = struct {
+        fn call(
+            cgraph_: *const @import("../../ggml.zig").ggml_cgraph,
+            start_idx: usize,
+            n_nodes_: usize,
+            device_idx: usize,
+            allocator: std.mem.Allocator,
+            counts: *const TensorUseCountMap,
+        ) i32 {
+            if (start_idx + 2 >= n_nodes_) return 0;
+            if (!nodeRunsOnDevice(cgraph_, start_idx + 1, device_idx, allocator)) return 0;
+            if (!nodeRunsOnDevice(cgraph_, start_idx + 2, device_idx, allocator)) return 0;
+            if (!canFuseRopeSetRowsBase(cgraph_, start_idx, n_nodes_)) return 0;
+
+            const rope = cgraph_.graph.nodes[start_idx + 0];
+            const view = cgraph_.graph.nodes[start_idx + 1];
+            if (tensorUserCount(counts, rope) != 1) return 0;
+            if (tensorUserCount(counts, view) != 1) return 0;
+
+            return 2;
         }
     }.call;
 
@@ -2311,14 +3575,22 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             cgraph_: *const @import("../../ggml.zig").ggml_cgraph,
             start_idx: usize,
             n_nodes_: usize,
+            device: *const device_mod.VkDevice,
             device_idx: usize,
             allocator: std.mem.Allocator,
-            counts: *const std.AutoHashMap(*const Tensor, u32),
+            counts: *const TensorUseCountMap,
         ) i32 {
             const node = cgraph_.graph.nodes[start_idx];
+            switch (node.op) {
+                .ROPE => return detectRopeSetRowsSameDevice(cgraph_, start_idx, n_nodes_, device_idx, allocator, counts),
+                else => {},
+            }
+
             const base_extra: i32 = switch (node.op) {
                 .ADD => detectMultiAdd(cgraph_, start_idx, n_nodes_, counts),
+                .MUL_MAT_ID => detectMulMatIdAdditionalFusedOps(cgraph_, start_idx, n_nodes_, counts),
                 .RMS_NORM => detectRmsNormMul(cgraph_, start_idx, n_nodes_, counts),
+                .SOFT_MAX, .ARGSORT => detectTopkMoeAdditionalFusedOps(device, cgraph_, start_idx, n_nodes_, counts),
                 else => 0,
             };
 
@@ -2329,12 +3601,13 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             while (allowed < base_extra) : (allowed += 1) {
                 const idx: usize = start_idx + 1 + @as(usize, @intCast(allowed));
                 if (idx >= n_nodes_) break;
-                const t = cgraph_.graph.nodes[idx];
-                const t_dev = buffer_context.getTensorDeviceIdx(t) orelse
-                    buffer_context.predictDeviceForTensor(allocator, t) orelse
-                    device_idx;
-                if (t_dev != device_idx) break;
+                if (!nodeRunsOnDevice(cgraph_, idx, device_idx, allocator)) break;
             }
+
+            if (compute_ops.numAdditionalOpsToTopkMoeMode(@intCast(base_extra)) != null and allowed != base_extra) {
+                return 0;
+            }
+
             return allowed;
         }
     }.call;
@@ -2397,7 +3670,6 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
                 // Default to staying on the current device to reduce ping-pong.
                 const chosen: usize = current_dev orelse root_dev;
-
                 // Prefer explicit layer assignment (by name) for pipeline-aware scheduling.
                 // Use weight names when present to avoid being misled by residual tensors that
                 // are still owned by the previous device.
@@ -2453,7 +3725,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         }.call;
 
         const node_device_idx: usize = guessDeviceForNode(sched_alloc, t, current_device, root_ctx.device_idx);
-        const backend_ctx = try getBackend(&per_device, &owned, node_device_idx, root_ctx, sched_alloc);
+        const backend_ctx = try getBackend(&per_device, &owned, node_device_idx, root_ctx, sched_alloc, arena_alloc);
 
         // Switch device segment if needed.
         if (current_device == null or current_device.? != node_device_idx) {
@@ -2485,7 +3757,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                     const prev_vkctx = prev_compute.compute_ctx orelse return BackendError.NotInitialized;
 
                     context_mod.ctx_end(prev_vkctx, prev_vkd) catch return BackendError.VulkanError;
-                    if (prev_vkctx.seqs.items.len != 0) {
+                    if (prev_vkctx.submission_count != 0) {
                         const prev_state = try ensureDeviceFence(&exec_state, prev_backend);
                         try submitWithFence(prev_state, prev_backend, fence_wait_timeout_ns);
                     }
@@ -2531,9 +3803,13 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         const compute_ctx = active_backend.compute_ctx orelse return BackendError.NotInitialized;
         const vkctx = compute_ctx.compute_ctx orelse return BackendError.NotInitialized;
 
-        // Enable fusion within a single-device segment only.
-        compute_ctx.num_additional_fused_ops = detectAdditionalFusedOpsSameDevice(cgraph, i, n_nodes, current_device.?, sched_alloc, &src_use_count);
-        compute_ctx.fused_ops_write_mask = @as(u32, 1) << @as(u5, @intCast(compute_ctx.num_additional_fused_ops));
+        // Keep fused execution opt-in until the broader decode graph routes are
+        // proven on real-model workloads.
+        compute_ctx.num_additional_fused_ops = if (enable_additional_fusion)
+            detectAdditionalFusedOpsSameDevice(cgraph, i, n_nodes, dev, current_device.?, sched_alloc, src_use_count)
+        else
+            0;
+        compute_ctx.fused_ops_write_mask = fusedWriteMaskForAdditionalOps(compute_ctx.num_additional_fused_ops);
 
         const fused_extra: usize = if (compute_ctx.num_additional_fused_ops <= 0)
             0
@@ -2640,11 +3916,16 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             // output as "written" (see `fused_ops_write_mask`). Marking the wrong tensor as
             // authoritative can cause `getTensorDeviceIdx()` to prefer a stale copy on another
             // device, which then leads to incorrect host-staged migrations and wrong logits.
-            const write_mask = compute_ctx.fused_ops_write_mask;
-            const write_rel_idx: usize = if (write_mask != 0) @intCast(@ctz(write_mask)) else 0;
-            const out_idx = i + write_rel_idx;
-            const out_t = if (out_idx < n_nodes) cgraph.graph.nodes[out_idx] else t;
-            buffer_context.setTensorOwner(out_t, current_device.?);
+            var write_mask = compute_ctx.fused_ops_write_mask;
+            var write_rel_idx: usize = 0;
+            while (write_mask != 0) : (write_rel_idx += 1) {
+                if ((write_mask & 1) != 0) {
+                    const out_idx = i + write_rel_idx;
+                    const out_t = if (out_idx < n_nodes) cgraph.graph.nodes[out_idx] else t;
+                    buffer_context.setTensorOwner(out_t, current_device.?);
+                }
+                write_mask >>= 1;
+            }
             submitted_nodes += 1;
             has_work = true;
         }
@@ -2713,16 +3994,52 @@ pub fn backendSynchronize(ctx: *VkBackendContext) BackendError!void {
 
     const vkd = dev.vkd orelse return BackendError.NotInitialized;
 
+    const sync_timer = startPerfTimer(ctx.trace_graph_perf);
+    defer if (ctx.trace_graph_perf) {
+        if (sync_timer) |t| {
+            ctx.graph_perf_stats.synchronize_ns += t.read();
+        }
+    };
+
     const sync_log = env.getBoolValue("GGML_VK_SYNC_LOG", false);
     const maybe_vkctx: ?*context_mod.VkContext = blk: {
         if (ctx.compute_ctx) |compute_ctx| break :blk compute_ctx.compute_ctx;
         break :blk null;
     };
+    var waited_almost_ready_fence = false;
+    var waited_main_fence = false;
+
+    if (ctx.compute_ctx) |compute_ctx| {
+        if (ctx.almost_ready_fence != .null_handle and compute_ctx.almost_ready_fence_pending) {
+            const wait_timer = startPerfTimer(ctx.trace_graph_perf);
+            if (sync_log) {
+                std.debug.print("vk waitForFences(almost_ready): begin\n", .{});
+            }
+            _ = vkd.waitForFences(dev.device, &.{ctx.almost_ready_fence}, vk.Bool32.true, std.math.maxInt(u64)) catch |err| {
+                if (sync_log) {
+                    std.debug.print("vk waitForFences(almost_ready): failed {any}\n", .{err});
+                }
+                return BackendError.SyncFailed;
+            };
+            vkd.resetFences(dev.device, &.{ctx.almost_ready_fence}) catch return BackendError.VulkanError;
+            compute_ctx.almost_ready_fence_pending = false;
+            waited_almost_ready_fence = true;
+            if (ctx.trace_graph_perf) {
+                if (wait_timer) |t| {
+                    ctx.graph_perf_stats.wait_almost_ready_fence_ns += t.read();
+                }
+            }
+            if (sync_log) {
+                std.debug.print("vk waitForFences(almost_ready): done\n", .{});
+            }
+        }
+    }
 
     // Prefer fence waits when we have an in-flight submission tracked by `ctx.fence`.
     // This avoids vkQueueWaitIdle, which can hang indefinitely when a dispatch wedges.
     if (ctx.fence != .null_handle and ctx.fence_pending) {
         const fence_wait_timeout_ns: u64 = env.getU64("GGML_VK_FENCE_WAIT_TIMEOUT_MS", 10_000) * 1_000_000;
+        const wait_timer = startPerfTimer(ctx.trace_graph_perf);
         if (sync_log) {
             std.debug.print("vk waitForFences: begin timeout_ms={d}\n", .{fence_wait_timeout_ns / 1_000_000});
         }
@@ -2733,40 +4050,78 @@ pub fn backendSynchronize(ctx: *VkBackendContext) BackendError!void {
             return BackendError.SyncFailed;
         };
         ctx.fence_pending = false;
+        waited_main_fence = true;
+        if (ctx.trace_graph_perf) {
+            if (wait_timer) |t| {
+                ctx.graph_perf_stats.wait_fence_ns += t.read();
+            }
+        }
         if (sync_log) {
             std.debug.print("vk waitForFences: done\n", .{});
         }
+    }
+
+    if (waited_main_fence) {
         if (maybe_vkctx) |vkctx| {
+            const staging_timer = startPerfTimer(ctx.trace_graph_perf);
             context_mod.execute_staging_output_memcpys(vkctx);
+            if (ctx.trace_graph_perf) {
+                if (staging_timer) |t| {
+                    ctx.graph_perf_stats.staging_output_ns += t.read();
+                }
+            }
         }
-        buffer_context.flushDeferredDestroys(dev.idx);
-        context_mod.queue_command_pools_cleanup(dev, vkd) catch return BackendError.SyncFailed;
+        try finishSynchronizeCleanup(ctx, dev, vkd);
         return;
+    }
+
+    // Waiting the early almost-ready fence only guarantees completion up to that
+    // submission. Later unfenced tail work can still be in flight, so fall
+    // through to the queue-scoped wait before running staging output or cleanup.
+    if (waited_almost_ready_fence and sync_log) {
+        std.debug.print("vk synchronize: draining unfenced tail after almost_ready fence\n", .{});
     }
 
     // Prefer queue-scoped waits (narrower than vkDeviceWaitIdle).
     if (dev.compute_queue.queue != .null_handle) {
+        const compute_wait_timer = startPerfTimer(ctx.trace_graph_perf);
         if (sync_log) {
             std.debug.print("vk queueWaitIdle(compute): begin\n", .{});
         }
         vkd.queueWaitIdle(dev.compute_queue.queue) catch return BackendError.SyncFailed;
+        if (ctx.trace_graph_perf) {
+            if (compute_wait_timer) |t| {
+                ctx.graph_perf_stats.wait_queue_compute_ns += t.read();
+            }
+        }
         if (sync_log) {
             std.debug.print("vk queueWaitIdle(compute): done\n", .{});
         }
         if (!dev.single_queue and dev.transfer_queue.queue != .null_handle) {
+            const transfer_wait_timer = startPerfTimer(ctx.trace_graph_perf);
             if (sync_log) {
                 std.debug.print("vk queueWaitIdle(transfer): begin\n", .{});
             }
             vkd.queueWaitIdle(dev.transfer_queue.queue) catch return BackendError.SyncFailed;
+            if (ctx.trace_graph_perf) {
+                if (transfer_wait_timer) |t| {
+                    ctx.graph_perf_stats.wait_queue_transfer_ns += t.read();
+                }
+            }
             if (sync_log) {
                 std.debug.print("vk queueWaitIdle(transfer): done\n", .{});
             }
         }
         if (maybe_vkctx) |vkctx| {
+            const staging_timer = startPerfTimer(ctx.trace_graph_perf);
             context_mod.execute_staging_output_memcpys(vkctx);
+            if (ctx.trace_graph_perf) {
+                if (staging_timer) |t| {
+                    ctx.graph_perf_stats.staging_output_ns += t.read();
+                }
+            }
         }
-        buffer_context.flushDeferredDestroys(dev.idx);
-        context_mod.queue_command_pools_cleanup(dev, vkd) catch return BackendError.SyncFailed;
+        try finishSynchronizeCleanup(ctx, dev, vkd);
         return;
     }
 
@@ -2865,6 +4220,59 @@ test "backend: setName truncates and backendReset clears indices" {
     backendReset(&ctx);
     try std.testing.expectEqual(@as(u32, 0), ctx.semaphore_idx);
     try std.testing.expectEqual(@as(u32, 0), ctx.event_idx);
+}
+
+test "backend: graph scratch retains capacities across prepare" {
+    var scratch = GraphScratch.init(std.testing.allocator);
+    defer scratch.deinit();
+
+    try scratch.prepareOrder(4);
+
+    var node = std.mem.zeroes(ggml_tensor);
+    try scratch.appendCurrentSet(1);
+    try scratch.scheduled_nodes.put(&node, {});
+
+    const order_capacity = scratch.new_order.capacity;
+    const used_capacity = scratch.used.capacity;
+    const current_set_capacity = scratch.current_set.capacity;
+    const current_set_flags_capacity = scratch.current_set_flags.capacity;
+
+    const counts = scratch.prepareUseCounts();
+    try counts.put(&node, 3);
+    try std.testing.expectEqual(@as(usize, 1), counts.count());
+
+    try scratch.prepareOrder(2);
+    try std.testing.expectEqual(@as(usize, 2), scratch.new_order.items.len);
+    try std.testing.expectEqual(@as(usize, 2), scratch.used.items.len);
+    try std.testing.expectEqual(@as(usize, 0), scratch.current_set.items.len);
+    try std.testing.expectEqual(@as(usize, 0), scratch.scheduled_nodes.count());
+    try std.testing.expect(scratch.new_order.capacity >= order_capacity);
+    try std.testing.expect(scratch.used.capacity >= used_capacity);
+    try std.testing.expect(scratch.current_set.capacity >= current_set_capacity);
+    try std.testing.expect(scratch.current_set_flags.capacity >= current_set_flags_capacity);
+
+    const reset_counts = scratch.prepareUseCounts();
+    try std.testing.expectEqual(@as(usize, 0), reset_counts.count());
+}
+
+test "backend: graph scratch current set flags reset across reuse" {
+    var scratch = GraphScratch.init(std.testing.allocator);
+    defer scratch.deinit();
+
+    try scratch.prepareOrder(6);
+    try scratch.appendCurrentSet(1);
+    try scratch.appendCurrentSet(4);
+    try std.testing.expect(scratch.currentSetContains(1));
+    try std.testing.expect(scratch.currentSetContains(4));
+
+    scratch.resetCurrentSet();
+    try std.testing.expectEqual(@as(usize, 0), scratch.current_set.items.len);
+    try std.testing.expect(!scratch.currentSetContains(1));
+    try std.testing.expect(!scratch.currentSetContains(4));
+
+    try scratch.appendCurrentSet(4);
+    try std.testing.expectEqual(@as(usize, 1), scratch.current_set.items.len);
+    try std.testing.expect(scratch.currentSetContains(4));
 }
 
 test "BackendDevType values" {

@@ -580,40 +580,27 @@ pub fn uploadHostTensorsBatch(
 ) !void {
     if (tensors.len == 0) return;
 
-    var per_dev = std.AutoHashMap(usize, std.ArrayList(*ggml.ggml_tensor_struct)).init(allocator);
-    defer {
-        var it = per_dev.valueIterator();
-        while (it.next()) |list| {
-            list.deinit(allocator);
-        }
-        per_dev.deinit();
-    }
+    const scratch = getGlobalBatchTransferScratch(allocator);
+    std.Io.Threaded.mutexLock(&scratch.mutex);
+    defer std.Io.Threaded.mutexUnlock(&scratch.mutex);
+
+    try scratch.beginUpload(tensors.len);
 
     for (tensors) |t| {
         if (t.data == null) continue;
         const dev_idx = getTensorDeviceIdx(t) orelse continue;
-        const gop = try per_dev.getOrPut(dev_idx);
-        if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(*ggml.ggml_tensor_struct).empty;
-        try gop.value_ptr.append(allocator, t);
+        if (dev_idx >= instance.GGML_VK_MAX_DEVICES) continue;
+        try scratch.upload_groups[dev_idx].append(scratch.allocator, t);
     }
 
-    var it = per_dev.iterator();
-    while (it.next()) |entry| {
-        const dev_idx = entry.key_ptr.*;
-        const list = entry.value_ptr.*;
+    for (0..instance.GGML_VK_MAX_DEVICES) |dev_idx| {
+        const list = &scratch.upload_groups[dev_idx];
         if (list.items.len == 0) continue;
 
         // Ensure the buffer context exists so we can resolve offsets/buffers.
         const ctx = ensureGlobalContextForDevice(allocator, dev_idx) orelse continue;
 
-        // Build write regions.
-        var regions = try std.ArrayList(buffer.BufferWriteRegion).initCapacity(allocator, list.items.len);
-        defer regions.deinit(allocator);
-
-        // Track which cacheable host-backed tensors we actually upload in this batch so we can mark them
-        // as uploaded and skip re-uploads on subsequent graph builds.
-        var uploaded_params = try std.ArrayList(*ggml.ggml_tensor_struct).initCapacity(allocator, list.items.len);
-        defer uploaded_params.deinit(allocator);
+        try scratch.beginUploadRegions(list.items.len);
 
         for (list.items) |t| {
             if (t.data == null) continue;
@@ -625,7 +612,7 @@ pub fn uploadHostTensorsBatch(
             const base: u64 = ctx.getTensorOffset(t) + @as(u64, @intCast(t.view_offs));
             const src_ptr: [*]const u8 = @ptrCast(t.data.?);
 
-            regions.appendAssumeCapacity(.{
+            scratch.write_regions.appendAssumeCapacity(.{
                 .dst = dst_buf,
                 .dst_offset = base,
                 .src = src_ptr,
@@ -633,18 +620,18 @@ pub fn uploadHostTensorsBatch(
             });
 
             if (BufferContext.isCacheableHostUpload(t)) {
-                uploaded_params.appendAssumeCapacity(t);
+                scratch.uploaded_params.appendAssumeCapacity(t);
             }
         }
 
-        if (regions.items.len == 0) continue;
+        if (scratch.write_regions.items.len == 0) continue;
 
         // Model-load optimization: pipeline staging submits so we don't serialize every
         // batch on a single staging buffer + fence.
         const log_times = env.getString("GGML_VK_LOG_LOAD_TIMES") != null;
         var timer = if (log_times) utils.Timer.start() else null;
-        const res = try buffer.bufferWriteManySyncPipelined(regions.items);
-        for (uploaded_params.items) |t| ctx.markParamUploaded(t);
+        const res = try buffer.bufferWriteManySyncPipelined(scratch.write_regions.items);
+        for (scratch.uploaded_params.items) |t| ctx.markParamUploaded(t);
         if (timer) |*t| {
             const ns = t.read();
             const ms: f64 = @as(f64, @floatFromInt(ns)) / 1_000_000.0;
@@ -652,7 +639,7 @@ pub fn uploadHostTensorsBatch(
             const gib_s: f64 = if (ns == 0) 0 else gib / (@as(f64, @floatFromInt(ns)) / 1_000_000_000.0);
             std.log.info(
                 "vk load: upload device_idx={} tensors={} bytes={} ({d:.2} GiB) submits={} time_ms={d:.2} bw={d:.2} GiB/s",
-                .{ dev_idx, regions.items.len, res.bytes, gib, res.submits, ms, gib_s },
+                .{ dev_idx, scratch.write_regions.items.len, res.bytes, gib, res.submits, ms, gib_s },
             );
         }
     }
@@ -671,20 +658,11 @@ pub fn ensureTensorsOnDeviceBatch(
     if (tensors.len == 0) return;
     const target_ctx = ensureGlobalContextForDevice(allocator, device_idx) orelse return MultiDeviceError.AllocationFailed;
 
-    var regions = std.ArrayList(buffer.BufferWriteRegion).empty;
-    defer regions.deinit(allocator);
+    const scratch = getGlobalBatchTransferScratch(allocator);
+    std.Io.Threaded.mutexLock(&scratch.mutex);
+    defer std.Io.Threaded.mutexUnlock(&scratch.mutex);
 
-    var per_src = std.AutoHashMap(usize, std.ArrayList(buffer.HostStagedCopyRegion)).init(allocator);
-    defer {
-        var it = per_src.valueIterator();
-        while (it.next()) |list| {
-            list.deinit(allocator);
-        }
-        per_src.deinit();
-    }
-
-    var migrated = std.ArrayList(*ggml.ggml_tensor_struct).empty;
-    defer migrated.deinit(allocator);
+    scratch.beginEnsure(tensors.len) catch return MultiDeviceError.AllocationFailed;
 
     // First pass: allocate destinations and collect host-backed uploads.
     for (tensors) |t| {
@@ -715,7 +693,7 @@ pub fn ensureTensorsOnDeviceBatch(
             const base_off: u64 = target_ctx.getTensorOffset(base) + @as(u64, @intCast(base.view_offs));
             const src_ptr: [*]const u8 = @ptrCast(base.data.?);
 
-            regions.append(allocator, .{
+            scratch.write_regions.append(scratch.allocator, .{
                 .dst = dst_buf,
                 .dst_offset = base_off,
                 .src = src_ptr,
@@ -748,16 +726,19 @@ pub fn ensureTensorsOnDeviceBatch(
             const src_base: u64 = src_ctx.getTensorOffset(base) + @as(u64, @intCast(base.view_offs));
             const dst_base: u64 = target_ctx.getTensorOffset(base) + @as(u64, @intCast(base.view_offs));
 
-            const gop = per_src.getOrPut(src_idx.?) catch return MultiDeviceError.AllocationFailed;
-            if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(buffer.HostStagedCopyRegion).empty;
-            gop.value_ptr.append(allocator, .{
+            if (src_idx.? >= instance.GGML_VK_MAX_DEVICES) {
+                try ensureTensorOnDevice(allocator, base, device_idx);
+                continue;
+            }
+
+            scratch.migration_groups[src_idx.?].append(scratch.allocator, .{
                 .src = src_buf,
                 .src_offset = src_base,
                 .dst = dst_buf,
                 .dst_offset = dst_base,
                 .size = size,
             }) catch return MultiDeviceError.AllocationFailed;
-            migrated.append(allocator, base) catch return MultiDeviceError.AllocationFailed;
+            scratch.migrated.append(scratch.allocator, base) catch return MultiDeviceError.AllocationFailed;
             continue;
         }
 
@@ -765,8 +746,8 @@ pub fn ensureTensorsOnDeviceBatch(
         try ensureTensorOnDevice(allocator, base, device_idx);
     }
 
-    if (regions.items.len != 0) {
-        const res = buffer.bufferWriteManySyncPipelined(regions.items) catch return MultiDeviceError.TransferFailed;
+    if (scratch.write_regions.items.len != 0) {
+        const res = buffer.bufferWriteManySyncPipelined(scratch.write_regions.items) catch return MultiDeviceError.TransferFailed;
 
         // Stats: count bytes moved regardless of whether host-visible shortcuts applied.
         recordTransferBytes(device_idx, res.bytes);
@@ -782,38 +763,114 @@ pub fn ensureTensorsOnDeviceBatch(
     }
 
     // Second pass: batch device-local -> device-local migrations by source device.
-    if (per_src.count() != 0) {
-        const dst_dev = device_mod.getDevice(device_idx) orelse return MultiDeviceError.AllocationFailed;
-        const max_chunk_mib: u64 = @max(1, env.getU64("GGML_VK_MIGRATION_MAX_CHUNK_MIB", 256));
-        const max_batch_bytes: u64 = max_chunk_mib * 1024 * 1024;
+    const dst_dev = device_mod.getDevice(device_idx) orelse return MultiDeviceError.AllocationFailed;
+    const max_chunk_mib: u64 = @max(1, env.getU64("GGML_VK_MIGRATION_MAX_CHUNK_MIB", 256));
+    const max_batch_bytes: u64 = max_chunk_mib * 1024 * 1024;
 
-        var it = per_src.iterator();
-        while (it.next()) |entry| {
-            const src_idx = entry.key_ptr.*;
-            const list = entry.value_ptr.*;
-            if (list.items.len == 0) continue;
+    for (0..instance.GGML_VK_MAX_DEVICES) |src_idx| {
+        const list = &scratch.migration_groups[src_idx];
+        if (list.items.len == 0) continue;
 
-            const src_dev = device_mod.getDevice(src_idx) orelse return MultiDeviceError.TensorNotFound;
+        const src_dev = device_mod.getDevice(src_idx) orelse return MultiDeviceError.TensorNotFound;
 
-            var timer = utils.Timer.start();
-            const res = buffer.bufferCopyHostStagedManySyncPipelined(src_dev, dst_dev, list.items, max_batch_bytes) catch
-                return MultiDeviceError.TransferFailed;
-            const elapsed_ns: u64 = if (timer) |*t| t.read() else 0;
-            recordMigrationStats(res.bytes, elapsed_ns);
+        var timer = utils.Timer.start();
+        const res = buffer.bufferCopyHostStagedManySyncPipelined(src_dev, dst_dev, list.items, max_batch_bytes) catch
+            return MultiDeviceError.TransferFailed;
+        const elapsed_ns: u64 = if (timer) |*t| t.read() else 0;
+        recordMigrationStats(res.bytes, elapsed_ns);
 
-            // Stats: count bytes moved on both devices.
-            recordTransferBytes(src_idx, res.bytes);
-            recordTransferBytes(device_idx, res.bytes);
+        // Stats: count bytes moved on both devices.
+        recordTransferBytes(src_idx, res.bytes);
+        recordTransferBytes(device_idx, res.bytes);
 
-            var s: u32 = 0;
-            while (s < res.src_submits) : (s += 1) recordTransferSubmitOnly(src_idx);
-            s = 0;
-            while (s < res.dst_submits) : (s += 1) recordTransferSubmitOnly(device_idx);
+        var s: u32 = 0;
+        while (s < res.src_submits) : (s += 1) recordTransferSubmitOnly(src_idx);
+        s = 0;
+        while (s < res.dst_submits) : (s += 1) recordTransferSubmitOnly(device_idx);
+    }
+
+    for (scratch.migrated.items) |t| {
+        recordTensorOwnerGlobal(t, device_idx);
+    }
+}
+
+const BatchTransferScratch = struct {
+    allocator: std.mem.Allocator,
+    mutex: std.Io.Mutex = .init,
+    upload_groups: [instance.GGML_VK_MAX_DEVICES]std.ArrayList(*ggml.ggml_tensor_struct),
+    migration_groups: [instance.GGML_VK_MAX_DEVICES]std.ArrayList(buffer.HostStagedCopyRegion),
+    write_regions: std.ArrayList(buffer.BufferWriteRegion) = .empty,
+    uploaded_params: std.ArrayList(*ggml.ggml_tensor_struct) = .empty,
+    migrated: std.ArrayList(*ggml.ggml_tensor_struct) = .empty,
+
+    fn init(allocator: std.mem.Allocator) BatchTransferScratch {
+        var scratch = BatchTransferScratch{
+            .allocator = allocator,
+            .upload_groups = undefined,
+            .migration_groups = undefined,
+        };
+        for (&scratch.upload_groups) |*list| {
+            list.* = .empty;
         }
-
-        for (migrated.items) |t| {
-            recordTensorOwnerGlobal(t, device_idx);
+        for (&scratch.migration_groups) |*list| {
+            list.* = .empty;
         }
+        return scratch;
+    }
+
+    fn deinit(self: *BatchTransferScratch) void {
+        for (&self.upload_groups) |*list| {
+            list.deinit(self.allocator);
+        }
+        for (&self.migration_groups) |*list| {
+            list.deinit(self.allocator);
+        }
+        self.write_regions.deinit(self.allocator);
+        self.uploaded_params.deinit(self.allocator);
+        self.migrated.deinit(self.allocator);
+    }
+
+    fn beginUpload(self: *BatchTransferScratch, reserve: usize) !void {
+        for (&self.upload_groups) |*list| {
+            list.clearRetainingCapacity();
+        }
+        try self.write_regions.ensureTotalCapacity(self.allocator, reserve);
+        self.write_regions.clearRetainingCapacity();
+        try self.uploaded_params.ensureTotalCapacity(self.allocator, reserve);
+        self.uploaded_params.clearRetainingCapacity();
+    }
+
+    fn beginUploadRegions(self: *BatchTransferScratch, reserve: usize) !void {
+        try self.write_regions.ensureTotalCapacity(self.allocator, reserve);
+        self.write_regions.clearRetainingCapacity();
+        try self.uploaded_params.ensureTotalCapacity(self.allocator, reserve);
+        self.uploaded_params.clearRetainingCapacity();
+    }
+
+    fn beginEnsure(self: *BatchTransferScratch, reserve: usize) !void {
+        for (&self.migration_groups) |*list| {
+            list.clearRetainingCapacity();
+        }
+        try self.write_regions.ensureTotalCapacity(self.allocator, reserve);
+        self.write_regions.clearRetainingCapacity();
+        try self.migrated.ensureTotalCapacity(self.allocator, reserve);
+        self.migrated.clearRetainingCapacity();
+    }
+};
+
+var global_batch_transfer_scratch: ?BatchTransferScratch = null;
+
+fn getGlobalBatchTransferScratch(allocator: std.mem.Allocator) *BatchTransferScratch {
+    if (global_batch_transfer_scratch == null) {
+        global_batch_transfer_scratch = BatchTransferScratch.init(allocator);
+    }
+    return &global_batch_transfer_scratch.?;
+}
+
+fn deinitGlobalBatchTransferScratch() void {
+    if (global_batch_transfer_scratch) |*scratch| {
+        scratch.deinit();
+        global_batch_transfer_scratch = null;
     }
 }
 
@@ -1606,13 +1663,17 @@ pub const BufferContext = struct {
         if (self.buffers.fetchRemove(base)) |entry| {
             const buf = entry.value;
             self.total_allocated -= buf.size;
-            self.deferred_destroy.append(self.allocator, buf) catch {
-                // If we can't queue the destroy, fall back to immediate destroy to avoid leaks.
-                buffer.destroyBuffer(self.allocator, buf);
-            };
+            self.deferDestroyBuffer(buf);
         }
         _ = self.offsets.remove(base);
         self.clearParamUploaded(base);
+    }
+
+    pub fn deferDestroyBuffer(self: *BufferContext, buf: *buffer.VkBuffer) void {
+        self.deferred_destroy.append(self.allocator, buf) catch {
+            // If we can't queue the destroy, fall back to immediate destroy to avoid leaks.
+            buffer.destroyBuffer(self.allocator, buf);
+        };
     }
 
     pub fn flushDeferredDestroys(self: *BufferContext) void {
@@ -2496,6 +2557,21 @@ pub fn flushDeferredDestroys(device_idx: usize) void {
     }
 }
 
+pub fn deferDestroyBuffer(device_idx: usize, buf: *buffer.VkBuffer) void {
+    std.Io.Threaded.mutexLock(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        if (contexts.contexts.get(device_idx)) |ctx_ptr| {
+            ctx_ptr.deferDestroyBuffer(buf);
+            return;
+        }
+    }
+
+    const allocator = if (buf.device) |dev| dev.allocator else std.heap.page_allocator;
+    buffer.destroyBuffer(allocator, buf);
+}
+
 /// Returns the device index that currently owns `tensor`'s Vulkan buffer.
 ///
 /// Refactor: helper for ggml multi-device scheduling (no vendor equivalent).
@@ -2929,6 +3005,7 @@ pub fn deinitGlobalContext(allocator: std.mem.Allocator) void {
     }
 
     deinitGlobalHostScratch();
+    deinitGlobalBatchTransferScratch();
 }
 
 // ============================================================================
@@ -2944,6 +3021,58 @@ fn requireTestGlobalContext(allocator: std.mem.Allocator, idx: usize) !*BufferCo
     try initGlobalContext(allocator, dev);
     if (!setActiveDevice(idx)) return error.SkipZigTest;
     return getContextByDeviceIdx(idx) orelse return error.SkipZigTest;
+}
+
+test "buffer_context: batch transfer scratch retains capacities across reuse" {
+    var scratch = BatchTransferScratch.init(std.testing.allocator);
+    defer scratch.deinit();
+
+    var fake_tensor = std.mem.zeroes(ggml.ggml_tensor_struct);
+    var fake_buf: buffer.VkBuffer = undefined;
+
+    try scratch.beginUpload(3);
+    try scratch.upload_groups[0].append(std.testing.allocator, &fake_tensor);
+    try scratch.beginUploadRegions(2);
+    scratch.write_regions.appendAssumeCapacity(.{
+        .dst = &fake_buf,
+        .dst_offset = 0,
+        .src = @ptrFromInt(1),
+        .size = 16,
+    });
+    scratch.uploaded_params.appendAssumeCapacity(&fake_tensor);
+
+    const upload_group_capacity = scratch.upload_groups[0].capacity;
+    const write_region_capacity = scratch.write_regions.capacity;
+    const uploaded_params_capacity = scratch.uploaded_params.capacity;
+
+    try scratch.beginUpload(1);
+    try std.testing.expectEqual(@as(usize, 0), scratch.upload_groups[0].items.len);
+    try std.testing.expect(scratch.upload_groups[0].capacity >= upload_group_capacity);
+
+    try scratch.beginUploadRegions(1);
+    try std.testing.expectEqual(@as(usize, 0), scratch.write_regions.items.len);
+    try std.testing.expectEqual(@as(usize, 0), scratch.uploaded_params.items.len);
+    try std.testing.expect(scratch.write_regions.capacity >= write_region_capacity);
+    try std.testing.expect(scratch.uploaded_params.capacity >= uploaded_params_capacity);
+
+    try scratch.beginEnsure(2);
+    try scratch.migration_groups[1].append(std.testing.allocator, .{
+        .src = &fake_buf,
+        .src_offset = 8,
+        .dst = &fake_buf,
+        .dst_offset = 24,
+        .size = 32,
+    });
+    try scratch.migrated.append(std.testing.allocator, &fake_tensor);
+
+    const migration_group_capacity = scratch.migration_groups[1].capacity;
+    const migrated_capacity = scratch.migrated.capacity;
+
+    try scratch.beginEnsure(1);
+    try std.testing.expectEqual(@as(usize, 0), scratch.migration_groups[1].items.len);
+    try std.testing.expectEqual(@as(usize, 0), scratch.migrated.items.len);
+    try std.testing.expect(scratch.migration_groups[1].capacity >= migration_group_capacity);
+    try std.testing.expect(scratch.migrated.capacity >= migrated_capacity);
 }
 
 test "buffer_context: basic allocation" {

@@ -31,6 +31,40 @@ const opDispatchF32 = h.opDispatchF32;
 const opDispatchBinaryPc = h.opDispatchBinaryPc;
 const ensureSparseDstClearedOnce = h.ensureSparseDstClearedOnce;
 
+pub const GetRowsScratchStats = struct {
+    scratch_s1_host_upload_calls: u64 = 0,
+    scratch_s1_host_upload_bytes: u64 = 0,
+    scratch_s1_device_copy_calls: u64 = 0,
+    scratch_s1_device_copy_bytes: u64 = 0,
+    scratch_dst_copyback_calls: u64 = 0,
+    scratch_dst_copyback_bytes: u64 = 0,
+};
+
+var get_rows_scratch_stats: GetRowsScratchStats = .{};
+
+pub fn resetGetRowsScratchStats() void {
+    get_rows_scratch_stats = .{};
+}
+
+pub fn snapshotGetRowsScratchStats() GetRowsScratchStats {
+    return get_rows_scratch_stats;
+}
+
+fn recordGetRowsScratchS1HostUpload(bytes: u64) void {
+    get_rows_scratch_stats.scratch_s1_host_upload_calls += 1;
+    get_rows_scratch_stats.scratch_s1_host_upload_bytes += bytes;
+}
+
+fn recordGetRowsScratchS1DeviceCopy(bytes: u64) void {
+    get_rows_scratch_stats.scratch_s1_device_copy_calls += 1;
+    get_rows_scratch_stats.scratch_s1_device_copy_bytes += bytes;
+}
+
+fn recordGetRowsScratchDstCopyback(bytes: u64) void {
+    get_rows_scratch_stats.scratch_dst_copyback_calls += 1;
+    get_rows_scratch_stats.scratch_dst_copyback_bytes += bytes;
+}
+
 fn calcSetRowsDispatchElements(ne: u64) [3]u32 {
     // `copy_to_quant.comp` handles SET_ROWS with local_size_x = 512 and flattens
     // workgroups as `(z * 262144 + y * 512 + x) * 512 + local_id`.
@@ -299,9 +333,11 @@ pub fn dispatchGetRows(
             // This avoids relying on implicit visibility between transfer and compute queues.
             if (s1.data != null) {
                 scratch_s1.data = s1.data;
+                recordGetRowsScratchS1HostUpload(s1_bytes);
                 scratch_s1_buf = buf_ctx.allocateAndUpload(&scratch_s1) catch return OpError.OutOfMemory;
             } else {
                 scratch_s1.data = null;
+                recordGetRowsScratchS1DeviceCopy(s1_bytes);
                 scratch_s1_buf = buf_ctx.allocateForTensor(&scratch_s1) catch return OpError.OutOfMemory;
                 const src1_buf = buf_ctx.getTensorBuffer(s1) orelse return OpError.InvalidTensor;
                 buffer.bufferCopy(scratch_s1_buf.?, 0, src1_buf, info1.offset, s1_bytes) catch return OpError.DispatchFailed;
@@ -323,6 +359,7 @@ pub fn dispatchGetRows(
             dst_copy_back.buf = buf_ctx.getTensorBuffer(dst) orelse return OpError.InvalidTensor;
             dst_copy_back.offset = info2.offset;
             dst_copy_back.size = dst_bytes;
+            recordGetRowsScratchDstCopyback(dst_bytes);
         }
     }
 
@@ -1129,6 +1166,27 @@ test "dispatchGetRows duplicates" {
             return error.TestFailed;
         }
     }
+}
+
+test "get_rows scratch stats capture routes" {
+    resetGetRowsScratchStats();
+
+    recordGetRowsScratchS1HostUpload(16);
+    recordGetRowsScratchS1DeviceCopy(32);
+    recordGetRowsScratchDstCopyback(64);
+
+    const stats = snapshotGetRowsScratchStats();
+    try std.testing.expectEqual(@as(u64, 1), stats.scratch_s1_host_upload_calls);
+    try std.testing.expectEqual(@as(u64, 16), stats.scratch_s1_host_upload_bytes);
+    try std.testing.expectEqual(@as(u64, 1), stats.scratch_s1_device_copy_calls);
+    try std.testing.expectEqual(@as(u64, 32), stats.scratch_s1_device_copy_bytes);
+    try std.testing.expectEqual(@as(u64, 1), stats.scratch_dst_copyback_calls);
+    try std.testing.expectEqual(@as(u64, 64), stats.scratch_dst_copyback_bytes);
+
+    resetGetRowsScratchStats();
+    const cleared = snapshotGetRowsScratchStats();
+    try std.testing.expectEqual(@as(u64, 0), cleared.scratch_s1_host_upload_calls);
+    try std.testing.expectEqual(@as(u64, 0), cleared.scratch_dst_copyback_calls);
 }
 
 test "dispatchGetRows f16 table promotes to f32 output" {

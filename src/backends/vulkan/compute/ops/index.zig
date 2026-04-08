@@ -77,6 +77,7 @@ pub const makeRopePushConstants = attention.makeRopePushConstants;
 
 pub const dispatchMulMat = matmul.dispatchMulMat;
 pub const dispatchMulMatId = matmul.dispatchMulMatId;
+pub const dispatchMulMatIdFused = matmul.dispatchMulMatIdFused;
 
 pub const dispatchAddId = misc.dispatchAddId;
 pub const dispatchSum = misc.dispatchSum;

@@ -17,7 +17,10 @@ const buffer_context = h.buffer_context;
 const context_mod = h.context_mod;
 const push_constants = h.push_constants;
 const OpError = h.OpError;
+const vk = h.vk;
 
+const computeMisalignInfo = h.computeMisalignInfo;
+const packUnaryMisalign = h.packUnaryMisalign;
 const toVkType = h.toVkType;
 const tensorNElements = h.tensorNElements;
 const initUnaryPushConstants = h.initUnaryPushConstants;
@@ -26,8 +29,158 @@ const strideInElements = h.strideInElements;
 const calcStandardElements = h.calcStandardElements;
 const getPipelineForOp = h.getPipelineForOp;
 const getPipelineForCopy = h.getPipelineForCopy;
+const dispatchPipeline = h.dispatchPipeline;
 const opDispatchUnaryPc = h.opDispatchUnaryPc;
 const opDispatchF32 = h.opDispatchF32;
+
+pub const RepeatScratchStats = struct {
+    f16_fallback_calls: u64 = 0,
+    src_scratch_bytes: u64 = 0,
+    dst_scratch_bytes: u64 = 0,
+};
+
+var repeat_scratch_stats: RepeatScratchStats = .{};
+
+pub fn resetRepeatScratchStats() void {
+    repeat_scratch_stats = .{};
+}
+
+pub fn snapshotRepeatScratchStats() RepeatScratchStats {
+    return repeat_scratch_stats;
+}
+
+fn recordRepeatScratchFallback(src_scratch_bytes: u64, dst_scratch_bytes: u64) void {
+    repeat_scratch_stats.f16_fallback_calls += 1;
+    repeat_scratch_stats.src_scratch_bytes += src_scratch_bytes;
+    repeat_scratch_stats.dst_scratch_bytes += dst_scratch_bytes;
+}
+
+fn descriptorInfoFromSubbuffer(buf: *buffer.VkBuffer, offset: u64, size: u64) vk.DescriptorBufferInfo {
+    return .{
+        .buffer = buf.buffer,
+        .offset = offset,
+        .range = size,
+    };
+}
+
+fn waitAndRecreateReusableScratch(
+    ctx: *graph.GraphComputeContext,
+    current: ?*buffer.VkBuffer,
+    size: u64,
+) OpError!*buffer.VkBuffer {
+    const dev = ctx.device orelse return OpError.NoDevice;
+
+    if (current) |buf| {
+        if (buf.size >= size) return buf;
+    }
+
+    const new_buf = buffer.createBufferDevice(dev.allocator, dev, size) catch |err| switch (err) {
+        error.OutOfMemory, error.AllocationFailed => return OpError.OutOfMemory,
+        else => return OpError.DispatchFailed,
+    };
+
+    if (current) |buf| {
+        buffer_context.deferDestroyBuffer(dev.idx, buf);
+    }
+
+    return new_buf;
+}
+
+fn ensureRepeatSrcScratchBuffer(ctx: *graph.GraphComputeContext, size: u64) OpError!*buffer.VkBuffer {
+    if (ctx.prealloc_x) |scratch| {
+        if (scratch.size >= size) {
+            ctx.prealloc_size_x = size;
+            return scratch;
+        }
+    }
+
+    ctx.prealloc_size_x = size;
+    ctx.prealloc_x = try waitAndRecreateReusableScratch(ctx, ctx.prealloc_x, size);
+    return ctx.prealloc_x.?;
+}
+
+fn ensureRepeatDstScratchBuffer(ctx: *graph.GraphComputeContext, size: u64) OpError!*buffer.VkBuffer {
+    if (ctx.prealloc_y) |scratch| {
+        if (scratch.size >= size) {
+            ctx.prealloc_size_y = size;
+            return scratch;
+        }
+    }
+
+    ctx.prealloc_size_y = size;
+    ctx.prealloc_y = try waitAndRecreateReusableScratch(ctx, ctx.prealloc_y, size);
+    return ctx.prealloc_y.?;
+}
+
+fn dispatchCopyToScratchBuffer(
+    ctx: *graph.GraphComputeContext,
+    src: *graph.GgmlTensor,
+    dst_meta: *const graph.GgmlTensor,
+    dst_buf: *buffer.VkBuffer,
+    dst_size: u64,
+) OpError!void {
+    const dev = ctx.device orelse return OpError.NoDevice;
+    const pip = getPipelineForCopy(ctx, toVkType(src.type_), toVkType(dst_meta.type_)) orelse return OpError.NoPipeline;
+
+    var pc = initUnaryPushConstants(src, dst_meta);
+    var ne: u32 = @intCast(tensorNElements(src));
+    if (toVkType(src.type_).isQuantized() and toVkType(dst_meta.type_).isQuantized()) {
+        const blck_size = toVkType(src.type_).blockSize();
+        const type_size = getTypeSize(toVkType(src.type_));
+        ne /= blck_size;
+        if ((type_size % 4) == 0) {
+            ne *= type_size / 4;
+        } else {
+            ne *= type_size / 2;
+        }
+    }
+    pc.ne = ne;
+
+    const src_info = try computeMisalignInfo(src, dev, getTypeSize(toVkType(src.type_)));
+    pc.misalign_offsets = try packUnaryMisalign(src_info.elem_offset, 0);
+
+    const desc_infos = [_]vk.DescriptorBufferInfo{
+        src_info.info,
+        descriptorInfoFromSubbuffer(dst_buf, 0, dst_size),
+    };
+
+    try dispatchPipeline(ctx, pip, &desc_infos, std.mem.asBytes(&pc), calcStandardElements(ne));
+}
+
+fn dispatchCopyFromScratchBuffer(
+    ctx: *graph.GraphComputeContext,
+    src_meta: *const graph.GgmlTensor,
+    src_buf: *buffer.VkBuffer,
+    src_size: u64,
+    dst: *graph.GgmlTensor,
+) OpError!void {
+    const dev = ctx.device orelse return OpError.NoDevice;
+    const pip = getPipelineForCopy(ctx, toVkType(src_meta.type_), toVkType(dst.type_)) orelse return OpError.NoPipeline;
+
+    var pc = initUnaryPushConstants(src_meta, dst);
+    var ne: u32 = @intCast(tensorNElements(src_meta));
+    if (toVkType(src_meta.type_).isQuantized() and toVkType(dst.type_).isQuantized()) {
+        const blck_size = toVkType(src_meta.type_).blockSize();
+        const type_size = getTypeSize(toVkType(src_meta.type_));
+        ne /= blck_size;
+        if ((type_size % 4) == 0) {
+            ne *= type_size / 4;
+        } else {
+            ne *= type_size / 2;
+        }
+    }
+    pc.ne = ne;
+
+    const dst_info = try computeMisalignInfo(dst, dev, getTypeSize(toVkType(dst.type_)));
+    pc.misalign_offsets = try packUnaryMisalign(0, dst_info.elem_offset);
+
+    const desc_infos = [_]vk.DescriptorBufferInfo{
+        descriptorInfoFromSubbuffer(src_buf, 0, src_size),
+        dst_info.info,
+    };
+
+    try dispatchPipeline(ctx, pip, &desc_infos, std.mem.asBytes(&pc), calcStandardElements(ne));
+}
 
 /// Dispatch repeat operation
 /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_repeat` (line 9809)
@@ -272,7 +425,7 @@ pub fn dispatchRepeat(
             // Check if we have an active submission
             const has_submission = compute_check.s != null;
             const cmd_buf_before: u64 = if (compute_check.s) |s| @intFromEnum(s.buffer) else 0;
-            const seqs_len = compute_check.seqs.items.len;
+            const seqs_len = compute_check.submission_count;
             std.debug.print("[CHECK_REPEAT_SRC #{}] BEFORE flush: has_submission={} cmd_buf={x} seqs_len={}\n", .{
                 check_count.n, has_submission, cmd_buf_before, seqs_len,
             });
@@ -282,7 +435,7 @@ pub fn dispatchRepeat(
             };
             context_mod.execute_staging_inputs(compute_check);
 
-            const seqs_after_end = compute_check.seqs.items.len;
+            const seqs_after_end = compute_check.submission_count;
             std.debug.print("[CHECK_REPEAT_SRC #{}] AFTER ctx_end: seqs_len={}\n", .{
                 check_count.n, seqs_after_end,
             });
@@ -385,8 +538,30 @@ pub fn dispatchRepeat(
     tmp_src_t.dims = s0.dims;
     tmp_src_t.strides = makeContigStrides(s0.dims, 4);
 
-    _ = buf_ctx.allocateForTensor(&tmp_src_t) catch return OpError.OutOfMemory;
-    defer buf_ctx.deferFreeTensorBuffer(&tmp_src_t);
+    const dev = ctx.device orelse return OpError.NoDevice;
+    const vkd = dev.vkd orelse return OpError.NoDevice;
+    const compute_ctx = ctx.compute_ctx orelse return OpError.NoDevice;
+
+    const tmp_src_bytes: u64 = @intCast(tmp_src_t.nbytes());
+
+    // 2) repeat_f32: tmp_src -> tmp_dst
+    var tmp_dst_t: graph.GgmlTensor = std.mem.zeroes(graph.GgmlTensor);
+    tmp_dst_t.type_ = .F32;
+    tmp_dst_t.dims = dst.dims;
+    tmp_dst_t.strides = makeContigStrides(dst.dims, 4);
+
+    const tmp_dst_bytes: u64 = @intCast(tmp_dst_t.nbytes());
+
+    if (ctx.prealloc_x_need_sync or ctx.prealloc_y_need_sync) {
+        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch return OpError.DispatchFailed;
+        ctx.prealloc_x_need_sync = false;
+        ctx.prealloc_y_need_sync = false;
+    }
+
+    const tmp_src_buf = try ensureRepeatSrcScratchBuffer(ctx, tmp_src_bytes);
+    const tmp_dst_buf = try ensureRepeatDstScratchBuffer(ctx, tmp_dst_bytes);
+
+    recordRepeatScratchFallback(tmp_src_bytes, tmp_dst_bytes);
 
     // Debug trace the copy push constants
     if (env.getString("GGML_TRACE_REPEAT_CPY") != null) {
@@ -444,25 +619,24 @@ pub fn dispatchRepeat(
         }
     }
 
-    try dispatchCpy(ctx, s0, &tmp_src_t);
-
-    // 2) repeat_f32: tmp_src -> tmp_dst
-    var tmp_dst_t: graph.GgmlTensor = std.mem.zeroes(graph.GgmlTensor);
-    tmp_dst_t.type_ = .F32;
-    tmp_dst_t.dims = dst.dims;
-    tmp_dst_t.strides = makeContigStrides(dst.dims, 4);
-
-    _ = buf_ctx.allocateForTensor(&tmp_dst_t) catch return OpError.OutOfMemory;
-    defer buf_ctx.deferFreeTensorBuffer(&tmp_dst_t);
+    try dispatchCopyToScratchBuffer(ctx, s0, &tmp_src_t, tmp_src_buf, tmp_src_bytes);
 
     var pc_f32 = initUnaryPushConstants(&tmp_src_t, &tmp_dst_t);
     pc_f32.ne = @intCast(dst_ne);
+    pc_f32.misalign_offsets = 0;
 
     const pip_repeat = getPipelineForOp(ctx, .repeat, .f32, .f32) orelse return OpError.NoPipeline;
-    try opDispatchUnaryPc(ctx, pip_repeat, &tmp_src_t, &tmp_dst_t, &pc_f32, .{ @intCast(dst_ne), 1, 1 });
+    const repeat_desc_infos = [_]vk.DescriptorBufferInfo{
+        descriptorInfoFromSubbuffer(tmp_src_buf, 0, tmp_src_bytes),
+        descriptorInfoFromSubbuffer(tmp_dst_buf, 0, tmp_dst_bytes),
+    };
+    try dispatchPipeline(ctx, pip_repeat, &repeat_desc_infos, std.mem.asBytes(&pc_f32), .{ @intCast(dst_ne), 1, 1 });
 
     // 3) Convert tmp_dst f32 -> dst
-    try dispatchCpy(ctx, &tmp_dst_t, dst);
+    try dispatchCopyFromScratchBuffer(ctx, &tmp_dst_t, tmp_dst_buf, tmp_dst_bytes, dst);
+
+    ctx.prealloc_x_need_sync = true;
+    ctx.prealloc_y_need_sync = true;
 
     // Check F16 REPEAT output
     if (env.getString("GGML_CHECK_REPEAT_F16_OUT") != null) {
@@ -836,4 +1010,21 @@ test "tensor ops: missing registry falls back to NoPipeline" {
     try std.testing.expectError(OpError.NoPipeline, dispatchUpscale(&ctx, &src0, &dst));
     try std.testing.expectError(OpError.NoPipeline, dispatchPad(&ctx, &src0, &dst));
     try std.testing.expectError(OpError.NoPipeline, dispatchRoll(&ctx, &src0, &dst));
+}
+
+test "repeat scratch stats capture f16 fallback usage" {
+    resetRepeatScratchStats();
+
+    recordRepeatScratchFallback(64, 128);
+
+    const stats = snapshotRepeatScratchStats();
+    try std.testing.expectEqual(@as(u64, 1), stats.f16_fallback_calls);
+    try std.testing.expectEqual(@as(u64, 64), stats.src_scratch_bytes);
+    try std.testing.expectEqual(@as(u64, 128), stats.dst_scratch_bytes);
+
+    resetRepeatScratchStats();
+    const cleared = snapshotRepeatScratchStats();
+    try std.testing.expectEqual(@as(u64, 0), cleared.f16_fallback_calls);
+    try std.testing.expectEqual(@as(u64, 0), cleared.src_scratch_bytes);
+    try std.testing.expectEqual(@as(u64, 0), cleared.dst_scratch_bytes);
 }

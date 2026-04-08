@@ -724,7 +724,7 @@ pub const P021_MAX_GQA_RATIO: u32 = 8;
 
 /// Number of topk-moe pipeline variants
 /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-pub const NUM_TOPK_MOE_PIPELINES: u32 = 16;
+pub const NUM_TOPK_MOE_PIPELINES: u32 = 10;
 
 // ============================================================================
 // TopK MoE Mode
@@ -743,9 +743,9 @@ pub const TopkMoeMode = enum(u32) {
 /// Convert number of fused ops to topk moe mode
 pub fn numAdditionalOpsToTopkMoeMode(num_ops: u32) ?TopkMoeMode {
     return switch (num_ops) {
-        10 => .early_softmax_norm,
-        5 => .early_softmax,
-        6 => .late_softmax,
+        9 => .early_softmax_norm,
+        4 => .early_softmax,
+        5 => .late_softmax,
         else => null,
     };
 }
@@ -964,9 +964,9 @@ test "OpDescriptor scale mode" {
 }
 
 test "numAdditionalOpsToTopkMoeMode" {
-    try std.testing.expectEqual(TopkMoeMode.early_softmax_norm, numAdditionalOpsToTopkMoeMode(10).?);
-    try std.testing.expectEqual(TopkMoeMode.early_softmax, numAdditionalOpsToTopkMoeMode(5).?);
-    try std.testing.expectEqual(TopkMoeMode.late_softmax, numAdditionalOpsToTopkMoeMode(6).?);
+    try std.testing.expectEqual(TopkMoeMode.early_softmax_norm, numAdditionalOpsToTopkMoeMode(9).?);
+    try std.testing.expectEqual(TopkMoeMode.early_softmax, numAdditionalOpsToTopkMoeMode(4).?);
+    try std.testing.expectEqual(TopkMoeMode.late_softmax, numAdditionalOpsToTopkMoeMode(5).?);
     try std.testing.expect(numAdditionalOpsToTopkMoeMode(3) == null);
 }
 
@@ -981,5 +981,5 @@ test "validateOp basic" {
 test "constants" {
     try std.testing.expectEqual(@as(u32, 8), MUL_MAT_VEC_MAX_COLS);
     try std.testing.expectEqual(@as(u32, 8), P021_MAX_GQA_RATIO);
-    try std.testing.expectEqual(@as(u32, 16), NUM_TOPK_MOE_PIPELINES);
+    try std.testing.expectEqual(@as(u32, 10), NUM_TOPK_MOE_PIPELINES);
 }

@@ -250,10 +250,74 @@ pub const VkSubmission = struct {
         self.wait_semaphores.deinit(allocator);
         self.signal_semaphores.deinit(allocator);
     }
+
+    pub fn reset(self: *VkSubmission, buffer: vk.CommandBuffer) void {
+        self.buffer = buffer;
+        self.wait_semaphores.clearRetainingCapacity();
+        self.signal_semaphores.clearRetainingCapacity();
+    }
 };
 
-// typedef std::vector<vk_submission> vk_sequence
-pub const VkSequence = std.ArrayList(VkSubmission);
+fn ensureReusableNestedArrayListSlots(
+    comptime T: type,
+    lists: *std.ArrayList(std.ArrayList(T)),
+    allocator: std.mem.Allocator,
+    count: usize,
+) !void {
+    try lists.ensureTotalCapacity(allocator, count);
+    while (lists.items.len < count) {
+        lists.appendAssumeCapacity(std.ArrayList(T).empty);
+    }
+
+    for (lists.items) |*item| {
+        item.clearRetainingCapacity();
+    }
+}
+
+fn deinitReusableNestedArrayLists(
+    comptime T: type,
+    lists: *std.ArrayList(std.ArrayList(T)),
+    allocator: std.mem.Allocator,
+) void {
+    for (lists.items) |*item| {
+        item.deinit(allocator);
+    }
+    lists.deinit(allocator);
+}
+
+const SubmitScratch = struct {
+    tl_wait_vals: std.ArrayList(std.ArrayList(u64)) = .empty,
+    tl_signal_vals: std.ArrayList(std.ArrayList(u64)) = .empty,
+    tl_wait_semaphores: std.ArrayList(std.ArrayList(vk.Semaphore)) = .empty,
+    tl_signal_semaphores: std.ArrayList(std.ArrayList(vk.Semaphore)) = .empty,
+    tl_submit_infos: std.ArrayList(vk.TimelineSemaphoreSubmitInfo) = .empty,
+    submit_infos: std.ArrayList(vk.SubmitInfo) = .empty,
+    stage_flags: std.ArrayList(std.ArrayList(vk.PipelineStageFlags)) = .empty,
+
+    fn begin(self: *SubmitScratch, allocator: std.mem.Allocator, reserve_size: usize) !void {
+        try ensureReusableNestedArrayListSlots(u64, &self.tl_wait_vals, allocator, reserve_size);
+        try ensureReusableNestedArrayListSlots(u64, &self.tl_signal_vals, allocator, reserve_size);
+        try ensureReusableNestedArrayListSlots(vk.Semaphore, &self.tl_wait_semaphores, allocator, reserve_size);
+        try ensureReusableNestedArrayListSlots(vk.Semaphore, &self.tl_signal_semaphores, allocator, reserve_size);
+        try ensureReusableNestedArrayListSlots(vk.PipelineStageFlags, &self.stage_flags, allocator, reserve_size);
+
+        try self.tl_submit_infos.ensureTotalCapacity(allocator, reserve_size);
+        self.tl_submit_infos.clearRetainingCapacity();
+
+        try self.submit_infos.ensureTotalCapacity(allocator, reserve_size);
+        self.submit_infos.clearRetainingCapacity();
+    }
+
+    fn deinit(self: *SubmitScratch, allocator: std.mem.Allocator) void {
+        deinitReusableNestedArrayLists(u64, &self.tl_wait_vals, allocator);
+        deinitReusableNestedArrayLists(u64, &self.tl_signal_vals, allocator);
+        deinitReusableNestedArrayLists(vk.Semaphore, &self.tl_wait_semaphores, allocator);
+        deinitReusableNestedArrayLists(vk.Semaphore, &self.tl_signal_semaphores, allocator);
+        deinitReusableNestedArrayLists(vk.PipelineStageFlags, &self.stage_flags, allocator);
+        self.tl_submit_infos.deinit(allocator);
+        self.submit_infos.deinit(allocator);
+    }
+};
 
 // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_context_struct`
 // Refactor: Renamed from VkContextStruct, removed pointer alias VkContext (was = *VkContext)
@@ -261,8 +325,9 @@ pub const VkContext = struct {
     // Current submission being recorded
     s: ?*VkSubmission = null,
 
-    // Sequences of submissions to execute
-    seqs: std.ArrayList(VkSequence),
+    // Reusable submission slots recorded during the current graph.
+    submissions: std.ArrayList(VkSubmission),
+    submission_count: usize = 0,
 
     // Index of exit tensor for early exit optimization
     exit_tensor_idx: i32 = -1,
@@ -281,11 +346,15 @@ pub const VkContext = struct {
     // Command pool for recording and submitting commands
     p: ?*queue_mod.VkCommandPool = null,
 
+    // Reusable scratch arrays used to build queue submissions without
+    // re-allocating nested vectors on every submit.
+    submit_scratch: SubmitScratch = .{},
+
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) VkContext {
         return .{
-            .seqs = std.ArrayList(VkSequence).empty,
+            .submissions = std.ArrayList(VkSubmission).empty,
             .in_memcpys = std.ArrayList(VkStagingMemcpy).empty,
             .out_memcpys = std.ArrayList(VkStagingMemcpy).empty,
             .memsets = std.ArrayList(VkStagingMemset).empty,
@@ -297,14 +366,12 @@ pub const VkContext = struct {
     }
 
     pub fn deinit(self: *VkContext) void {
-        // Deinit all sequences
-        for (self.seqs.items) |*seq| {
-            for (seq.items) |*submission| {
-                submission.deinit(self.allocator);
-            }
-            seq.deinit(self.allocator);
+        for (self.submissions.items) |*submission| {
+            submission.deinit(self.allocator);
         }
-        self.seqs.deinit(self.allocator);
+        self.submissions.deinit(self.allocator);
+
+        self.submit_scratch.deinit(self.allocator);
 
         // Deinit staging operations
         self.in_memcpys.deinit(self.allocator);
@@ -312,6 +379,27 @@ pub const VkContext = struct {
         self.memsets.deinit(self.allocator);
     }
 };
+
+fn activateSubmission(ctx: *VkContext, submission: VkSubmission) !*VkSubmission {
+    if (ctx.submission_count < ctx.submissions.items.len) {
+        const slot = &ctx.submissions.items[ctx.submission_count];
+        slot.reset(submission.buffer);
+        ctx.submission_count += 1;
+        return slot;
+    }
+
+    try ctx.submissions.append(ctx.allocator, submission);
+    ctx.submission_count += 1;
+    return &ctx.submissions.items[ctx.submission_count - 1];
+}
+
+fn resetRecordedSubmissions(ctx: *VkContext) void {
+    for (ctx.submissions.items[0..ctx.submission_count]) |*submission| {
+        submission.reset(.null_handle);
+    }
+    ctx.submission_count = 0;
+    ctx.s = null;
+}
 
 // One-time prealloc sync flag (parity with vendor's prealloc_*_need_sync bookkeeping)
 var prealloc_need_sync: bool = false;
@@ -519,7 +607,7 @@ pub fn submit(
     queue: vk.Queue,
 ) !void {
     // Empty submission case: just submit empty batch if fence provided
-    if (ctx.seqs.items.len == 0) {
+    if (ctx.submission_count == 0) {
         if (fence != .null_handle) {
             // Submit empty batch with fence
             vkd.queueSubmit(queue, null, fence) catch |err| {
@@ -534,134 +622,127 @@ pub fn submit(
     // This mirrors the vendor code's pattern of reserving space to prevent reallocation
     // and pointer invalidation during the build phase.
 
-    var tl_wait_vals = std.ArrayList(std.ArrayList(u64)).empty;
-    defer tl_wait_vals.deinit(ctx.allocator);
-
-    var tl_signal_vals = std.ArrayList(std.ArrayList(u64)).empty;
-    defer tl_signal_vals.deinit(ctx.allocator);
-
-    var tl_wait_semaphores = std.ArrayList(std.ArrayList(vk.Semaphore)).empty;
-    defer tl_wait_semaphores.deinit(ctx.allocator);
-
-    var tl_signal_semaphores = std.ArrayList(std.ArrayList(vk.Semaphore)).empty;
-    defer tl_signal_semaphores.deinit(ctx.allocator);
-
-    var tl_submit_infos = std.ArrayList(vk.TimelineSemaphoreSubmitInfo).empty;
-    defer tl_submit_infos.deinit(ctx.allocator);
-
-    var submit_infos = std.ArrayList(vk.SubmitInfo).empty;
-    defer submit_infos.deinit(ctx.allocator);
-
-    var stage_flags = std.ArrayList(std.ArrayList(vk.PipelineStageFlags)).empty;
-    defer stage_flags.deinit(ctx.allocator);
-
     // Calculate reserve size to minimize reallocation
-    var reserve_size: usize = 0;
-    for (ctx.seqs.items) |*seq| {
-        reserve_size += seq.items.len;
-    }
+    const reserve_size = ctx.submission_count;
 
-    try tl_wait_semaphores.ensureTotalCapacity(ctx.allocator, reserve_size);
-    try tl_wait_vals.ensureTotalCapacity(ctx.allocator, reserve_size);
-    try tl_signal_semaphores.ensureTotalCapacity(ctx.allocator, reserve_size);
-    try tl_signal_vals.ensureTotalCapacity(ctx.allocator, reserve_size);
-    try tl_submit_infos.ensureTotalCapacity(ctx.allocator, reserve_size);
-    try submit_infos.ensureTotalCapacity(ctx.allocator, reserve_size);
-    try stage_flags.ensureTotalCapacity(ctx.allocator, reserve_size);
+    const scratch = &ctx.submit_scratch;
+    try scratch.begin(ctx.allocator, reserve_size);
 
     var idx: i32 = -1;
 
     // Build timeline semaphore submission chain
-    for (ctx.seqs.items) |*sequence| {
-        for (sequence.items) |*submission| {
-            stage_flags.appendAssumeCapacity(std.ArrayList(vk.PipelineStageFlags).empty);
-            idx += 1;
-            const idx_usize: usize = @intCast(idx);
+    for (ctx.submissions.items[0..ctx.submission_count]) |*submission| {
+        idx += 1;
+        const idx_usize: usize = @intCast(idx);
 
-            tl_wait_vals.appendAssumeCapacity(std.ArrayList(u64).empty);
-            tl_wait_semaphores.appendAssumeCapacity(std.ArrayList(vk.Semaphore).empty);
-            tl_signal_vals.appendAssumeCapacity(std.ArrayList(u64).empty);
-            tl_signal_semaphores.appendAssumeCapacity(std.ArrayList(vk.Semaphore).empty);
+        const stage_flags = &scratch.stage_flags.items[idx_usize];
+        const tl_wait_vals = &scratch.tl_wait_vals.items[idx_usize];
+        const tl_wait_semaphores = &scratch.tl_wait_semaphores.items[idx_usize];
+        const tl_signal_vals = &scratch.tl_signal_vals.items[idx_usize];
+        const tl_signal_semaphores = &scratch.tl_signal_semaphores.items[idx_usize];
 
-            // Collect wait semaphores and their values
-            // Stage flags determine at which pipeline stage to wait for the semaphore
-            // For compute pipelines, wait at compute shader stage
-            for (submission.wait_semaphores.items) |*wait_sem| {
-                // Use compute shader stage as wait point - this is the standard
-                // for compute-only pipelines in Vulkan
-                try stage_flags.items[idx_usize].append(ctx.allocator, .{ .compute_shader_bit = true });
-                try tl_wait_vals.items[idx_usize].append(ctx.allocator, wait_sem.value);
-                try tl_wait_semaphores.items[idx_usize].append(ctx.allocator, wait_sem.s);
-            }
-
-            // Collect signal semaphores and their values
-            for (submission.signal_semaphores.items) |*signal_sem| {
-                try tl_signal_vals.items[idx_usize].append(ctx.allocator, signal_sem.value);
-                try tl_signal_semaphores.items[idx_usize].append(ctx.allocator, signal_sem.s);
-            }
-
-            // Create timeline semaphore submit info
-            const tl_si = vk.TimelineSemaphoreSubmitInfo{
-                .wait_semaphore_value_count = @intCast(tl_wait_vals.items[idx_usize].items.len),
-                .p_wait_semaphore_values = tl_wait_vals.items[idx_usize].items.ptr,
-                .signal_semaphore_value_count = @intCast(tl_signal_vals.items[idx_usize].items.len),
-                .p_signal_semaphore_values = tl_signal_vals.items[idx_usize].items.ptr,
-            };
-
-            try tl_submit_infos.append(ctx.allocator, tl_si);
-
-            // Create submit info with command buffer and semaphores.
-            // IMPORTANT: do not use a stack-backed `[1]vk.CommandBuffer` here.
-            // `vk.SubmitInfo.p_command_buffers` is consumed later by `queueSubmit()`,
-            // so the pointer must remain valid for the entire build+submit scope.
-            // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_submit`.
-            const si = vk.SubmitInfo{
-                .p_next = &tl_submit_infos.items[idx_usize],
-                .wait_semaphore_count = @intCast(tl_wait_semaphores.items[idx_usize].items.len),
-                .p_wait_semaphores = tl_wait_semaphores.items[idx_usize].items.ptr,
-                .p_wait_dst_stage_mask = stage_flags.items[idx_usize].items.ptr,
-                .command_buffer_count = 1,
-                .p_command_buffers = @ptrCast(&submission.buffer),
-                .signal_semaphore_count = @intCast(tl_signal_semaphores.items[idx_usize].items.len),
-                .p_signal_semaphores = tl_signal_semaphores.items[idx_usize].items.ptr,
-            };
-
-            try submit_infos.append(ctx.allocator, si);
+        // Collect wait semaphores and their values
+        // Stage flags determine at which pipeline stage to wait for the semaphore
+        // For compute pipelines, wait at compute shader stage
+        for (submission.wait_semaphores.items) |*wait_sem| {
+            // Use compute shader stage as wait point - this is the standard
+            // for compute-only pipelines in Vulkan
+            try stage_flags.append(ctx.allocator, .{ .compute_shader_bit = true });
+            try tl_wait_vals.append(ctx.allocator, wait_sem.value);
+            try tl_wait_semaphores.append(ctx.allocator, wait_sem.s);
         }
+
+        // Collect signal semaphores and their values
+        for (submission.signal_semaphores.items) |*signal_sem| {
+            try tl_signal_vals.append(ctx.allocator, signal_sem.value);
+            try tl_signal_semaphores.append(ctx.allocator, signal_sem.s);
+        }
+
+        // Create timeline semaphore submit info
+        const tl_si = vk.TimelineSemaphoreSubmitInfo{
+            .wait_semaphore_value_count = @intCast(tl_wait_vals.items.len),
+            .p_wait_semaphore_values = tl_wait_vals.items.ptr,
+            .signal_semaphore_value_count = @intCast(tl_signal_vals.items.len),
+            .p_signal_semaphore_values = tl_signal_vals.items.ptr,
+        };
+
+        scratch.tl_submit_infos.appendAssumeCapacity(tl_si);
+
+        // Create submit info with command buffer and semaphores.
+        // IMPORTANT: do not use a stack-backed `[1]vk.CommandBuffer` here.
+        // `vk.SubmitInfo.p_command_buffers` is consumed later by `queueSubmit()`,
+        // so the pointer must remain valid for the entire build+submit scope.
+        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_submit`.
+        const si = vk.SubmitInfo{
+            .p_next = &scratch.tl_submit_infos.items[idx_usize],
+            .wait_semaphore_count = @intCast(tl_wait_semaphores.items.len),
+            .p_wait_semaphores = tl_wait_semaphores.items.ptr,
+            .p_wait_dst_stage_mask = stage_flags.items.ptr,
+            .command_buffer_count = 1,
+            .p_command_buffers = @ptrCast(&submission.buffer),
+            .signal_semaphore_count = @intCast(tl_signal_semaphores.items.len),
+            .p_signal_semaphores = tl_signal_semaphores.items.ptr,
+        };
+
+        scratch.submit_infos.appendAssumeCapacity(si);
     }
 
     // Submit all submissions to the queue
-    const submits: ?[]const vk.SubmitInfo = if (submit_infos.items.len == 0) null else submit_infos.items;
+    const submits: ?[]const vk.SubmitInfo = if (scratch.submit_infos.items.len == 0) null else scratch.submit_infos.items;
     vkd.queueSubmit(queue, submits, fence) catch |err| {
         std.log.err("Queue submit failed: {}", .{err});
         return error.QueueSubmitFailed;
     };
 
-    // Clear sequences for next record phase
-    for (ctx.seqs.items) |*seq| {
-        for (seq.items) |*submission| {
-            submission.deinit(ctx.allocator);
-        }
-        seq.deinit(ctx.allocator);
-    }
-    ctx.seqs.clearRetainingCapacity();
+    resetRecordedSubmissions(ctx);
+}
 
-    // Cleanup temporary arrays
-    for (tl_wait_vals.items) |*item| {
-        item.deinit(ctx.allocator);
-    }
-    for (tl_signal_vals.items) |*item| {
-        item.deinit(ctx.allocator);
-    }
-    for (tl_wait_semaphores.items) |*item| {
-        item.deinit(ctx.allocator);
-    }
-    for (tl_signal_semaphores.items) |*item| {
-        item.deinit(ctx.allocator);
-    }
-    for (stage_flags.items) |*item| {
-        item.deinit(ctx.allocator);
-    }
+test "context: submit scratch retains nested capacities across begin" {
+    var scratch = SubmitScratch{};
+    defer scratch.deinit(std.testing.allocator);
+
+    try scratch.begin(std.testing.allocator, 2);
+    try scratch.tl_wait_vals.items[0].append(std.testing.allocator, 1);
+    try scratch.tl_signal_semaphores.items[1].append(std.testing.allocator, .null_handle);
+    try scratch.stage_flags.items[1].append(std.testing.allocator, .{ .compute_shader_bit = true });
+
+    const wait_capacity = scratch.tl_wait_vals.items[0].capacity;
+    const signal_capacity = scratch.tl_signal_semaphores.items[1].capacity;
+    const stage_capacity = scratch.stage_flags.items[1].capacity;
+
+    try scratch.begin(std.testing.allocator, 1);
+
+    try std.testing.expect(scratch.tl_wait_vals.items.len >= 2);
+    try std.testing.expectEqual(@as(usize, 0), scratch.tl_wait_vals.items[0].items.len);
+    try std.testing.expectEqual(@as(usize, 0), scratch.tl_signal_semaphores.items[1].items.len);
+    try std.testing.expectEqual(@as(usize, 0), scratch.stage_flags.items[1].items.len);
+    try std.testing.expect(scratch.tl_wait_vals.items[0].capacity >= wait_capacity);
+    try std.testing.expect(scratch.tl_signal_semaphores.items[1].capacity >= signal_capacity);
+    try std.testing.expect(scratch.stage_flags.items[1].capacity >= stage_capacity);
+    try std.testing.expectEqual(@as(usize, 0), scratch.submit_infos.items.len);
+    try std.testing.expectEqual(@as(usize, 0), scratch.tl_submit_infos.items.len);
+}
+
+test "context: recorded submissions retain semaphore capacities across reuse" {
+    var ctx = VkContext.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const first = try activateSubmission(&ctx, VkSubmission.init(std.testing.allocator, @enumFromInt(1)));
+    try first.wait_semaphores.append(std.testing.allocator, .{ .s = .null_handle, .value = 1 });
+    try first.signal_semaphores.append(std.testing.allocator, .{ .s = .null_handle, .value = 2 });
+
+    const wait_capacity = first.wait_semaphores.capacity;
+    const signal_capacity = first.signal_semaphores.capacity;
+
+    resetRecordedSubmissions(&ctx);
+
+    const second = try activateSubmission(&ctx, VkSubmission.init(std.testing.allocator, @enumFromInt(2)));
+    try std.testing.expectEqual(@as(usize, 1), ctx.submission_count);
+    try std.testing.expect(second.buffer == @as(vk.CommandBuffer, @enumFromInt(2)));
+    try std.testing.expectEqual(@as(usize, 0), second.wait_semaphores.items.len);
+    try std.testing.expectEqual(@as(usize, 0), second.signal_semaphores.items.len);
+    try std.testing.expect(second.wait_semaphores.capacity >= wait_capacity);
+    try std.testing.expect(second.signal_semaphores.capacity >= signal_capacity);
 }
 
 // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_wait_for_fence` (line 1872)
@@ -829,9 +910,8 @@ pub fn ctx_end(
 // Pattern:
 // 1. If context has active submission, end it first
 // 2. Call begin_submission to allocate new command buffer
-// 3. Add new VkSequence to context's sequence list (seqs)
-// 4. Set ctx->s to point to the submission within that sequence
-// This maintains proper ownership: sequences own submissions, ctx->s points into them
+// 3. Reuse or append a recorded submission slot in the context
+// 4. Set ctx->s to point to the active submission slot
 pub fn ctx_begin(
     ctx: *VkContext,
     device: vk.Device,
@@ -889,14 +969,7 @@ pub fn ctx_begin(
     const cmd_pool = ctx.p orelse return error.NoCommandPool;
     const new_submission = try begin_submission(cmd_pool, true, ctx.allocator, device, vkd);
 
-    // Add to sequences list - create a new sequence with single submission
-    var new_seq = std.ArrayList(VkSubmission).empty;
-    try new_seq.append(ctx.allocator, new_submission);
-    try ctx.seqs.append(ctx.allocator, new_seq);
-
-    // Update ctx.s to point into the newly added sequence's submission
-    const last_idx = ctx.seqs.items.len - 1;
-    ctx.s = &ctx.seqs.items[last_idx].items[0];
+    ctx.s = try activateSubmission(ctx, new_submission);
 }
 
 // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: staging operation execution (lines 6119-6125)

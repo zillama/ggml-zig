@@ -2723,6 +2723,131 @@ test "e2e: backendGraphCompute generic single-token GQA decode matches reference
     try expectSliceApproxEq("single-token gqa v_cache", actual.v_cache, expected.v_cache, 0.001);
 }
 
+test "e2e: backendGraphCompute repeated single-token GQA decode matches reference" {
+    const allocator = std.testing.allocator;
+
+    instance.instanceInit(allocator) catch return error.SkipZigTest;
+    defer instance.instanceDeinit();
+
+    _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
+    defer backend_mod.deinitRegistry();
+
+    if (!backend_mod.deviceSupportsOp(0, .rms_norm) or !backend_mod.deviceSupportsOp(0, .mul) or !backend_mod.deviceSupportsOp(0, .rope) or !backend_mod.deviceSupportsOp(0, .set_rows) or !backend_mod.deviceSupportsOp(0, .mul_mat) or !backend_mod.deviceSupportsOp(0, .diag_mask_inf) or !backend_mod.deviceSupportsOp(0, .soft_max) or !backend_mod.deviceSupportsOp(0, .scale)) {
+        return error.SkipZigTest;
+    }
+
+    if (buffer_context.getGlobalContext() == null) {
+        const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
+    }
+    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+
+    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    defer backend_mod.backendVkFree(allocator, vk_backend);
+
+    const head_dim: usize = 4;
+    const n_head: usize = 6;
+    const n_head_kv: usize = 2;
+    const n_tokens: usize = 1;
+    const n_past: usize = 3;
+    const n_ctx: i32 = 7;
+    const eps: f32 = 1e-5;
+    const rope_mode: i32 = 2;
+    const q_embed = head_dim * n_head;
+    const kv_embed = head_dim * n_head_kv;
+
+    var q_raw = [_]f32{0.0} ** (q_embed * n_tokens);
+    var k_raw = [_]f32{0.0} ** (kv_embed * n_tokens);
+    var v_cur = [_]f32{0.0} ** (kv_embed * n_tokens);
+    var q_scale = [_]f32{0.0} ** head_dim;
+    var k_scale = [_]f32{0.0} ** head_dim;
+
+    std.debug.assert((n_head % n_head_kv) == 0);
+
+    for (0..n_head) |head_idx| {
+        for (0..head_dim) |d| {
+            const idx_flat = d + head_dim * head_idx;
+            q_raw[idx_flat] = (@as(f32, @floatFromInt((head_idx * 11 + d * 7 + 5) % 31)) * 0.06) - 0.58;
+        }
+    }
+    for (0..n_head_kv) |head_idx| {
+        for (0..head_dim) |d| {
+            const idx_flat = d + head_dim * head_idx;
+            k_raw[idx_flat] = (@as(f32, @floatFromInt((head_idx * 13 + d * 5 + 9) % 27)) * 0.065) - 0.52;
+            v_cur[idx_flat] = (@as(f32, @floatFromInt((head_idx * 7 + d * 9 + 4) % 25)) * 0.055) - 0.46;
+        }
+    }
+
+    for (0..head_dim) |d| {
+        q_scale[d] = 0.91 + @as(f32, @floatFromInt(d)) * 0.05;
+        k_scale[d] = 1.07 - @as(f32, @floatFromInt(d)) * 0.06;
+    }
+
+    const positions = [_]i32{@intCast(n_past)};
+
+    var initial_k_cache = [_]f32{0.0} ** (kv_embed * @as(usize, @intCast(n_ctx)));
+    var initial_v_cache = [_]f32{0.0} ** (kv_embed * @as(usize, @intCast(n_ctx)));
+    for (0..@as(usize, @intCast(n_ctx))) |row| {
+        for (0..n_head_kv) |head_idx| {
+            for (0..head_dim) |d| {
+                const idx_flat = d + head_dim * head_idx + kv_embed * row;
+                initial_k_cache[idx_flat] = (@as(f32, @floatFromInt((row * 5 + head_idx * 7 + d * 4 + 3) % 39)) * 0.031) - 0.41;
+                initial_v_cache[idx_flat] = (@as(f32, @floatFromInt((row * 8 + head_idx * 6 + d * 5 + 2) % 43)) * 0.027) - 0.34;
+            }
+        }
+    }
+
+    const expected = try multiHeadNormedGqaDecodeReference(
+        allocator,
+        q_raw[0..],
+        k_raw[0..],
+        v_cur[0..],
+        q_scale[0..],
+        k_scale[0..],
+        positions[0..],
+        initial_k_cache[0..],
+        initial_v_cache[0..],
+        n_head,
+        n_head_kv,
+        n_past,
+        @intCast(n_ctx),
+        eps,
+        rope_mode,
+    );
+    defer allocator.free(expected.output);
+    defer allocator.free(expected.k_cache);
+    defer allocator.free(expected.v_cache);
+
+    for (0..32) |_| {
+        const actual = try runMultiHeadNormedGqaDecodeCase(
+            allocator,
+            buf_ctx,
+            vk_backend,
+            q_raw[0..],
+            k_raw[0..],
+            v_cur[0..],
+            q_scale[0..],
+            k_scale[0..],
+            positions[0..],
+            initial_k_cache[0..],
+            initial_v_cache[0..],
+            n_head,
+            n_head_kv,
+            @intCast(n_past),
+            n_ctx,
+            eps,
+            rope_mode,
+        );
+        defer allocator.free(actual.output);
+        defer allocator.free(actual.k_cache);
+        defer allocator.free(actual.v_cache);
+
+        try expectSliceApproxEq("repeated single-token gqa output", actual.output, expected.output, 0.03);
+        try expectSliceApproxEq("repeated single-token gqa k_cache", actual.k_cache, expected.k_cache, 0.02);
+        try expectSliceApproxEq("repeated single-token gqa v_cache", actual.v_cache, expected.v_cache, 0.001);
+    }
+}
+
 test "e2e: generic grouped-head decode full block logits match reference" {
     if (e2eVerbose()) {
         std.debug.print("\n=== E2E: generic grouped-head decode full block logits ===\n", .{});
@@ -3797,6 +3922,79 @@ test "e2e: backendGraphCompute MUL_MAT_ID single-expert route matches reference"
     }
 }
 
+test "e2e: backendGraphCompute reclaims MUL_MAT_ID scratch across repeated graphs" {
+    const allocator = std.testing.allocator;
+
+    instance.instanceInit(allocator) catch return error.SkipZigTest;
+    defer instance.instanceDeinit();
+
+    _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
+    defer backend_mod.deinitRegistry();
+
+    if (!backend_mod.deviceSupportsOp(0, .mul_mat_id)) {
+        return error.SkipZigTest;
+    }
+
+    if (buffer_context.getGlobalContext() == null) {
+        const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
+    }
+    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+
+    const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
+    defer ggml.ggml_free(ggml_ctx);
+
+    const K: i64 = 64;
+    const M: i64 = 64;
+    const N: i64 = 1;
+    const expert_count: i64 = 8;
+    const expert_slots: i64 = 1;
+
+    const weights = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, K, M, expert_count);
+    const input = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, K, N, expert_slots);
+    const ids = ggml.ggml_new_tensor_2d(ggml_ctx, .I32, N, expert_slots);
+    const out = ggml.ggml_mul_mat_id(ggml_ctx, weights, input, ids);
+
+    const host_weights = try allocator.alloc(f32, @intCast(K * M * expert_count));
+    defer allocator.free(host_weights);
+    const host_input = try allocator.alloc(f32, @intCast(K * N * expert_slots));
+    defer allocator.free(host_input);
+    const host_ids = try allocator.alloc(i32, @intCast(N * expert_slots));
+    defer allocator.free(host_ids);
+
+    for (0..host_weights.len) |i| {
+        host_weights[i] = @as(f32, @floatFromInt((i % 17) + 1)) * 0.0625;
+    }
+    for (0..host_input.len) |i| {
+        host_input[i] = @as(f32, @floatFromInt((i % 11) + 1)) * 0.125;
+    }
+    host_ids[0] = 3;
+
+    weights.data = @ptrCast(host_weights.ptr);
+    input.data = @ptrCast(host_input.ptr);
+    ids.data = @ptrCast(host_ids.ptr);
+
+    _ = try buf_ctx.allocateAndUpload(weights);
+    _ = try buf_ctx.allocateAndUpload(input);
+    _ = try buf_ctx.allocateAndUpload(ids);
+    _ = try buf_ctx.allocateForTensor(out);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 32);
+    defer cgraph.deinit(allocator);
+    try cgraph.build_forward_expand(out);
+
+    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    defer backend_mod.backendVkFree(allocator, vk_backend);
+
+    for (0..32) |_| {
+        try backend_mod.backendGraphCompute(vk_backend, @ptrCast(&cgraph));
+    }
+
+    const result = try readTensorF32(out, buf_ctx);
+    defer allocator.free(result);
+    try std.testing.expect(std.math.isFinite(result[0]));
+}
+
 test "e2e: backendGraphCompute routed MoE slice matches reference" {
     if (e2eVerbose()) {
         std.debug.print("\n=== E2E: backendGraphCompute routed MoE slice ===\n", .{});
@@ -4013,6 +4211,94 @@ test "e2e: backendGraphCompute routed MoE slice matches reference" {
         try expectSliceApproxEq("routed moe projected logits", actual_logits, expected_logits, 0.04);
         try expectArgmaxMatches("routed moe synthetic next-token", actual_logits, expected_logits);
     }
+}
+
+test "e2e: backendGraphCompute ARGSORT large path matches reference" {
+    const allocator = std.testing.allocator;
+
+    instance.instanceInit(allocator) catch return error.SkipZigTest;
+    defer instance.instanceDeinit();
+
+    _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
+    defer backend_mod.deinitRegistry();
+
+    if (!backend_mod.deviceSupportsOp(0, .argsort)) {
+        return error.SkipZigTest;
+    }
+
+    const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+    if (!dev.vulkan_memory_model) {
+        return error.SkipZigTest;
+    }
+
+    if (buffer_context.getGlobalContext() == null) {
+        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
+    }
+    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+
+    const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
+    defer ggml.ggml_free(ggml_ctx);
+
+    const ncols: i64 = (@as(i64, 1) << @intCast(dev.max_workgroup_size_log2)) + 257;
+    const nrows: i64 = 2;
+    const src = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, ncols, nrows);
+    const dst = ggml.ggml_argsort(ggml_ctx, src, .DESC);
+
+    const total: usize = @intCast(ncols * nrows);
+    const ncols_usize: usize = @intCast(ncols);
+    const nrows_usize: usize = @intCast(nrows);
+
+    const host_src = try allocator.alloc(f32, total);
+    defer allocator.free(host_src);
+    for (0..nrows_usize) |row| {
+        for (0..ncols_usize) |col| {
+            const idx = col + ncols_usize * row;
+            host_src[idx] = @as(f32, @floatFromInt((row + 1) * 1_000_003 - col * 17 - ((col * col) % 13)));
+        }
+    }
+    src.data = @ptrCast(host_src.ptr);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 16);
+    defer cgraph.deinit(allocator);
+    defer freeGraphBuffersForTest(allocator, &cgraph);
+    try cgraph.build_forward_expand(dst);
+
+    try allocateGraphBuffersForTest(allocator, buf_ctx, &cgraph);
+
+    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    defer backend_mod.backendVkFree(allocator, vk_backend);
+    try backend_mod.backendGraphCompute(vk_backend, @ptrCast(&cgraph));
+
+    const result = try readTensorI32(dst, buf_ctx);
+    defer allocator.free(result);
+
+    const expected = try allocator.alloc(i32, total);
+    defer allocator.free(expected);
+    const indices = try allocator.alloc(usize, ncols_usize);
+    defer allocator.free(indices);
+
+    const SortCtx = struct {
+        values: []const f32,
+
+        fn lessThan(ctx: @This(), lhs: usize, rhs: usize) bool {
+            return ctx.values[lhs] > ctx.values[rhs];
+        }
+    };
+
+    for (0..nrows_usize) |row| {
+        for (0..ncols_usize) |col| {
+            indices[col] = col;
+        }
+
+        const row_values = host_src[row * ncols_usize ..][0..ncols_usize];
+        std.sort.heap(usize, indices, SortCtx{ .values = row_values }, SortCtx.lessThan);
+
+        for (0..ncols_usize) |rank| {
+            expected[row * ncols_usize + rank] = @intCast(indices[rank]);
+        }
+    }
+
+    try std.testing.expectEqualSlices(i32, expected, result);
 }
 
 test "e2e: backendGraphCompute GET_ROWS q4_k dequantizes correctly (synthetic block)" {
@@ -4739,6 +5025,101 @@ test "e2e: mul_mat_vec decode-style view f16xf32 produces correct output" {
     }
 }
 
+test "e2e: mul_mat_vec decode-style view repeated uploads stay correct" {
+    const allocator = std.testing.allocator;
+
+    instance.instanceInit(allocator) catch return error.SkipZigTest;
+    defer instance.instanceDeinit();
+
+    _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
+    defer backend_mod.deinitRegistry();
+
+    if (!backend_mod.deviceSupportsOp(0, .mul_mat)) {
+        return error.SkipZigTest;
+    }
+
+    if (buffer_context.getGlobalContext() == null) {
+        const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
+    }
+    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+
+    const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
+    defer ggml.ggml_free(ggml_ctx);
+
+    const head_dim: usize = 8;
+    const n_ctx: usize = 8;
+
+    const v_cache = ggml.ggml_new_tensor_3d(ggml_ctx, .F16, @intCast(head_dim), @intCast(n_ctx), 1);
+    const probs = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(n_ctx), 1);
+
+    const nb1 = head_dim * @sizeOf(f16);
+    const nb2 = nb1;
+    const nb3 = v_cache.*.strides[2];
+
+    const v_cache_view = ggml.ggml_view_4d(ggml_ctx, v_cache, @intCast(head_dim), 1, @intCast(n_ctx), 1, nb1, nb2, nb3, 0);
+    const v_seq = ggml.ggml_permute(ggml_ctx, v_cache_view, 0, 2, 1, 3);
+    const v_perm = ggml.ggml_permute(ggml_ctx, v_seq, 1, 0, 2, 3);
+    const out = ggml.ggml_mul_mat(ggml_ctx, v_perm, probs);
+    out.mul_mat_set_prec(.F32);
+
+    const host_v = try allocator.alloc(f16, head_dim * n_ctx);
+    defer allocator.free(host_v);
+    const host_probs = try allocator.alloc(f32, n_ctx);
+    defer allocator.free(host_probs);
+
+    v_cache.data = @ptrCast(host_v.ptr);
+    probs.data = @ptrCast(host_probs.ptr);
+
+    _ = try buf_ctx.allocateAndUpload(v_cache);
+    _ = try buf_ctx.allocateAndUpload(probs);
+    _ = try buf_ctx.getOrAllocate(v_cache_view);
+    _ = try buf_ctx.allocateForTensor(v_seq);
+    _ = try buf_ctx.allocateForTensor(v_perm);
+    _ = try buf_ctx.allocateForTensor(out);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 24);
+    defer cgraph.deinit(allocator);
+    try cgraph.build_forward_expand(out);
+
+    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    defer backend_mod.backendVkFree(allocator, vk_backend);
+
+    for (0..32) |iter| {
+        var norm: f32 = 0;
+        for (0..n_ctx) |token_idx| {
+            const raw = @as(f32, @floatFromInt((iter * 7 + token_idx * 5 + 3) % 19)) + 1.0;
+            host_probs[token_idx] = raw;
+            norm += raw;
+
+            for (0..head_dim) |d| {
+                const idx: usize = d + head_dim * token_idx;
+                const value: f32 = (@as(f32, @floatFromInt((iter * 11 + token_idx * 5 + d * 3 + 2) % 29)) * 0.04) - 0.5;
+                host_v[idx] = @as(f16, @floatCast(value));
+            }
+        }
+
+        for (host_probs) |*value| {
+            value.* /= norm;
+        }
+
+        _ = try buf_ctx.allocateAndUpload(v_cache);
+        _ = try buf_ctx.allocateAndUpload(probs);
+        try backend_mod.backendGraphCompute(vk_backend, @ptrCast(&cgraph));
+
+        const got = try readTensorF32(out, buf_ctx);
+        defer allocator.free(got);
+
+        for (0..head_dim) |d| {
+            var acc: f32 = 0;
+            for (0..n_ctx) |token_idx| {
+                acc += @as(f32, host_v[d + head_dim * token_idx]) * host_probs[token_idx];
+            }
+            try std.testing.expectApproxEqAbs(acc, got[d], 1e-2);
+        }
+    }
+}
+
 test "e2e: mul_mat_vec p021 f16xf32 produces correct output" {
     if (e2eVerbose()) {
         std.debug.print("\n=== E2E: MUL_MAT (P021 F16 x F32 vec) ===\n", .{});
@@ -5078,6 +5459,120 @@ test "e2e: mul_mat_vec q6_kxf32 produces correct output" {
             acc += wv * host_x[k];
         }
         try std.testing.expectApproxEqAbs(acc, got[m], 1e-1);
+    }
+}
+
+test "e2e: mul_mat_vec q6_kxf32 repeated uploads stay correct" {
+    const allocator = std.testing.allocator;
+
+    instance.instanceInit(allocator) catch return error.SkipZigTest;
+    defer instance.instanceDeinit();
+
+    _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
+    defer backend_mod.deinitRegistry();
+
+    if (!backend_mod.deviceSupportsOp(0, .mul_mat)) {
+        return error.SkipZigTest;
+    }
+
+    if (buffer_context.getGlobalContext() == null) {
+        const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
+    }
+    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+
+    const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
+    defer ggml.ggml_free(ggml_ctx);
+
+    const K: usize = 256;
+    const M: usize = 8;
+
+    const w = ggml.ggml_new_tensor_2d(ggml_ctx, .Q6_K, @intCast(K), @intCast(M));
+    const x = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(K), 1);
+    const y = ggml.ggml_mul_mat(ggml_ctx, w, x);
+
+    const row_bytes: usize = ggml.ggml_type.row_size(.Q6_K, @intCast(K));
+    try std.testing.expectEqual(@as(usize, 210), row_bytes);
+
+    const host_w = try allocator.alloc(u8, row_bytes * M);
+    defer allocator.free(host_w);
+    const host_x = try allocator.alloc(f32, K);
+    defer allocator.free(host_x);
+
+    const BlockQ6K = extern struct {
+        ql: [128]u8,
+        qh: [64]u8,
+        scales: [16]i8,
+        d: f16,
+    };
+
+    for (0..M) |m| {
+        const row = host_w[m * row_bytes ..][0..row_bytes];
+        @memset(row, 0);
+        var blk: *BlockQ6K = @ptrCast(@alignCast(row.ptr));
+
+        blk.d = @as(f16, 1.0);
+        for (&blk.scales) |*s| s.* = 1;
+
+        for (0..2) |chunk128| {
+            const base_k: usize = chunk128 * 128;
+            for (0..32) |l| {
+                const k1: usize = base_k + l;
+                const k2: usize = base_k + l + 32;
+                const k3: usize = base_k + l + 64;
+                const k4: usize = base_k + l + 96;
+
+                const q1_raw: u8 = 32 + @as(u8, @intCast((k1 + m) & 0xF));
+                const q2_raw: u8 = 32 + @as(u8, @intCast((k2 + m) & 0xF));
+                const q3_raw: u8 = 32 + @as(u8, @intCast((k3 + m) & 0xF));
+                const q4_raw: u8 = 32 + @as(u8, @intCast((k4 + m) & 0xF));
+
+                const qh_byte: u8 = ((q1_raw >> 4) & 0x3) |
+                    (((q2_raw >> 4) & 0x3) << 2) |
+                    (((q3_raw >> 4) & 0x3) << 4) |
+                    (((q4_raw >> 4) & 0x3) << 6);
+
+                blk.qh[chunk128 * 32 + l] = qh_byte;
+                blk.ql[chunk128 * 64 + l] = (q1_raw & 0xF) | ((q3_raw & 0xF) << 4);
+                blk.ql[chunk128 * 64 + 32 + l] = (q2_raw & 0xF) | ((q4_raw & 0xF) << 4);
+            }
+        }
+    }
+
+    w.data = @ptrCast(host_w.ptr);
+    x.data = @ptrCast(host_x.ptr);
+
+    _ = try buf_ctx.allocateAndUpload(w);
+    _ = try buf_ctx.allocateAndUpload(x);
+    _ = try buf_ctx.allocateForTensor(y);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 32);
+    defer cgraph.deinit(allocator);
+    try cgraph.build_forward_expand(y);
+
+    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    defer backend_mod.backendVkFree(allocator, vk_backend);
+
+    for (0..32) |iter| {
+        for (0..K) |k| {
+            const base: f32 = @as(f32, @floatFromInt((k * 7 + iter * 11 + 3) % 29));
+            host_x[k] = (base - 14.0) * 0.015;
+        }
+
+        _ = try buf_ctx.allocateAndUpload(x);
+        try backend_mod.backendGraphCompute(vk_backend, @ptrCast(&cgraph));
+
+        const got = try readTensorF32(y, buf_ctx);
+        defer allocator.free(got);
+
+        for (0..M) |m| {
+            var acc: f32 = 0;
+            for (0..K) |k| {
+                const wv: f32 = @floatFromInt((k + m) & 0xF);
+                acc += wv * host_x[k];
+            }
+            try std.testing.expectApproxEqAbs(acc, got[m], 1e-1);
+        }
     }
 }
 

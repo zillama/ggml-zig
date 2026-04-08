@@ -151,6 +151,8 @@ pub fn dispatchArgsort(
     const s0 = src0 orelse return OpError.InvalidTensor;
     const dev = ctx.device orelse return OpError.NoDevice;
     const registry = &dev.pipeline_registry;
+    const vkd = dev.vkd orelse return OpError.NoDevice;
+    const compute_ctx = ctx.compute_ctx orelse return OpError.NoDevice;
 
     const ncols: u32 = @intCast(s0.dims[0]);
     if (ncols == 0) return OpError.InvalidTensor;
@@ -161,13 +163,19 @@ pub fn dispatchArgsort(
         ncols_padded <<= 1;
     }
 
-    const p = registry.getOrCreateArgsortPipeline(ncols_padded_log2) orelse {
+    const pipeline_idx = @min(ncols_padded_log2, constants.NUM_ARGSORT_PIPELINES - 1);
+    const small_pipeline = registry.getOrCreateArgsortPipeline(pipeline_idx);
+    const large_pipeline = registry.getOrCreateArgsortLargePipeline(pipeline_idx);
+    const use_small = ncols_padded_log2 <= dev.max_workgroup_size_log2 and small_pipeline != null;
+
+    if (!use_small and large_pipeline == null) {
         return OpError.NoPipeline;
-    };
+    }
 
     const nrows: u32 = @intCast(tensorNElements(s0) / ncols);
+    const max_groups_y: u32 = @intCast(dev.properties.limits.max_compute_work_group_count[1]);
     const order: u32 = @intCast(dst.op_params[0]);
-    const pc = push_constants.OpArgsortPushConstants{
+    const base_pc = push_constants.OpArgsortPushConstants{
         .ncols = ncols,
         .ncols_padded = ncols_padded,
         .ncols_padded_log2 = ncols_padded_log2,
@@ -179,11 +187,64 @@ pub fn dispatchArgsort(
         .inner_end = 100,
     };
 
-    try dispatchPipeline(ctx, p, &.{
-        getBufferInfo(s0, ctx.device.?),
-        getBufferInfo(dst, ctx.device.?),
-        getBufferInfo(dst, ctx.device.?),
-    }, std.mem.asBytes(&pc), .{ ncols_padded, nrows, 1 });
+    const src_info = getBufferInfo(s0, dev);
+    const dst_info = getBufferInfo(dst, dev);
+    const first_pipeline = if (use_small) small_pipeline.? else large_pipeline.?;
+
+    var tmp_info = dst_info;
+    if (!use_small) {
+        const scratch_size = @as(u64, ncols_padded) * @as(u64, nrows) * 2 * @sizeOf(i32);
+
+        if (ctx.prealloc_x_need_sync) {
+            context_mod.sync_buffers(null, compute_ctx, false, vkd) catch return OpError.DispatchFailed;
+            ctx.prealloc_x_need_sync = false;
+        }
+
+        const scratch = try ensureTopKScratchBuffer(ctx, scratch_size);
+        tmp_info = descriptorInfoFromSubbuffer(scratch, 0, scratch_size);
+    }
+
+    var first_pc = base_pc;
+    first_pc.outer_end = @min(ncols_padded_log2, dev.max_workgroup_size_log2);
+
+    try dispatchPipeline(ctx, first_pipeline, &.{ src_info, tmp_info, dst_info }, std.mem.asBytes(&first_pc), .{
+        ncols_padded,
+        @min(nrows, max_groups_y),
+        1,
+    });
+
+    if (!use_small) {
+        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch return OpError.DispatchFailed;
+
+        var outer = dev.max_workgroup_size_log2;
+        while (outer < ncols_padded_log2) : (outer += 1) {
+            var inner: u32 = 0;
+            while (inner < outer + 1) : (inner += 1) {
+                var pass_pc = base_pc;
+                pass_pc.outer_start = outer;
+                pass_pc.outer_end = outer + 1;
+                pass_pc.inner_start = inner;
+                pass_pc.inner_end = inner + 1;
+
+                var pass_pipeline = large_pipeline.?;
+                if (outer - inner < pipeline_idx) {
+                    pass_pc.inner_end = 100;
+                    inner = outer;
+                } else if (pipeline_idx >= 2) {
+                    pass_pipeline = registry.getOrCreateArgsortLargePipeline(pipeline_idx - 2) orelse large_pipeline.?;
+                }
+
+                try dispatchPipeline(ctx, pass_pipeline, &.{ src_info, tmp_info, dst_info }, std.mem.asBytes(&pass_pc), .{
+                    ncols_padded,
+                    @min(nrows, max_groups_y),
+                    1,
+                });
+                context_mod.sync_buffers(null, compute_ctx, false, vkd) catch return OpError.DispatchFailed;
+            }
+        }
+
+        ctx.prealloc_x_need_sync = true;
+    }
 }
 
 /// Dispatch im2col operation

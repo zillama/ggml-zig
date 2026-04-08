@@ -91,7 +91,9 @@ pub const dynamic_pipeline_map_field_specs = [_]DynamicPipelineMapFieldSpec{
     .{ .field_name = "binary_elementwise", .key_type = u64 },
     .{ .field_name = "unary_elementwise", .key_type = u64 },
     .{ .field_name = "argsort", .key_type = u32 },
+    .{ .field_name = "argsort_large", .key_type = u32 },
     .{ .field_name = "topk", .key_type = u32 },
+    .{ .field_name = "topk_moe", .key_type = u32 },
 };
 
 pub const matmul_family_slot_names = &.{
