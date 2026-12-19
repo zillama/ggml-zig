@@ -19,16 +19,16 @@ pub const PipelineStageFlags = vk.PipelineStageFlags;
 // Common presets for ggml-vulkan operations
 pub const PipelineStagePresets = struct {
     pub const ComputeAndTransfer = PipelineStageFlags{
-        .compute_shader_bit = true,
-        .transfer_bit = true,
+        .compute_shader = true,
+        .transfer = true,
     };
 
     pub const TransferOnly = PipelineStageFlags{
-        .transfer_bit = true,
+        .transfer = true,
     };
 
     pub const AllCommands = PipelineStageFlags{
-        .all_commands_bit = true,
+        .all_commands = true,
     };
 };
 
@@ -42,23 +42,23 @@ pub const AccessFlags = vk.AccessFlags;
 // Common presets from vendor ggml_vk_sync_buffers (line 2496)
 pub const AccessFlagsPresets = struct {
     pub const ShaderAndTransfer = AccessFlags{
-        .shader_read_bit = true,
-        .shader_write_bit = true,
-        .transfer_read_bit = true,
-        .transfer_write_bit = true,
+        .shader_read = true,
+        .shader_write = true,
+        .transfer_read = true,
+        .transfer_write = true,
     };
 
     pub const TransferReadWrite = AccessFlags{
-        .transfer_read_bit = true,
-        .transfer_write_bit = true,
+        .transfer_read = true,
+        .transfer_write = true,
     };
 
     pub const ShaderRead = AccessFlags{
-        .shader_read_bit = true,
+        .shader_read = true,
     };
 
     pub const ShaderWrite = AccessFlags{
-        .shader_write_bit = true,
+        .shader_write = true,
     };
 };
 
@@ -147,14 +147,14 @@ pub fn syncBuffers(ctx: *const TransferContext) !void {
     if (ctx.command_buffer == .null_handle) return error.NoCommandBuffer;
 
     const access_mask: vk.AccessFlags = if (ctx.transfer_only)
-        .{ .transfer_read_bit = true, .transfer_write_bit = true }
+        .{ .transfer_read = true, .transfer_write = true }
     else
-        .{ .shader_read_bit = true, .shader_write_bit = true, .transfer_read_bit = true, .transfer_write_bit = true };
+        .{ .shader_read = true, .shader_write = true, .transfer_read = true, .transfer_write = true };
 
     const stage_flags: vk.PipelineStageFlags = if (ctx.transfer_only)
-        .{ .transfer_bit = true }
+        .{ .transfer = true }
     else
-        .{ .compute_shader_bit = true, .transfer_bit = true };
+        .{ .compute_shader = true, .transfer = true };
 
     const memory_barrier = vk.MemoryBarrier{
         .src_access_mask = access_mask,
@@ -570,26 +570,26 @@ pub fn executeAllDeferred(ctx: *TransferContext) void {
 
 test "transfer: pipeline stage presets" {
     const compute = PipelineStagePresets.ComputeAndTransfer;
-    try std.testing.expect(compute.compute_shader_bit);
-    try std.testing.expect(compute.transfer_bit);
-    try std.testing.expect(!compute.vertex_shader_bit);
+    try std.testing.expect(compute.compute_shader);
+    try std.testing.expect(compute.transfer);
+    try std.testing.expect(!compute.vertex_shader);
 
     const transfer = PipelineStagePresets.TransferOnly;
-    try std.testing.expect(transfer.transfer_bit);
-    try std.testing.expect(!transfer.compute_shader_bit);
+    try std.testing.expect(transfer.transfer);
+    try std.testing.expect(!transfer.compute_shader);
 }
 
 test "transfer: access flag presets" {
     const shader = AccessFlagsPresets.ShaderAndTransfer;
-    try std.testing.expect(shader.shader_read_bit);
-    try std.testing.expect(shader.shader_write_bit);
-    try std.testing.expect(shader.transfer_read_bit);
-    try std.testing.expect(shader.transfer_write_bit);
+    try std.testing.expect(shader.shader_read);
+    try std.testing.expect(shader.shader_write);
+    try std.testing.expect(shader.transfer_read);
+    try std.testing.expect(shader.transfer_write);
 
     const transfer = AccessFlagsPresets.TransferReadWrite;
-    try std.testing.expect(transfer.transfer_read_bit);
-    try std.testing.expect(transfer.transfer_write_bit);
-    try std.testing.expect(!transfer.shader_read_bit);
+    try std.testing.expect(transfer.transfer_read);
+    try std.testing.expect(transfer.transfer_write);
+    try std.testing.expect(!transfer.shader_read);
 }
 
 test "transfer: context reset clears pending queues" {
@@ -659,7 +659,7 @@ test "transfer: direct strided write packs rows contiguously" {
         .memory_property_flags = memory.MemoryPropertyPresets.HostVisibleCoherent.toInt(),
     };
 
-    var backing: [64]u8 = [_]u8{0} ** 64;
+    var backing: [64]u8 = @as([64]u8, @splat(0));
     buf.ptr = backing[0..].ptr;
 
     const src = [_]u8{ 1, 2, 3, 99, 4, 5, 6, 99 };

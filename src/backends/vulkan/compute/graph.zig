@@ -30,7 +30,7 @@ const utils = @import("../utils.zig");
 /// Convert ggml_type to Vulkan GgmlType
 /// The main tensor uses ggml_type (i32-based enum) but Vulkan backend uses GgmlType (u32-based)
 fn toVkType(t: @import("../../../types.zig").ggml_type) ops.GgmlType {
-    return @enumFromInt(@as(u32, @intCast(@intFromEnum(t))));
+    return @fromBackingInt(@intCast(@as(u32, @intCast(@backingInt(t)))));
 }
 
 // ============================================================================
@@ -1135,7 +1135,7 @@ fn dispatchMultiAdd(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, 
         }
 
         // Collect all input tensors and destination
-        var inputs: [8]?*GgmlTensor = [_]?*GgmlTensor{null} ** 8;
+        var inputs: [8]?*GgmlTensor = @as([8]?*GgmlTensor, @splat(null));
         var dst_tensor: ?*GgmlTensor = null;
 
         var i: usize = 0;
@@ -1478,13 +1478,13 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
             const src_name_ptr = &src.name;
             const src_name_slice = std.mem.sliceTo(src_name_ptr, 0);
             std.debug.print("[PRE_RMS] src name='{s}' type={d} op={d} dims=[{d},{d},{d},{d}]\n", .{
-                src_name_slice, @intFromEnum(src.type_), @intFromEnum(src.op), src.dims[0], src.dims[1], src.dims[2], src.dims[3],
+                src_name_slice, @backingInt(src.type_), @backingInt(src.op), src.dims[0], src.dims[1], src.dims[2], src.dims[3],
             });
             // Print what produces this tensor
             if (src.src[0]) |parent0| {
                 const p0_name = std.mem.sliceTo(&parent0.name, 0);
                 std.debug.print("[PRE_RMS] src.src[0] name='{s}' op={d} type={d}\n", .{
-                    p0_name, @intFromEnum(parent0.op), @intFromEnum(parent0.type_),
+                    p0_name, @backingInt(parent0.op), @backingInt(parent0.type_),
                 });
             }
             // Read input buffer
@@ -1510,7 +1510,7 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
         const rms_name_ptr = &rms_node.name;
         const rms_name_slice = std.mem.sliceTo(rms_name_ptr, 0);
         std.debug.print("[PRE_RMS] dst name='{s}' type={d} dims=[{d},{d},{d},{d}]\n", .{
-            rms_name_slice, @intFromEnum(rms_node.type_), rms_node.dims[0], rms_node.dims[1], rms_node.dims[2], rms_node.dims[3],
+            rms_name_slice, @backingInt(rms_node.type_), rms_node.dims[0], rms_node.dims[1], rms_node.dims[2], rms_node.dims[3],
         });
     }
     try dispatchRmsNorm(ctx, rms_src, rms_node);
@@ -1770,8 +1770,8 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
             std.debug.print(
                 "[QK_NORM] fused_rms_mul_rope: rms_src dims=[{d},{d},{d},{d}] type={d} scale dims=[{d},{d},{d},{d}] type={d} eps={d:.8}\n",
                 .{
-                    rms_src.dims[0], rms_src.dims[1], rms_src.dims[2], rms_src.dims[3], @intFromEnum(rms_src.type_),
-                    scale_t.dims[0], scale_t.dims[1], scale_t.dims[2], scale_t.dims[3], @intFromEnum(scale_t.type_),
+                    rms_src.dims[0], rms_src.dims[1], rms_src.dims[2], rms_src.dims[3], @backingInt(rms_src.type_),
+                    scale_t.dims[0], scale_t.dims[1], scale_t.dims[2], scale_t.dims[3], @backingInt(scale_t.type_),
                     eps,
                 },
             );
@@ -2070,9 +2070,9 @@ fn dispatchMulMatFused(ctx: *GraphComputeContext, cgraph: *const ComputationGrap
     const fused_ptr = cgraph.getNode(node_idx + 1) orelse return GraphComputeError.InvalidGraph;
     const fused_node: *GgmlTensor = @ptrCast(@alignCast(fused_ptr));
 
-    const fusion_type = if (@intFromEnum(fused_node.op) == @intFromEnum(types.ggml_op.ADD))
+    const fusion_type = if (@backingInt(fused_node.op) == @backingInt(types.ggml_op.ADD))
         "ADD"
-    else if (@intFromEnum(fused_node.op) == @intFromEnum(types.ggml_op.MUL))
+    else if (@backingInt(fused_node.op) == @backingInt(types.ggml_op.MUL))
         "MUL"
     else
         "UNKNOWN";
@@ -2103,9 +2103,9 @@ fn dispatchMulMatFused(ctx: *GraphComputeContext, cgraph: *const ComputationGrap
     // Barrier: MUL_MAT output -> ADD/MUL input
     try insertComputeBarrier(ctx);
 
-    if (@intFromEnum(fused_node.op) == @intFromEnum(types.ggml_op.ADD)) {
+    if (@backingInt(fused_node.op) == @backingInt(types.ggml_op.ADD)) {
         try dispatchAdd(ctx, mm_node, bias_or_scale, fused_node);
-    } else if (@intFromEnum(fused_node.op) == @intFromEnum(types.ggml_op.MUL)) {
+    } else if (@backingInt(fused_node.op) == @backingInt(types.ggml_op.MUL)) {
         try dispatchMul(ctx, mm_node, bias_or_scale, fused_node);
     }
     // Mark that we've consumed the fused node

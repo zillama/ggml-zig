@@ -187,8 +187,8 @@ pub fn insertComputeToTransferBarrier(
     buffer_barrier: *buffer_mod.VkBuffer,
 ) void {
     const barrier = vk.BufferMemoryBarrier{
-        .src_access_mask = .{ .shader_write_bit = true },
-        .dst_access_mask = .{ .transfer_read_bit = true },
+        .src_access_mask = .{ .shader_write = true },
+        .dst_access_mask = .{ .transfer_read = true },
         .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
         .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
         .buffer = buffer_barrier.vk_buffer.?,
@@ -198,8 +198,8 @@ pub fn insertComputeToTransferBarrier(
 
     vkd.cmdPipelineBarrier(
         cmd_buffer,
-        .{ .compute_shader_bit = true }, // src stage
-        .{ .transfer_bit = true }, // dst stage
+        .{ .compute_shader = true }, // src stage
+        .{ .transfer = true }, // dst stage
         .{}, // dependency flags
         null, // memory barriers
         &.{barrier}, // buffer barriers
@@ -214,8 +214,8 @@ pub fn insertTransferToComputeBarrier(
     buffer_barrier: *buffer_mod.VkBuffer,
 ) void {
     const barrier = vk.BufferMemoryBarrier{
-        .src_access_mask = .{ .transfer_write_bit = true },
-        .dst_access_mask = .{ .shader_read_bit = true },
+        .src_access_mask = .{ .transfer_write = true },
+        .dst_access_mask = .{ .shader_read = true },
         .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
         .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
         .buffer = buffer_barrier.vk_buffer.?,
@@ -225,8 +225,8 @@ pub fn insertTransferToComputeBarrier(
 
     vkd.cmdPipelineBarrier(
         cmd_buffer,
-        .{ .transfer_bit = true }, // src stage
-        .{ .compute_shader_bit = true }, // dst stage
+        .{ .transfer = true }, // src stage
+        .{ .compute_shader = true }, // dst stage
         .{},
         null,
         &.{barrier},
@@ -253,7 +253,7 @@ pub const AsyncCommandPool = struct {
         queue_family: u32,
     ) !AsyncCommandPool {
         const pool_info = vk.CommandPoolCreateInfo{
-            .flags = .{ .reset_command_buffer_bit = true },
+            .flags = .{ .reset_command_buffer = true },
             .queue_family_index = queue_family,
         };
 

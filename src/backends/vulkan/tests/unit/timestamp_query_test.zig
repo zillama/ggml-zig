@@ -30,7 +30,7 @@ test "timestamp: basic query pool + cmdWriteTimestamp" {
 
     var compute_family: ?u32 = null;
     for (queue_families, 0..) |family, i| {
-        if (!family.queue_flags.compute_bit) continue;
+        if (!family.queue_flags.compute) continue;
         if (family.timestamp_valid_bits == 0) continue;
         compute_family = @intCast(i);
         break;
@@ -64,7 +64,7 @@ test "timestamp: basic query pool + cmdWriteTimestamp" {
     const queue_handle = vkd.getDeviceQueue(logical_device, compute_family.?, 0);
 
     const pool_info = vk.CommandPoolCreateInfo{
-        .flags = .{ .reset_command_buffer_bit = true },
+        .flags = .{ .reset_command_buffer = true },
         .queue_family_index = compute_family.?,
     };
 
@@ -85,16 +85,16 @@ test "timestamp: basic query pool + cmdWriteTimestamp" {
     defer tq.deinit(vkd, logical_device);
 
     const begin_info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
 
     try vkd.beginCommandBuffer(cmd, &begin_info);
     tq.cmdResetAll(vkd, cmd);
 
-    tq.cmdWrite(vkd, cmd, .{ .top_of_pipe_bit = true }, 0);
+    tq.cmdWrite(vkd, cmd, .{ .top_of_pipe = true }, 0);
     // No-op region.
-    tq.cmdWrite(vkd, cmd, .{ .bottom_of_pipe_bit = true }, 1);
+    tq.cmdWrite(vkd, cmd, .{ .bottom_of_pipe = true }, 1);
 
     try vkd.endCommandBuffer(cmd);
 

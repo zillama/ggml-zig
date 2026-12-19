@@ -228,7 +228,7 @@ test "queue: init create copy and cleanup preserve expected state" {
     try std.testing.expect(queue.cmd_pool.initialized);
     try std.testing.expect(queue.cmd_pool.allocator != null);
 
-    const fake_handle: vk.Queue = @enumFromInt(1);
+    const fake_handle: vk.Queue = @fromBackingInt(@intCast(1));
     create(&queue, 5, StageFlags.Transfer, false, fake_handle);
     try std.testing.expectEqual(@as(u32, 5), queue.queue_family_index);
     try std.testing.expectEqual(StageFlags.Transfer, queue.stage_flags);
@@ -246,8 +246,8 @@ test "queue: init create copy and cleanup preserve expected state" {
     try std.testing.expectEqual(fake_handle, copied.queue);
     try std.testing.expectEqual(@as(u32, 7), copied.cmd_pool.cmd_buffer_idx);
 
-    set_handle(&copied, @enumFromInt(2));
-    try std.testing.expectEqual(@as(vk.Queue, @enumFromInt(2)), copied.queue);
+    set_handle(&copied, @fromBackingInt(@intCast(2)));
+    try std.testing.expectEqual(@as(vk.Queue, @fromBackingInt(@intCast(2))), copied.queue);
 
     queue.cmd_pool.cmd_buffer_idx = CleanupFrequency;
     maybe_cleanup_command_pool(&queue.cmd_pool);
@@ -266,26 +266,26 @@ test "queue: init create copy and cleanup preserve expected state" {
 
 test "queue: find_queue_family_index prefers avoid-free non-compute queues" {
     const families = [_]vk.QueueFamilyProperties{
-        makeQueueFamilyProps(.{ .compute_bit = true, .graphics_bit = true }, 1),
-        makeQueueFamilyProps(.{ .compute_bit = true }, 1),
+        makeQueueFamilyProps(.{ .compute = true, .graphics = true }, 1),
+        makeQueueFamilyProps(.{ .compute = true }, 1),
     };
 
-    const idx = try find_queue_family_index(&families, .{ .compute_bit = true }, .{ .graphics_bit = true }, 0, 1);
+    const idx = try find_queue_family_index(&families, .{ .compute = true }, .{ .graphics = true }, 0, 1);
     try std.testing.expectEqual(@as(u32, 1), idx);
 }
 
 test "queue: find_queue_family_index falls back to compute queue or errors" {
     const no_transfer_families = [_]vk.QueueFamilyProperties{
-        makeQueueFamilyProps(.{ .compute_bit = true, .graphics_bit = true }, 1),
-        makeQueueFamilyProps(.{ .graphics_bit = true }, 1),
+        makeQueueFamilyProps(.{ .compute = true, .graphics = true }, 1),
+        makeQueueFamilyProps(.{ .graphics = true }, 1),
     };
 
-    const fallback_idx = try find_queue_family_index(&no_transfer_families, .{ .transfer_bit = true }, .{ .graphics_bit = true }, 0, 1);
+    const fallback_idx = try find_queue_family_index(&no_transfer_families, .{ .transfer = true }, .{ .graphics = true }, 0, 1);
     try std.testing.expectEqual(@as(u32, 0), fallback_idx);
 
     const bad_families = [_]vk.QueueFamilyProperties{
-        makeQueueFamilyProps(.{ .graphics_bit = true }, 1),
+        makeQueueFamilyProps(.{ .graphics = true }, 1),
     };
 
-    try std.testing.expectError(QueueFamilyError.NoSuitableQueueFamily, find_queue_family_index(&bad_families, .{ .compute_bit = true }, .{}, -1, 1));
+    try std.testing.expectError(QueueFamilyError.NoSuitableQueueFamily, find_queue_family_index(&bad_families, .{ .compute = true }, .{}, -1, 1));
 }

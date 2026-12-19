@@ -50,8 +50,8 @@ fn opFromOpaque(op_ptr: *anyopaque) ?struct { op: GgmlOp, ne1: i64, ne2: i64 } {
     if ((addr & (@alignOf(ggml_tensor) - 1)) != 0) return null;
 
     const t: *const ggml_tensor = @ptrCast(@alignCast(op_ptr));
-    const op_u32: u32 = @intCast(@intFromEnum(t.op));
-    const op: GgmlOp = @enumFromInt(op_u32);
+    const op_u32: u32 = @intCast(@backingInt(t.op));
+    const op: GgmlOp = @fromBackingInt(@intCast(op_u32));
     return .{ .op = op, .ne1 = t.dims[1], .ne2 = t.dims[2] };
 }
 
@@ -555,7 +555,7 @@ fn trackedMulMatBytes(node: *const ggml_root.ggml_tensor_struct) u64 {
 }
 
 fn toComputeType(t: ggml_type) compute_ops.GgmlType {
-    return @enumFromInt(@as(u32, @intCast(@intFromEnum(t))));
+    return @fromBackingInt(@intCast(@as(u32, @intCast(@backingInt(t)))));
 }
 
 fn supportsQ8_1MatVecSrcTypeBackend(src0_type: compute_ops.GgmlType) bool {
@@ -1875,7 +1875,7 @@ pub fn getDeviceMemory(dev_idx: usize, free: *u64, total: *u64) void {
             var i: usize = 0;
             while (i < heap_count and i < membudget_props.heap_budget.len) : (i += 1) {
                 const heap = mem_props.memory_heaps[i];
-                if (!heap.flags.device_local_bit) continue;
+                if (!heap.flags.device_local) continue;
 
                 const b = membudget_props.heap_budget[i];
                 const u = membudget_props.heap_usage[i];
@@ -1903,7 +1903,7 @@ pub fn getDeviceMemory(dev_idx: usize, free: *u64, total: *u64) void {
 
     // Sum up device-local heap sizes
     for (mem_props.memory_heaps[0..mem_props.memory_heap_count]) |heap| {
-        if (heap.flags.device_local_bit) {
+        if (heap.flags.device_local) {
             total.* += heap.size;
             // Without VK_EXT_memory_budget, assume all is free
             free.* += heap.size;
@@ -2654,7 +2654,7 @@ fn optimizeGraphOrder(
 /// Get or create the global Vulkan backend registry
 /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_reg` (line 14255)
 pub fn getRegistry(allocator: std.mem.Allocator) !*BackendRegistry {
-    std.Io.Threaded.mutexLock(&registry_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&registry_mutex);
     defer std.Io.Threaded.mutexUnlock(&registry_mutex);
 
     if (global_registry) |reg| {
@@ -2669,7 +2669,7 @@ pub fn getRegistry(allocator: std.mem.Allocator) !*BackendRegistry {
 
 /// Cleanup global registry
 pub fn deinitRegistry() void {
-    std.Io.Threaded.mutexLock(&registry_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&registry_mutex);
     defer std.Io.Threaded.mutexUnlock(&registry_mutex);
 
     if (global_registry) |reg| {
@@ -2779,7 +2779,7 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
             // One-time note so users can confirm multi-device scheduling is engaged.
             // Detailed per-device submit/migration counters are available via:
             // `GGML_VK_MULTI_DEVICE_STATS_EVERY_GRAPH=1`.
-            std.Io.Threaded.mutexLock(&multi_device_log_mutex);
+            std.Io.Threaded.mutexLockUncancelable(&multi_device_log_mutex);
             const should_log = !multi_device_logged;
             if (should_log) multi_device_logged = true;
             std.Io.Threaded.mutexUnlock(&multi_device_log_mutex);
@@ -2825,8 +2825,8 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
     // transfer completes - not that the data is visible across queues.
     if (vkctx.s) |submission| {
         const memory_barrier = vk.MemoryBarrier{
-            .src_access_mask = .{ .transfer_write_bit = true },
-            .dst_access_mask = .{ .shader_read_bit = true },
+            .src_access_mask = .{ .transfer_write = true },
+            .dst_access_mask = .{ .shader_read = true },
         };
 
         // DEBUG: Trace barrier insertion
@@ -2836,8 +2836,8 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
 
         vkd.cmdPipelineBarrier(
             submission.buffer,
-            .{ .transfer_bit = true }, // srcStageMask
-            .{ .compute_shader_bit = true }, // dstStageMask
+            .{ .transfer = true }, // srcStageMask
+            .{ .compute_shader = true }, // dstStageMask
             .{}, // dependencyFlags
             &.{memory_barrier}, // pMemoryBarriers
             null, // pBufferMemoryBarriers
@@ -3878,13 +3878,13 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         // the compute queue.
         if (vkctx.s) |submission| {
             const memory_barrier = vk.MemoryBarrier{
-                .src_access_mask = .{ .transfer_write_bit = true },
-                .dst_access_mask = .{ .shader_read_bit = true },
+                .src_access_mask = .{ .transfer_write = true },
+                .dst_access_mask = .{ .shader_read = true },
             };
             vkd.cmdPipelineBarrier(
                 submission.buffer,
-                .{ .transfer_bit = true }, // srcStageMask
-                .{ .compute_shader_bit = true }, // dstStageMask
+                .{ .transfer = true }, // srcStageMask
+                .{ .compute_shader = true }, // dstStageMask
                 .{}, // dependencyFlags
                 &.{memory_barrier}, // pMemoryBarriers
                 null, // pBufferMemoryBarriers
@@ -4276,9 +4276,9 @@ test "backend: graph scratch current set flags reset across reuse" {
 }
 
 test "BackendDevType values" {
-    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(BackendDevType.cpu));
-    try std.testing.expectEqual(@as(u32, 1), @intFromEnum(BackendDevType.gpu));
-    try std.testing.expectEqual(@as(u32, 2), @intFromEnum(BackendDevType.igpu));
+    try std.testing.expectEqual(@as(u32, 0), @backingInt(BackendDevType.cpu));
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(BackendDevType.gpu));
+    try std.testing.expectEqual(@as(u32, 2), @backingInt(BackendDevType.igpu));
 }
 
 test "deviceSupportsOp basic ops" {

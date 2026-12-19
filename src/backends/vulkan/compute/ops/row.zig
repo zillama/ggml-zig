@@ -179,7 +179,7 @@ pub fn dispatchGetRows(
             if (buf_ctx.getTensorBuffer(s1)) |buf| {
                 const base_off = buf_ctx.getTensorOffset(s1);
                 std.debug.print("[GET_ROWS] src1 buffer: handle={x} base_off={} view_offs={}\n", .{
-                    @intFromEnum(buf.buffer), base_off, s1.view_offs,
+                    @backingInt(buf.buffer), base_off, s1.view_offs,
                 });
                 // Try to read and print ALL token indices from host data
                 if (s1.data) |data_ptr| {
@@ -268,19 +268,19 @@ pub fn dispatchGetRows(
             if (buf_ctx.getTensorBuffer(s0)) |buf0| {
                 const off0 = buf_ctx.getTensorOffset(s0);
                 std.debug.print("[GET_ROWS] desc[0] src0: buf={x} off={d} view_offs={d} desc_off={d}\n", .{
-                    @intFromEnum(buf0.buffer), off0, s0.view_offs, off0 + @as(u64, @intCast(s0.view_offs)),
+                    @backingInt(buf0.buffer), off0, s0.view_offs, off0 + @as(u64, @intCast(s0.view_offs)),
                 });
             }
             if (buf_ctx.getTensorBuffer(s1)) |buf1| {
                 const off1 = buf_ctx.getTensorOffset(s1);
                 std.debug.print("[GET_ROWS] desc[1] src1: buf={x} off={d} view_offs={d} desc_off={d}\n", .{
-                    @intFromEnum(buf1.buffer), off1, s1.view_offs, off1 + @as(u64, @intCast(s1.view_offs)),
+                    @backingInt(buf1.buffer), off1, s1.view_offs, off1 + @as(u64, @intCast(s1.view_offs)),
                 });
             }
             if (buf_ctx.getTensorBuffer(dst)) |buf2| {
                 const off2 = buf_ctx.getTensorOffset(dst);
                 std.debug.print("[GET_ROWS] desc[2] dst: buf={x} off={d} view_offs={d} desc_off={d}\n", .{
-                    @intFromEnum(buf2.buffer), off2, dst.view_offs, off2 + @as(u64, @intCast(dst.view_offs)),
+                    @backingInt(buf2.buffer), off2, dst.view_offs, off2 + @as(u64, @intCast(dst.view_offs)),
                 });
             }
         }
@@ -405,7 +405,7 @@ pub fn dispatchGetRows(
             if (buf_ctx.getTensorBuffer(s0)) |buf| {
                 const s0_offset = buf_ctx.getTensorOffset(s0);
                 std.debug.print("[POST_GET_ROWS] src0 buffer: handle={x} offset={d} size={d} host_visible={}\n", .{
-                    @intFromEnum(buf.buffer), s0_offset, buf.size, buf.isHostVisible(),
+                    @backingInt(buf.buffer), s0_offset, buf.size, buf.isHostVisible(),
                 });
 
                 // If possible, compare the first bytes of the selected row on GPU vs host.
@@ -423,7 +423,7 @@ pub fn dispatchGetRows(
             if (buf_ctx.getTensorBuffer(s1)) |buf| {
                 const s1_offset = getBufferInfo(s1, trace_dev).offset;
                 std.debug.print("[POST_GET_ROWS] src1 buffer: handle={x} offset={d} size={d} host_visible={}\n", .{
-                    @intFromEnum(buf.buffer), s1_offset, buf.size, buf.isHostVisible(),
+                    @backingInt(buf.buffer), s1_offset, buf.size, buf.isHostVisible(),
                 });
                 // Try to read token index from buffer
                 var readback_idx: [4]u8 align(4) = undefined;
@@ -586,7 +586,7 @@ pub fn dispatchSetRows(
             const compute_ctx = ctx.compute_ctx orelse null;
             const cmd_buf: u64 = if (compute_ctx) |cc| blk: {
                 if (cc.s) |submission| {
-                    break :blk @intFromEnum(submission.buffer);
+                    break :blk @backingInt(submission.buffer);
                 }
                 break :blk 0;
             } else 0;
@@ -772,7 +772,7 @@ pub fn dispatchSetRows(
             trace_set_rows_pos.prints += 1;
             std.debug.print(
                 "[SET_ROWS pos] idx0={} idx_buf={x} base_idx={} (view_offs={})\n",
-                .{ pos_i64, @intFromEnum(buf_idx.buffer), base_idx, s1.view_offs },
+                .{ pos_i64, @backingInt(buf_idx.buffer), base_idx, s1.view_offs },
             );
         }
 
@@ -913,9 +913,9 @@ pub fn dispatchSetRows(
                 dst0[1],
                 dst0[2],
                 dst0[3],
-                @intFromEnum(buf_src0.buffer),
-                @intFromEnum(buf_idx.buffer),
-                @intFromEnum(buf_dst.buffer),
+                @backingInt(buf_src0.buffer),
+                @backingInt(buf_idx.buffer),
+                @backingInt(buf_dst.buffer),
             },
         );
     }
@@ -1241,7 +1241,7 @@ test "dispatchSetRows basic" {
     // Create destination tensor [4, 5] (4-dim vectors, 5 rows)
     const dst = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .F32, 4, 5);
 
-    var dst_host = [_]f32{0.0} ** 20;
+    var dst_host = @as([20]f32, @splat(0.0));
     dst.data = @ptrCast(dst_host[0..].ptr);
     _ = try ctx.buf_ctx.allocateAndUpload(dst);
 
@@ -1301,7 +1301,7 @@ test "dispatchSetRows single" {
     // Create destination [3, 4]
     const dst = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .F32, 3, 4);
 
-    var dst_host = [_]f32{-1.0} ** 12;
+    var dst_host = @as([12]f32, @splat(-1.0));
     dst.data = @ptrCast(dst_host[0..].ptr);
     _ = try ctx.buf_ctx.allocateAndUpload(dst);
 

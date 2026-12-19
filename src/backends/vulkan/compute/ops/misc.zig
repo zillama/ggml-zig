@@ -747,15 +747,15 @@ fn makeTestTensor(type_: @import("../../../../types.zig").ggml_type, dims: [4]i6
             type_size * dim0 * dim1 * dim2,
         },
         .op = .NONE,
-        .op_params = [_]i32{0} ** 16,
+        .op_params = @as([16]i32, @splat(0)),
         .flags = 0,
-        .src = [_]?*graph.GgmlTensor{null} ** 10,
+        .src = @as([10]?*graph.GgmlTensor, @splat(null)),
         .view_src = null,
         .view_offs = 0,
         .data = null,
-        .name = [_]u8{0} ** 64,
+        .name = @as([64]u8, @splat(0)),
         .extra = null,
-        .padding = [_]u8{0} ** 8,
+        .padding = @as([8]u8, @splat(0)),
     };
 }
 

@@ -202,7 +202,7 @@ pub fn dispatchRepeat(
             const compute_ctx = ctx.compute_ctx orelse null;
             const cmd_buf: u64 = if (compute_ctx) |cc| blk: {
                 if (cc.s) |submission| {
-                    break :blk @intFromEnum(submission.buffer);
+                    break :blk @backingInt(submission.buffer);
                 }
                 break :blk 0;
             } else 0;
@@ -377,7 +377,7 @@ pub fn dispatchRepeat(
                     const base_off = buf_ctx2.getTensorOffset(mutable_s0);
                     std.debug.print("[REPEAT_F16 #{}] src buf_ctx: buffer={x} base_off={} view_offs={} size={}\n", .{
                         trace_count.n,
-                        @intFromEnum(buf.buffer),
+                        @backingInt(buf.buffer),
                         base_off,
                         s0.view_offs,
                         buf.size,
@@ -387,7 +387,7 @@ pub fn dispatchRepeat(
                 if (buf_ctx2.getTensorBuffer(dst)) |dst_buf| {
                     std.debug.print("[REPEAT_F16 #{}] dst buf_ctx: buffer={x} size={}\n", .{
                         trace_count.n,
-                        @intFromEnum(dst_buf.buffer),
+                        @backingInt(dst_buf.buffer),
                         dst_buf.size,
                     });
                 }
@@ -424,7 +424,7 @@ pub fn dispatchRepeat(
 
             // Check if we have an active submission
             const has_submission = compute_check.s != null;
-            const cmd_buf_before: u64 = if (compute_check.s) |s| @intFromEnum(s.buffer) else 0;
+            const cmd_buf_before: u64 = if (compute_check.s) |s| @backingInt(s.buffer) else 0;
             const seqs_len = compute_check.submission_count;
             std.debug.print("[CHECK_REPEAT_SRC #{}] BEFORE flush: has_submission={} cmd_buf={x} seqs_len={}\n", .{
                 check_count.n, has_submission, cmd_buf_before, seqs_len,
@@ -490,7 +490,7 @@ pub fn dispatchRepeat(
                 const total_off = base_off + view_off;
 
                 std.debug.print("[CHECK_REPEAT_SRC #{}] src buffer={x} base_off={} view_off={} total={} host_visible={}\n", .{
-                    check_count.n, @intFromEnum(src_buf.buffer), base_off, view_off, total_off, src_buf.isHostVisible(),
+                    check_count.n, @backingInt(src_buf.buffer), base_off, view_off, total_off, src_buf.isHostVisible(),
                 });
 
                 // Read position 0 (4 F16 values = 8 bytes)
@@ -522,8 +522,8 @@ pub fn dispatchRepeat(
                             var gp_pos1: [4]f16 = undefined;
                             buffer.bufferRead(gp_buf, gp_base + gp_view + 512, std.mem.asBytes(&gp_pos1), 8) catch {};
                             std.debug.print("[CHECK_REPEAT_SRC #{}] grandparent pos1 (off={}): [{d:.4}, {d:.4}, {d:.4}, {d:.4}] buf={x}\n", .{
-                                check_count.n,               gp_base + gp_view + 512, gp_pos1[0], gp_pos1[1], gp_pos1[2], gp_pos1[3],
-                                @intFromEnum(gp_buf.buffer),
+                                check_count.n,              gp_base + gp_view + 512, gp_pos1[0], gp_pos1[1], gp_pos1[2], gp_pos1[3],
+                                @backingInt(gp_buf.buffer),
                             });
                         }
                     }
@@ -961,15 +961,15 @@ fn makeTestTensor(type_: @import("../../../../types.zig").ggml_type, dims: [4]i6
             type_size * dim0 * dim1 * dim2,
         },
         .op = .NONE,
-        .op_params = [_]i32{0} ** 16,
+        .op_params = @as([16]i32, @splat(0)),
         .flags = 0,
-        .src = [_]?*graph.GgmlTensor{null} ** 10,
+        .src = @as([10]?*graph.GgmlTensor, @splat(null)),
         .view_src = null,
         .view_offs = 0,
         .data = null,
-        .name = [_]u8{0} ** 64,
+        .name = @as([64]u8, @splat(0)),
         .extra = null,
-        .padding = [_]u8{0} ** 8,
+        .padding = @as([8]u8, @splat(0)),
     };
 }
 

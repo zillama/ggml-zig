@@ -171,7 +171,7 @@ pub const TestExecutionContext = struct {
                 .binding = @intCast(i),
                 .descriptor_type = .storage_buffer,
                 .descriptor_count = 1,
-                .stage_flags = .{ .compute_bit = true },
+                .stage_flags = .{ .compute = true },
                 .p_immutable_samplers = null,
             };
         }
@@ -197,7 +197,7 @@ pub const TestExecutionContext = struct {
             .max_sets = 32,
             .pool_size_count = 1,
             .p_pool_sizes = @ptrCast(&pool_size),
-            .flags = .{ .free_descriptor_set_bit = true },
+            .flags = .{ .free_descriptor_set = true },
         };
 
         self.descriptor_pool = try vkd.createDescriptorPool(self.device.device, &pool_info, null);
@@ -252,7 +252,7 @@ pub const TestExecutionContext = struct {
         const vkd = self.device.vkd orelse return ExecutionError.DeviceNotFound;
         const pool_info = vk.CommandPoolCreateInfo{
             .queue_family_index = self.device.compute_queue.queue_family_index,
-            .flags = .{ .reset_command_buffer_bit = true },
+            .flags = .{ .reset_command_buffer = true },
         };
         self.command_pool = try vkd.createCommandPool(self.device.device, &pool_info, null);
     }
@@ -288,7 +288,7 @@ pub const TestExecutionContext = struct {
         try self.updateDescriptorSet(desc_set, descriptor_infos);
 
         const begin_info = vk.CommandBufferBeginInfo{
-            .flags = .{ .one_time_submit_bit = true },
+            .flags = .{ .one_time_submit = true },
             .p_inheritance_info = null,
         };
         try vkd.beginCommandBuffer(cmd_buffer, &begin_info);
@@ -307,7 +307,7 @@ pub const TestExecutionContext = struct {
             vkd.cmdPushConstants(
                 cmd_buffer,
                 pipe.layout,
-                .{ .compute_bit = true },
+                .{ .compute = true },
                 0,
                 @intCast(push_constant_bytes.len),
                 push_constant_bytes.ptr,
@@ -746,7 +746,7 @@ pub fn dispatchComputeSimple(
     // 1. Create a temporary command pool
     const pool_info = vk.CommandPoolCreateInfo{
         .queue_family_index = device.compute_queue.queue_family_index,
-        .flags = .{ .reset_command_buffer_bit = true },
+        .flags = .{ .reset_command_buffer = true },
     };
     const command_pool = try vkd.createCommandPool(device.device, &pool_info, null);
     defer vkd.destroyCommandPool(device.device, command_pool, null);
@@ -762,7 +762,7 @@ pub fn dispatchComputeSimple(
 
     // 3. Begin command buffer
     const begin_info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
     try vkd.beginCommandBuffer(cmd_buffer, &begin_info);

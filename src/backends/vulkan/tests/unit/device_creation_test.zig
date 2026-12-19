@@ -48,7 +48,7 @@ test "device: create and destroy logical device" {
     // Find compute queue family
     var compute_family: ?u32 = null;
     for (queue_families, 0..) |family, i| {
-        if (family.queue_flags.compute_bit) {
+        if (family.queue_flags.compute) {
             compute_family = @intCast(i);
             break;
         }
@@ -107,7 +107,7 @@ test "device: query memory properties" {
         std.debug.print("  Heap {}: {} MB (device_local: {})\n", .{
             i,
             heap.size / (1024 * 1024),
-            heap.flags.device_local_bit,
+            heap.flags.device_local,
         });
     }
 
@@ -117,8 +117,8 @@ test "device: query memory properties" {
         std.debug.print("  Type {}: heap={} device_local={} host_visible={}\n", .{
             i,
             mem_type.heap_index,
-            mem_type.property_flags.device_local_bit,
-            mem_type.property_flags.host_visible_bit,
+            mem_type.property_flags.device_local,
+            mem_type.property_flags.host_visible,
         });
     }
 

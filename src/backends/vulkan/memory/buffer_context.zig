@@ -72,7 +72,7 @@ fn getDeviceMemory(dev_idx: usize, free: *u64, total: *u64) void {
         var i: usize = 0;
         while (i < heap_count and i < membudget_props.heap_budget.len) : (i += 1) {
             const heap = mem_props.memory_heaps[i];
-            if (!heap.flags.device_local_bit) continue;
+            if (!heap.flags.device_local) continue;
 
             const b = membudget_props.heap_budget[i];
             const u = membudget_props.heap_usage[i];
@@ -85,7 +85,7 @@ fn getDeviceMemory(dev_idx: usize, free: *u64, total: *u64) void {
     const mem_props = vki.getPhysicalDeviceMemoryProperties(phys);
 
     for (mem_props.memory_heaps[0..mem_props.memory_heap_count]) |heap| {
-        if (heap.flags.device_local_bit) {
+        if (heap.flags.device_local) {
             total.* += heap.size;
             // Without VK_EXT_memory_budget, assume all is free.
             free.* += heap.size;
@@ -171,7 +171,7 @@ fn pickDeviceOrderByVram(allocator: std.mem.Allocator) ?[]usize {
 }
 
 fn copyCachedBenchOrder(allocator: std.mem.Allocator) ?[]usize {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -183,7 +183,7 @@ fn copyCachedBenchOrder(allocator: std.mem.Allocator) ?[]usize {
 }
 
 fn cacheBenchOrder(order: []const usize) void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -198,7 +198,7 @@ fn cacheBenchOrder(order: []const usize) void {
 }
 
 fn cacheBenchScore(device_idx: usize, score: u64) void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -207,7 +207,7 @@ fn cacheBenchScore(device_idx: usize, score: u64) void {
 }
 
 fn tryMarkBenchLogged() bool {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
     if (global_contexts) |*contexts| {
         if (contexts.bench_logged) return false;
@@ -221,7 +221,7 @@ fn warnOnceIfNonActiveAllocation(target_idx: usize, tensor_name: []const u8) voi
     var active_idx: ?usize = null;
     var should_warn = false;
 
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     if (global_contexts) |*contexts| {
         active_idx = contexts.active_device_idx;
         if (!contexts.non_active_alloc_warned) {
@@ -285,7 +285,7 @@ fn pickDeviceOrderByBench(allocator: std.mem.Allocator) ?[]usize {
     // Best-effort: temporarily switch active device so any command buffers / pools
     // are tied to the right logical device context.
     const prev_active: ?usize = blk: {
-        std.Io.Threaded.mutexLock(&global_mutex);
+        std.Io.Threaded.mutexLockUncancelable(&global_mutex);
         defer std.Io.Threaded.mutexUnlock(&global_mutex);
         if (global_contexts) |*contexts| break :blk contexts.active_device_idx;
         break :blk null;
@@ -433,8 +433,8 @@ fn pickBestFallbackDeviceIdx(allocator: std.mem.Allocator, avoid: usize) ?usize 
 }
 
 fn snapshotAutoLayerAvoidMask() [instance.GGML_VK_MAX_DEVICES]bool {
-    var mask: [instance.GGML_VK_MAX_DEVICES]bool = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
-    std.Io.Threaded.mutexLock(&global_mutex);
+    var mask: [instance.GGML_VK_MAX_DEVICES]bool = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false));
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     if (global_contexts) |*contexts| {
         mask = contexts.auto_layer_avoid;
     }
@@ -443,8 +443,8 @@ fn snapshotAutoLayerAvoidMask() [instance.GGML_VK_MAX_DEVICES]bool {
 }
 
 fn snapshotDeviceDisabledMask() [instance.GGML_VK_MAX_DEVICES]bool {
-    var mask: [instance.GGML_VK_MAX_DEVICES]bool = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
-    std.Io.Threaded.mutexLock(&global_mutex);
+    var mask: [instance.GGML_VK_MAX_DEVICES]bool = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false));
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     if (global_contexts) |*contexts| {
         mask = contexts.device_disabled;
     }
@@ -465,7 +465,7 @@ fn noteDeviceDisabled(device_idx: usize, err: anyerror) void {
     if (device_idx >= instance.GGML_VK_MAX_DEVICES) return;
 
     var should_log = false;
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     if (global_contexts) |*contexts| {
         contexts.device_disabled[device_idx] = true;
         if (!contexts.device_disabled_logged[device_idx]) {
@@ -500,7 +500,7 @@ fn noteAutoLayerAvoidDevice(allocator: std.mem.Allocator, avoid_idx: usize) void
     }
 
     var should_log = false;
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     if (global_contexts) |*contexts| {
         contexts.auto_layer_avoid[avoid_idx] = true;
         if (!contexts.auto_layer_avoid_logged[avoid_idx]) {
@@ -581,7 +581,7 @@ pub fn uploadHostTensorsBatch(
     if (tensors.len == 0) return;
 
     const scratch = getGlobalBatchTransferScratch(allocator);
-    std.Io.Threaded.mutexLock(&scratch.mutex);
+    std.Io.Threaded.mutexLockUncancelable(&scratch.mutex);
     defer std.Io.Threaded.mutexUnlock(&scratch.mutex);
 
     try scratch.beginUpload(tensors.len);
@@ -659,7 +659,7 @@ pub fn ensureTensorsOnDeviceBatch(
     const target_ctx = ensureGlobalContextForDevice(allocator, device_idx) orelse return MultiDeviceError.AllocationFailed;
 
     const scratch = getGlobalBatchTransferScratch(allocator);
-    std.Io.Threaded.mutexLock(&scratch.mutex);
+    std.Io.Threaded.mutexLockUncancelable(&scratch.mutex);
     defer std.Io.Threaded.mutexUnlock(&scratch.mutex);
 
     scratch.beginEnsure(tensors.len) catch return MultiDeviceError.AllocationFailed;
@@ -677,7 +677,7 @@ pub fn ensureTensorsOnDeviceBatch(
         const is_runtime_host_input = blk: {
             if (base.data == null) break :blk false;
             const flags: i32 = base.flags;
-            if ((flags & @intFromEnum(ggml.ggml_tensor_flag.INPUT)) != 0) break :blk true;
+            if ((flags & @backingInt(ggml.ggml_tensor_flag.INPUT)) != 0) break :blk true;
             // Some callers don't mark all runtime scalars as INPUT; treat I32 host data as dynamic.
             if (base.type_ == .I32) break :blk true;
             break :blk false;
@@ -898,7 +898,7 @@ const HostScratchCache = struct {
     fn getSlice(self: *HostScratchCache, size: usize) ![]u8 {
         const key = HostScratchKey{ .thread_id = @intCast(std.Thread.getCurrentId()) };
 
-        std.Io.Threaded.mutexLock(&self.mutex);
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
 
         const gop = try self.map.getOrPut(key);
@@ -1226,7 +1226,7 @@ pub const BufferContext = struct {
     }
 
     fn recordLayerTensor(layer_idx: u32, tensor: *ggml.ggml_tensor_struct) void {
-        std.Io.Threaded.mutexLock(&global_mutex);
+        std.Io.Threaded.mutexLockUncancelable(&global_mutex);
         defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
         if (global_contexts) |*contexts| {
@@ -1240,7 +1240,7 @@ pub const BufferContext = struct {
     }
 
     fn noteKvTensorAllocated(device_idx: usize, tensor_bytes: u64) void {
-        std.Io.Threaded.mutexLock(&global_mutex);
+        std.Io.Threaded.mutexLockUncancelable(&global_mutex);
         defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
         if (global_contexts) |*contexts| {
@@ -1263,7 +1263,7 @@ pub const BufferContext = struct {
         const reserve_bytes: u64 = reserve_mib * 1024 * 1024;
 
         var kv_future: u64 = 0;
-        std.Io.Threaded.mutexLock(&global_mutex);
+        std.Io.Threaded.mutexLockUncancelable(&global_mutex);
         if (global_contexts) |*contexts| {
             // Best-effort: destroying deferred buffers improves budget accuracy.
             if (contexts.contexts.get(device_idx)) |ctx_ptr| {
@@ -1286,7 +1286,7 @@ pub const BufferContext = struct {
 
     fn getOrAssignAutoLayerDevice(allocator: std.mem.Allocator, layer_idx: u32) ?usize {
         // Two-phase lock to avoid doing allocations / Vulkan queries under the mutex.
-        std.Io.Threaded.mutexLock(&global_mutex);
+        std.Io.Threaded.mutexLockUncancelable(&global_mutex);
         const existing = if (global_contexts) |*contexts| contexts.layer_device.get(layer_idx) else null;
         std.Io.Threaded.mutexUnlock(&global_mutex);
         if (existing) |idx| return idx;
@@ -1296,7 +1296,7 @@ pub const BufferContext = struct {
         if (n_devices > 1 and env.getString(env.LAYER_SPLIT) == null) {
             if (getOrComputeAutoSplitPlan(allocator, n_devices)) |ranges| {
                 if (deviceForLayerFromRanges(ranges, layer_idx)) |auto_idx| {
-                    std.Io.Threaded.mutexLock(&global_mutex);
+                    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
                     defer std.Io.Threaded.mutexUnlock(&global_mutex);
                     if (global_contexts) |*contexts| {
                         if (contexts.layer_device.get(layer_idx)) |idx| return idx;
@@ -1310,7 +1310,7 @@ pub const BufferContext = struct {
 
         const preferred = pickPreferredDeviceIdxAvoiding(allocator) orelse 0;
 
-        std.Io.Threaded.mutexLock(&global_mutex);
+        std.Io.Threaded.mutexLockUncancelable(&global_mutex);
         defer std.Io.Threaded.mutexUnlock(&global_mutex);
         if (global_contexts) |*contexts| {
             if (contexts.layer_device.get(layer_idx)) |idx| return idx;
@@ -1321,7 +1321,7 @@ pub const BufferContext = struct {
     }
 
     fn setAutoLayerDevice(layer_idx: u32, device_idx: usize) void {
-        std.Io.Threaded.mutexLock(&global_mutex);
+        std.Io.Threaded.mutexLockUncancelable(&global_mutex);
         defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
         if (global_contexts) |*contexts| {
@@ -1355,7 +1355,7 @@ pub const BufferContext = struct {
             return;
         }
 
-        std.Io.Threaded.mutexLock(&global_mutex);
+        std.Io.Threaded.mutexLockUncancelable(&global_mutex);
         defer std.Io.Threaded.mutexUnlock(&global_mutex);
         if (global_contexts) |*contexts| {
             const n_layers = contexts.model_n_layers orelse return;
@@ -1370,7 +1370,7 @@ pub const BufferContext = struct {
         var snapshot = std.ArrayList(*ggml.ggml_tensor_struct).initCapacity(self.allocator, 0) catch return false;
         defer snapshot.deinit(self.allocator);
 
-        std.Io.Threaded.mutexLock(&global_mutex);
+        std.Io.Threaded.mutexLockUncancelable(&global_mutex);
         const got_list = if (global_contexts) |*contexts| contexts.layer_tensors.get(layer_idx) else null;
         if (got_list) |list| {
             snapshot.appendSlice(self.allocator, list.items) catch {
@@ -1614,7 +1614,7 @@ pub const BufferContext = struct {
                 if (tensor.type_ == .I32 and size == 4 and env.getString("GGML_TRACE_UPLOAD") != null) {
                     const val: *const i32 = @ptrCast(@alignCast(src_ptr));
                     std.debug.print("[UPLOAD] I32 tensor: buf={x} base={} size={} value={} host_visible={} tensor_ptr={x}\n", .{
-                        @intFromEnum(buf.buffer), base, size, val.*, buf.isHostVisible(), @intFromPtr(tensor),
+                        @backingInt(buf.buffer), base, size, val.*, buf.isHostVisible(), @intFromPtr(tensor),
                     });
                 }
 
@@ -1759,7 +1759,7 @@ const GlobalContexts = struct {
     kv_bytes_per_layer: u64 = 0,
     // Per-device "future KV" reservation budget. This is adjusted when layers are
     // assigned/migrated and decremented as KV tensors are actually allocated.
-    kv_future_bytes: [instance.GGML_VK_MAX_DEVICES]u64 = [_]u64{0} ** instance.GGML_VK_MAX_DEVICES,
+    kv_future_bytes: [instance.GGML_VK_MAX_DEVICES]u64 = @as([instance.GGML_VK_MAX_DEVICES]u64, @splat(0)),
 
     // Layer placement state (model-load time).
     // Key: repeating layer index (0-based)
@@ -1781,12 +1781,12 @@ const GlobalContexts = struct {
     non_active_alloc_warned: bool = false,
     // Once we observe a discrete device spilling allocations into non-device-local memory
     // (typically system RAM), avoid assigning new auto-placed layers to that device.
-    auto_layer_avoid: [instance.GGML_VK_MAX_DEVICES]bool = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
-    auto_layer_avoid_logged: [instance.GGML_VK_MAX_DEVICES]bool = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
+    auto_layer_avoid: [instance.GGML_VK_MAX_DEVICES]bool = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false)),
+    auto_layer_avoid_logged: [instance.GGML_VK_MAX_DEVICES]bool = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false)),
     // If a device fails to initialize (device creation / queues / etc.), exclude it from
     // layer placement and split planning to avoid repeated allocation failures.
-    device_disabled: [instance.GGML_VK_MAX_DEVICES]bool = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
-    device_disabled_logged: [instance.GGML_VK_MAX_DEVICES]bool = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
+    device_disabled: [instance.GGML_VK_MAX_DEVICES]bool = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false)),
+    device_disabled_logged: [instance.GGML_VK_MAX_DEVICES]bool = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false)),
 
     // Multi-device execution stats (best-effort observability).
     // These are reset per run when requested by the scheduler.
@@ -1816,7 +1816,7 @@ const GlobalContexts = struct {
             .tensor_owner = std.AutoHashMap(*ggml.ggml_tensor_struct, usize).init(allocator),
             .model_n_layers = null,
             .kv_bytes_per_layer = 0,
-            .kv_future_bytes = [_]u64{0} ** instance.GGML_VK_MAX_DEVICES,
+            .kv_future_bytes = @as([instance.GGML_VK_MAX_DEVICES]u64, @splat(0)),
             .layer_device = std.AutoHashMap(u32, usize).init(allocator),
             .layer_tensors = std.AutoHashMap(u32, std.ArrayList(*ggml.ggml_tensor_struct)).init(allocator),
             .bench_order = .empty,
@@ -1824,10 +1824,10 @@ const GlobalContexts = struct {
             .bench_score_ns = std.AutoHashMap(usize, u64).init(allocator),
             .bench_logged = false,
             .non_active_alloc_warned = false,
-            .auto_layer_avoid = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
-            .auto_layer_avoid_logged = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
-            .device_disabled = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
-            .device_disabled_logged = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES,
+            .auto_layer_avoid = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false)),
+            .auto_layer_avoid_logged = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false)),
+            .device_disabled = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false)),
+            .device_disabled_logged = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false)),
             .md_migration_count = 0,
             .md_migration_bytes = 0,
             .md_migration_time_ns = 0,
@@ -1867,10 +1867,10 @@ const GlobalContexts = struct {
         self.bench_order_ready = false;
         self.bench_logged = false;
         self.non_active_alloc_warned = false;
-        self.auto_layer_avoid = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
-        self.auto_layer_avoid_logged = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
-        self.device_disabled = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
-        self.device_disabled_logged = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
+        self.auto_layer_avoid = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false));
+        self.auto_layer_avoid_logged = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false));
+        self.device_disabled = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false));
+        self.device_disabled_logged = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false));
 
         self.md_compute_submit_count.deinit();
         self.md_transfer_submit_count.deinit();
@@ -1909,7 +1909,7 @@ fn resetMultiDeviceStatsGlobal(contexts: *GlobalContexts) void {
 }
 
 pub fn resetMultiDeviceStats() void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -1918,7 +1918,7 @@ pub fn resetMultiDeviceStats() void {
 }
 
 fn recordMigrationStats(bytes: u64, elapsed_ns: u64) void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -1929,7 +1929,7 @@ fn recordMigrationStats(bytes: u64, elapsed_ns: u64) void {
 }
 
 pub fn recordComputeSubmit(device_idx: usize) void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -1940,7 +1940,7 @@ pub fn recordComputeSubmit(device_idx: usize) void {
 }
 
 pub fn recordTransferSubmit(device_idx: usize, bytes: u64) void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -1955,7 +1955,7 @@ pub fn recordTransferSubmit(device_idx: usize, bytes: u64) void {
 }
 
 pub fn recordTransferBytes(device_idx: usize, bytes: u64) void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -1966,7 +1966,7 @@ pub fn recordTransferBytes(device_idx: usize, bytes: u64) void {
 }
 
 pub fn recordTransferSubmitOnly(device_idx: usize) void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -1982,7 +1982,7 @@ pub fn logMultiDeviceStatsIfEnabled() void {
     const default_enabled = builtin.is_test;
     if (!env.getBoolValue("GGML_VK_MULTI_DEVICE_STATS", default_enabled)) return;
 
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     const contexts = global_contexts orelse return;
@@ -2029,7 +2029,7 @@ pub fn logMultiDeviceStatsIfEnabled() void {
 }
 
 fn recordTensorOwnerGlobal(tensor: *ggml.ggml_tensor_struct, device_idx: usize) void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -2048,13 +2048,13 @@ pub fn setTensorOwner(tensor: *ggml.ggml_tensor_struct, device_idx: usize) void 
 
 fn clearLayerPlacementState(contexts: *GlobalContexts) void {
     contexts.layer_device.clearRetainingCapacity();
-    contexts.auto_layer_avoid = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
-    contexts.auto_layer_avoid_logged = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
-    contexts.device_disabled = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
-    contexts.device_disabled_logged = [_]bool{false} ** instance.GGML_VK_MAX_DEVICES;
+    contexts.auto_layer_avoid = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false));
+    contexts.auto_layer_avoid_logged = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false));
+    contexts.device_disabled = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false));
+    contexts.device_disabled_logged = @as([instance.GGML_VK_MAX_DEVICES]bool, @splat(false));
     contexts.auto_split_logged = false;
     contexts.auto_split_revision = 0;
-    contexts.kv_future_bytes = [_]u64{0} ** instance.GGML_VK_MAX_DEVICES;
+    contexts.kv_future_bytes = @as([instance.GGML_VK_MAX_DEVICES]u64, @splat(0));
 
     var lt_it = contexts.layer_tensors.valueIterator();
     while (lt_it.next()) |list| {
@@ -2083,7 +2083,7 @@ fn invalidateWeightsSplitCache(contexts: *GlobalContexts) void {
 /// This is optional, but required for weight-based `GGML_VK_LAYER_SPLIT` specs.
 /// Call this once near the start of model load (before allocating layer tensors).
 pub fn setModelLayerCount(n_layers: u32) void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -2099,12 +2099,12 @@ pub fn setModelLayerCount(n_layers: u32) void {
 /// This is optional. When set, multi-GPU auto placement will keep additional device-local
 /// headroom for KV cache allocations that occur later during initialization.
 pub fn setExpectedKvBytesPerLayer(bytes: u64) void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
         contexts.kv_bytes_per_layer = bytes;
-        contexts.kv_future_bytes = [_]u64{0} ** instance.GGML_VK_MAX_DEVICES;
+        contexts.kv_future_bytes = @as([instance.GGML_VK_MAX_DEVICES]u64, @splat(0));
 
         // If layers were already assigned (rare), reconstruct the reservation budget.
         var it = contexts.layer_device.valueIterator();
@@ -2129,7 +2129,7 @@ fn getOrComputeWeightsSplitPlan(
     n_devices: usize,
 ) ?[]const layer_split.LayerSplitRange {
     // Fast path: cached.
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     if (global_contexts) |*contexts| {
         if (contexts.weights_split_plan) |plan| {
             if (contexts.weights_split_spec != null and
@@ -2146,7 +2146,7 @@ fn getOrComputeWeightsSplitPlan(
 
     // Need n_layers to compute a weights plan.
     const n_layers: u32 = blk: {
-        std.Io.Threaded.mutexLock(&global_mutex);
+        std.Io.Threaded.mutexLockUncancelable(&global_mutex);
         defer std.Io.Threaded.mutexUnlock(&global_mutex);
         if (global_contexts) |*contexts| {
             break :blk contexts.model_n_layers orelse return null;
@@ -2165,7 +2165,7 @@ fn getOrComputeWeightsSplitPlan(
     var plan = layer_split.planFromWeights(allocator, n_layers, weights) catch return null;
     errdefer plan.deinit(allocator);
 
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
     if (global_contexts) |*contexts| {
         invalidateWeightsSplitCache(contexts);
@@ -2284,7 +2284,7 @@ fn getOrComputeAutoSplitPlan(
         // `pickPreferredDeviceIdxAvoiding()` consults global skip masks and will lock.
         const preferred = pickPreferredDeviceIdxAvoiding(allocator) orelse 0;
 
-        std.Io.Threaded.mutexLock(&global_mutex);
+        std.Io.Threaded.mutexLockUncancelable(&global_mutex);
         defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
         if (global_contexts) |*contexts| {
@@ -2311,7 +2311,7 @@ fn getOrComputeAutoSplitPlan(
     // report very large "device-local" budgets and end up taking most layers even when a dGPU fits.
 
     // Fast path: cached.
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     if (global_contexts) |*contexts| {
         if (contexts.auto_split_plan) |plan| {
             if (contexts.auto_split_n_devices == n_devices) {
@@ -2325,7 +2325,7 @@ fn getOrComputeAutoSplitPlan(
 
     // Need n_layers to compute a plan.
     const n_layers: u32 = blk: {
-        std.Io.Threaded.mutexLock(&global_mutex);
+        std.Io.Threaded.mutexLockUncancelable(&global_mutex);
         defer std.Io.Threaded.mutexUnlock(&global_mutex);
         if (global_contexts) |*contexts| {
             break :blk contexts.model_n_layers orelse return null;
@@ -2353,7 +2353,7 @@ fn getOrComputeAutoSplitPlan(
     const reserve_bytes: u64 = reserve_mib * 1024 * 1024;
     var max_score: u64 = 0;
     if (policy == .bench) {
-        std.Io.Threaded.mutexLock(&global_mutex);
+        std.Io.Threaded.mutexLockUncancelable(&global_mutex);
         if (global_contexts) |*contexts| {
             for (0..n_devices) |i| {
                 const s = contexts.bench_score_ns.get(i) orelse 0;
@@ -2381,7 +2381,7 @@ fn getOrComputeAutoSplitPlan(
         var factor: f64 = 1.0;
         if (policy == .bench) {
             var score: u64 = 0;
-            std.Io.Threaded.mutexLock(&global_mutex);
+            std.Io.Threaded.mutexLockUncancelable(&global_mutex);
             if (global_contexts) |*contexts| {
                 score = contexts.bench_score_ns.get(i) orelse 0;
             }
@@ -2397,7 +2397,7 @@ fn getOrComputeAutoSplitPlan(
     var plan = layer_split.planFromWeightsWithOrder(allocator, n_layers, order, weights) catch return null;
     errdefer plan.deinit(allocator);
 
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
     if (global_contexts) |*contexts| {
         invalidateWeightsSplitCache(contexts);
@@ -2424,7 +2424,7 @@ var global_mutex: std.Io.Mutex = .init;
 
 /// Initialize global buffer context
 pub fn initGlobalContext(allocator: std.mem.Allocator, dev: *device_mod.VkDevice) !void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts == null) {
@@ -2449,7 +2449,7 @@ pub fn initGlobalContext(allocator: std.mem.Allocator, dev: *device_mod.VkDevice
 
 /// Get global buffer context
 pub fn getGlobalContext() ?*BufferContext {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -2471,7 +2471,7 @@ pub fn getGlobalContext() ?*BufferContext {
 /// CRITICAL for multi-device: Use this instead of getGlobalContext() when you need
 /// a specific device's context (e.g., to get buffers for tensors allocated on device N).
 pub fn getContextForDevice(device_idx: usize) ?*BufferContext {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -2486,10 +2486,10 @@ pub fn getContextForDevice(device_idx: usize) ?*BufferContext {
 /// (KV cache, intermediates). This is a best-effort correctness barrier before
 /// first graph execution.
 pub fn flushDeferredZerosAllDevices() !void {
-    var list: [instance.GGML_VK_MAX_DEVICES]?*BufferContext = [_]?*BufferContext{null} ** instance.GGML_VK_MAX_DEVICES;
+    var list: [instance.GGML_VK_MAX_DEVICES]?*BufferContext = @as([instance.GGML_VK_MAX_DEVICES]?*BufferContext, @splat(null));
     var n: usize = 0;
 
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     if (global_contexts) |*contexts| {
         var it = contexts.contexts.valueIterator();
         while (it.next()) |ctx_ptr| {
@@ -2520,7 +2520,7 @@ fn tensorBaseGlobal(tensor: *ggml.ggml_tensor_struct) *ggml.ggml_tensor_struct {
 pub fn freeTensorBufferGlobal(tensor: *ggml.ggml_tensor_struct) void {
     const base = tensorBaseGlobal(tensor);
 
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -2547,7 +2547,7 @@ pub fn freeTensorBufferGlobal(tensor: *ggml.ggml_tensor_struct) void {
 /// Call this only after GPU work that may reference those buffers has completed
 /// (e.g. after `backendSynchronize` returns).
 pub fn flushDeferredDestroys(device_idx: usize) void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -2558,7 +2558,7 @@ pub fn flushDeferredDestroys(device_idx: usize) void {
 }
 
 pub fn deferDestroyBuffer(device_idx: usize, buf: *buffer.VkBuffer) void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -2578,7 +2578,7 @@ pub fn deferDestroyBuffer(device_idx: usize, buf: *buffer.VkBuffer) void {
 pub fn getTensorDeviceIdx(tensor: *ggml.ggml_tensor_struct) ?usize {
     const base = tensorBaseGlobal(tensor);
 
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -2721,9 +2721,9 @@ pub fn ensureTensorOnDevice(allocator: std.mem.Allocator, tensor: *ggml.ggml_ten
                 fn call(src_device_idx: usize, t: *ggml.ggml_tensor_struct) void {
                     // Never evict model parameters (weights) or externally-visible I/O.
                     const flags: i32 = t.flags;
-                    if ((flags & @intFromEnum(ggml.ggml_tensor_flag.PARAM)) != 0) return;
-                    if ((flags & @intFromEnum(ggml.ggml_tensor_flag.INPUT)) != 0) return;
-                    if ((flags & @intFromEnum(ggml.ggml_tensor_flag.OUTPUT)) != 0) return;
+                    if ((flags & @backingInt(ggml.ggml_tensor_flag.PARAM)) != 0) return;
+                    if ((flags & @backingInt(ggml.ggml_tensor_flag.INPUT)) != 0) return;
+                    if ((flags & @backingInt(ggml.ggml_tensor_flag.OUTPUT)) != 0) return;
 
                     // Also avoid evicting large host-backed tensors (model weights) even if they are
                     // not flagged as PARAM by the upstream graph builder.
@@ -2807,7 +2807,7 @@ fn tensorNameSliceGlobal(tensor: *const ggml.ggml_tensor_struct) []const u8 {
 }
 
 fn getAssignedLayerDevice(layer_idx: u32) ?usize {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
     if (global_contexts) |*contexts| {
         return contexts.layer_device.get(layer_idx);
@@ -2823,7 +2823,7 @@ fn getOrAssignAutoLayerDeviceGlobal(allocator: std.mem.Allocator, layer_idx: u32
     if (n_devices > 1 and env.getString(env.LAYER_SPLIT) == null) {
         if (getOrComputeAutoSplitPlan(allocator, n_devices)) |ranges| {
             if (deviceForLayerFromRanges(ranges, layer_idx)) |auto_idx| {
-                std.Io.Threaded.mutexLock(&global_mutex);
+                std.Io.Threaded.mutexLockUncancelable(&global_mutex);
                 defer std.Io.Threaded.mutexUnlock(&global_mutex);
                 if (global_contexts) |*contexts| {
                     if (contexts.layer_device.get(layer_idx)) |idx| return idx;
@@ -2837,7 +2837,7 @@ fn getOrAssignAutoLayerDeviceGlobal(allocator: std.mem.Allocator, layer_idx: u32
 
     const preferred = pickPreferredDeviceIdxAvoiding(allocator) orelse 0;
 
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
     if (global_contexts) |*contexts| {
         if (contexts.layer_device.get(layer_idx)) |idx| return idx;
@@ -2938,7 +2938,7 @@ pub fn predictDeviceForTensorByName(allocator: std.mem.Allocator, tensor: *const
 }
 
 fn getContextByDeviceIdx(device_idx: usize) ?*BufferContext {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |contexts| {
@@ -2966,7 +2966,7 @@ fn ensureGlobalContextForDevice(allocator: std.mem.Allocator, device_idx: usize)
 /// of the compute path currently queries `getGlobalContext()` without passing a
 /// device handle.
 pub fn setActiveDevice(device_idx: usize) bool {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
@@ -2979,7 +2979,7 @@ pub fn setActiveDevice(device_idx: usize) bool {
 
 /// Deinitialize global buffer context
 pub fn deinitGlobalContext(allocator: std.mem.Allocator) void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {

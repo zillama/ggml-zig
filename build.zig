@@ -96,7 +96,7 @@ fn createVendoredShaderManifestModule(
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
     const vendored_rel_dir = "src/backends/vulkan/pipeline/shaders/vendored";
-    const vendored_dir = b.pathFromRoot(vendored_rel_dir);
+    const vendored_dir = b.root.joinString(b.allocator, vendored_rel_dir) catch @panic("OOM");
 
     var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();

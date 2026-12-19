@@ -106,7 +106,7 @@ fn queueFamilyHasTimestamps(dev: *device_mod.VkDevice, allocator: std.mem.Alloca
 
 fn createCommandPool(dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper) !vk.CommandPool {
     const info = vk.CommandPoolCreateInfo{
-        .flags = .{ .reset_command_buffer_bit = true },
+        .flags = .{ .reset_command_buffer = true },
         .queue_family_index = dev.transfer_queue.queue_family_index,
     };
     return vkd.createCommandPool(dev.device, &info, null);
@@ -125,7 +125,7 @@ fn allocatePrimaryCommandBuffer(dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper
 
 fn beginCmd(vkd: vk.DeviceWrapper, cmd: vk.CommandBuffer) !void {
     const begin_info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
     try vkd.beginCommandBuffer(cmd, &begin_info);
@@ -154,7 +154,7 @@ fn submitAndWait(dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper, cmd: vk.Comma
     if (q == .null_handle) return error.NoQueue;
 
     try vkd.queueSubmit(q, &.{submit}, fence);
-    _ = try vkd.waitForFences(dev.device, &.{fence}, @as(vk.Bool32, @enumFromInt(1)), std.math.maxInt(u64));
+    _ = try vkd.waitForFences(dev.device, &.{fence}, @as(vk.Bool32, @fromBackingInt(@intCast(1))), std.math.maxInt(u64));
 }
 
 fn timeCopyNs(
@@ -178,7 +178,7 @@ fn timeCopyNs(
     try beginCmd(vkd, cmd);
 
     tq.cmdResetAll(vkd, cmd);
-    tq.cmdWrite(vkd, cmd, .{ .all_commands_bit = true }, 0);
+    tq.cmdWrite(vkd, cmd, .{ .all_commands = true }, 0);
 
     var i: u32 = 0;
     while (i < iterations) : (i += 1) {
@@ -186,7 +186,7 @@ fn timeCopyNs(
         vkd.cmdCopyBuffer(cmd, src.buffer, dst.buffer, &.{region});
     }
 
-    tq.cmdWrite(vkd, cmd, .{ .all_commands_bit = true }, 1);
+    tq.cmdWrite(vkd, cmd, .{ .all_commands = true }, 1);
 
     try endCmd(vkd, cmd);
     try submitAndWait(dev, vkd, cmd);

@@ -175,7 +175,7 @@ fn memcpyBandwidth(
 
             var workers: [8]Worker = undefined;
             var ths: [8]std.Thread = undefined;
-            var spawned: [8]bool = .{false} ** 8;
+            var spawned: [8]bool = @splat(false);
 
             var i: usize = 0;
             while (i < threads) : (i += 1) {

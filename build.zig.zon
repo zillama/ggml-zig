@@ -2,11 +2,11 @@
     .name = .ggml_zig,
     .version = "0.0.2",
     .fingerprint = 0xb454540f778ef584,
-    .minimum_zig_version = "0.16.0-dev.3121+d34b868bc",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .vulkan = .{
-            .url = "git+https://github.com/Snektron/vulkan-zig#b3086a867a47bb10e66a987a38115a43056b60f7",
-            .hash = "vulkan-0.0.0-r7Ytx99oAwDmJu0XtvukW_bSYnAv1PpbPO9ZFwsjcPPO",
+            .url = "git+https://github.com/Snektron/vulkan-zig#ff62f6efc7b966f91c0b4ea7a2394c8cca7892e5",
+            .hash = "vulkan-0.0.0-r7Ytx_6DAwDB1QJAbIew5IzR2PiiAtJENX5kdJHf449X",
         },
         .vulkan_headers = .{
             .url = "git+https://github.com/KhronosGroup/Vulkan-Headers#afe9eb980aa928a66d1c9c06f38c55dd59868720",

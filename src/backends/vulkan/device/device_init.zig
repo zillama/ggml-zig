@@ -24,7 +24,7 @@ fn vkBoolToBool(v: anytype) bool {
         .bool => v,
         .int => v != 0,
         .comptime_int => v != 0,
-        .@"enum" => @intFromEnum(v) != 0,
+        .@"enum" => @backingInt(v) != 0,
         else => @compileError("vkBoolToBool: unsupported type"),
     };
 }
@@ -33,7 +33,7 @@ fn vkBoolToBool(v: anytype) bool {
 /// VK_DRIVER_ID values start at 1; 0 means "not set" or "unknown".
 fn driverIdName(driver_id: vk.DriverId) []const u8 {
     // Non-exhaustive enum: @tagName panics on unrecognized values, so check first
-    const raw = @intFromEnum(driver_id);
+    const raw = @backingInt(driver_id);
     if (raw == 0) return "unknown";
     // Use std.fmt to try to get the name; fall back to "unknown" if not recognized
     return switch (driver_id) {
@@ -74,7 +74,7 @@ fn boolToVkBool(comptime T: type, b: bool) T {
         .bool => b,
         .int => if (b) @as(T, 1) else @as(T, 0),
         .comptime_int => if (b) @as(T, 1) else @as(T, 0),
-        .@"enum" => @as(T, @enumFromInt(@as(u32, @intFromBool(b)))),
+        .@"enum" => @as(T, @fromBackingInt(@intCast(@as(u32, @intFromBool(b))))),
         else => @compileError("boolToVkBool: unsupported type"),
     };
 }
@@ -250,12 +250,12 @@ fn queryDeviceCaps(
     // See vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:4423-4436
     const ops = subgroup_props.supported_operations;
     const stages = subgroup_props.supported_stages;
-    const compute_supported = stages.compute_bit;
-    device.subgroup_arithmetic = compute_supported and ops.arithmetic_bit;
-    device.subgroup_shuffle = compute_supported and ops.shuffle_bit;
-    device.subgroup_ballot = compute_supported and ops.ballot_bit;
-    device.subgroup_clustered = compute_supported and ops.clustered_bit;
-    device.subgroup_vote = compute_supported and ops.vote_bit;
+    const compute_supported = stages.compute;
+    device.subgroup_arithmetic = compute_supported and ops.arithmetic;
+    device.subgroup_shuffle = compute_supported and ops.shuffle;
+    device.subgroup_ballot = compute_supported and ops.ballot;
+    device.subgroup_clustered = compute_supported and ops.clustered;
+    device.subgroup_vote = compute_supported and ops.vote;
 
     // Maintenance limits (overrideable via env).
     const maint3_limit: u64 = @intCast(maint3_props.max_memory_allocation_size);
@@ -673,7 +673,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
     // Find compute queue
     var compute_family: ?u32 = null;
     for (queue_props, 0..) |props, i| {
-        if (props.queue_flags.compute_bit) {
+        if (props.queue_flags.compute) {
             compute_family = @intCast(i);
             break;
         }
@@ -736,7 +736,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
     // Create input buffer A
     const buffer_create_info_a = vk.BufferCreateInfo{
         .size = @sizeOf(@TypeOf(test_data_a)),
-        .usage = .{ .storage_buffer_bit = true, .transfer_dst_bit = true },
+        .usage = .{ .storage_buffer = true, .transfer_dst = true },
         .sharing_mode = .exclusive,
     };
 
@@ -749,7 +749,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
 
     const buffer_create_info_result = vk.BufferCreateInfo{
         .size = @sizeOf(i32),
-        .usage = .{ .storage_buffer_bit = true, .transfer_src_bit = true },
+        .usage = .{ .storage_buffer = true, .transfer_src = true },
         .sharing_mode = .exclusive,
     };
     const buffer_result = vkd.createBuffer(test_device, &buffer_create_info_result, null) catch return true;
@@ -769,7 +769,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
         const type_bits: u32 = @as(u32, 1) << @intCast(i);
         if ((memory_type_bits & type_bits) != 0) {
             const props = mem_props.memory_types[i].property_flags;
-            if (props.host_visible_bit and props.host_coherent_bit) {
+            if (props.host_visible and props.host_coherent) {
                 memory_type_index = @intCast(i);
                 break;
             }
@@ -889,9 +889,9 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
 
     // Create descriptor set layout
     const bindings = [_]vk.DescriptorSetLayoutBinding{
-        .{ .binding = 0, .descriptor_type = .storage_buffer, .descriptor_count = 1, .stage_flags = .{ .compute_bit = true }, .p_immutable_samplers = null },
-        .{ .binding = 1, .descriptor_type = .storage_buffer, .descriptor_count = 1, .stage_flags = .{ .compute_bit = true }, .p_immutable_samplers = null },
-        .{ .binding = 2, .descriptor_type = .storage_buffer, .descriptor_count = 1, .stage_flags = .{ .compute_bit = true }, .p_immutable_samplers = null },
+        .{ .binding = 0, .descriptor_type = .storage_buffer, .descriptor_count = 1, .stage_flags = .{ .compute = true }, .p_immutable_samplers = null },
+        .{ .binding = 1, .descriptor_type = .storage_buffer, .descriptor_count = 1, .stage_flags = .{ .compute = true }, .p_immutable_samplers = null },
+        .{ .binding = 2, .descriptor_type = .storage_buffer, .descriptor_count = 1, .stage_flags = .{ .compute = true }, .p_immutable_samplers = null },
     };
 
     const descriptor_set_layout_create_info = vk.DescriptorSetLayoutCreateInfo{
@@ -913,7 +913,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
 
     // Create compute pipeline
     const stage_create_info = vk.PipelineShaderStageCreateInfo{
-        .stage = .{ .compute_bit = true },
+        .stage = .{ .compute = true },
         .module = shader_module,
         .p_name = "main",
     };
@@ -1002,7 +1002,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
 
     // Record command buffer
     const begin_info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
     };
 
     _ = vkd.beginCommandBuffer(command_buffer, &begin_info) catch return true;
@@ -1011,13 +1011,13 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
     vkd.cmdDispatch(command_buffer, 1, 1, 1);
 
     const readback_barrier = vk.MemoryBarrier{
-        .src_access_mask = .{ .shader_write_bit = true },
-        .dst_access_mask = .{ .host_read_bit = true },
+        .src_access_mask = .{ .shader_write = true },
+        .dst_access_mask = .{ .host_read = true },
     };
     vkd.cmdPipelineBarrier(
         command_buffer,
-        .{ .compute_shader_bit = true },
-        .{ .host_bit = true },
+        .{ .compute_shader = true },
+        .{ .host = true },
         .{},
         &.{readback_barrier},
         null,
@@ -1171,7 +1171,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     for (0..@as(usize, mem_props.memory_heap_count)) |i| {
         const heap = mem_props.memory_heaps[i];
         if (i < device.memory_heap_device_local.len) {
-            device.memory_heap_device_local[i] = heap.flags.device_local_bit;
+            device.memory_heap_device_local[i] = heap.flags.device_local;
         }
     }
 
@@ -1227,8 +1227,8 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     // Uses queue_mod.find_queue_family_index instead of local duplicate
     const compute_queue_family = queue_mod.find_queue_family_index(
         queue_props,
-        .{ .compute_bit = true },
-        .{ .graphics_bit = true },
+        .{ .compute = true },
+        .{ .graphics = true },
         -1, // no exclude
         1,
     ) catch return DeviceError.NoQueueFamily;
@@ -1237,7 +1237,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     // Many drivers only expose a graphics+compute queue family; in that case we must fall
     // back to it unless the user explicitly requires compute-only.
     if (env.getBoolValue(env.Vars.REQUIRE_COMPUTE_ONLY_QUEUE, false)) {
-        if (queue_props[compute_queue_family].queue_flags.graphics_bit) {
+        if (queue_props[compute_queue_family].queue_flags.graphics) {
             return DeviceError.NoComputeOnlyQueueFamily;
         }
     }
@@ -1245,8 +1245,8 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     // Find transfer queue family (prefer dedicated, fallback to compute)
     const transfer_queue_family = queue_mod.find_queue_family_index(
         queue_props,
-        .{ .transfer_bit = true },
-        .{ .compute_bit = true, .graphics_bit = true },
+        .{ .transfer = true },
+        .{ .compute = true, .graphics = true },
         @as(i32, @intCast(compute_queue_family)),
         1,
     ) catch compute_queue_family; // Fallback to compute queue if no dedicated transfer
@@ -1260,9 +1260,9 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
                 device.getName(),
                 compute_queue_family,
                 queue_props[compute_queue_family].queue_count,
-                cflags.compute_bit,
-                cflags.graphics_bit,
-                cflags.transfer_bit,
+                cflags.compute,
+                cflags.graphics,
+                cflags.transfer,
             },
         );
         std.log.info(
@@ -1271,9 +1271,9 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
                 device.getName(),
                 transfer_queue_family,
                 queue_props[transfer_queue_family].queue_count,
-                tflags.compute_bit,
-                tflags.graphics_bit,
-                tflags.transfer_bit,
+                tflags.compute,
+                tflags.graphics,
+                tflags.transfer,
             },
         );
     }
@@ -1455,7 +1455,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     queue_mod.init_command_pool(&device.compute_queue.cmd_pool, &device.compute_queue, gpa);
     {
         const pool_info = vk.CommandPoolCreateInfo{
-            .flags = .{ .reset_command_buffer_bit = true },
+            .flags = .{ .reset_command_buffer = true },
             .queue_family_index = compute_queue_family,
         };
         device.compute_queue.cmd_pool.pool_handle = vkd.createCommandPool(device.device, &pool_info, null) catch {
@@ -1468,7 +1468,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     } else {
         queue_mod.init_command_pool(&device.transfer_queue.cmd_pool, &device.transfer_queue, gpa);
         const pool_info = vk.CommandPoolCreateInfo{
-            .flags = .{ .reset_command_buffer_bit = true },
+            .flags = .{ .reset_command_buffer = true },
             .queue_family_index = transfer_queue_family,
         };
         device.transfer_queue.cmd_pool.pool_handle = vkd.createCommandPool(device.device, &pool_info, null) catch {
@@ -1485,7 +1485,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
                 .binding = @intCast(i),
                 .descriptor_type = .storage_buffer,
                 .descriptor_count = 1,
-                .stage_flags = .{ .compute_bit = true },
+                .stage_flags = .{ .compute = true },
                 .p_immutable_samplers = null,
             };
         }
@@ -1646,6 +1646,6 @@ test "device_init: helper conversions and driver naming" {
     try std.testing.expectEqual(@as(u32, 10), floorLog2U32(1025));
 
     try std.testing.expectEqualStrings("intel_open_source_mesa", driverIdName(.intel_open_source_mesa));
-    try std.testing.expectEqualStrings("unknown", driverIdName(@enumFromInt(0)));
-    try std.testing.expectEqualStrings("unknown", driverIdName(@enumFromInt(9999)));
+    try std.testing.expectEqualStrings("unknown", driverIdName(@fromBackingInt(@intCast(0))));
+    try std.testing.expectEqualStrings("unknown", driverIdName(@fromBackingInt(@intCast(9999))));
 }

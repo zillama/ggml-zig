@@ -49,7 +49,7 @@ Fusion support is included for multi-add and attention-adjacent patterns, reduci
 
 ## Requirements
 
-- Zig `0.16.0-dev.3121+d34b868bc` or newer master
+- Zig `0.17.1` or newer
 - Vulkan-capable GPU and driver
 
 ---

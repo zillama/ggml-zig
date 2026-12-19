@@ -147,7 +147,7 @@ fn executeStagingMemcpyOps(tune: ?StagingTune, memcpys: []const VkStagingMemcpy)
 
     var workers: [8]Worker = undefined;
     var threads: [8]std.Thread = undefined;
-    var spawned: [8]bool = .{false} ** 8;
+    var spawned: [8]bool = @splat(false);
 
     const chunk = (memcpys.len + thread_count - 1) / thread_count;
     var i: usize = 0;
@@ -200,7 +200,7 @@ fn executeStagingMemsetOps(tune: ?StagingTune, memsets: []const VkStagingMemset)
 
     var workers: [8]Worker = undefined;
     var threads: [8]std.Thread = undefined;
-    var spawned: [8]bool = .{false} ** 8;
+    var spawned: [8]bool = @splat(false);
 
     const chunk = (memsets.len + thread_count - 1) / thread_count;
     var i: usize = 0;
@@ -597,7 +597,7 @@ pub fn queue_command_pools_cleanup(
 // Thread Safety: This function is not thread-safe. The caller must ensure exclusive access
 // to the queue and context during submission. In multi-threaded scenarios, use
 // std.Io.Mutex to protect the submit call:
-//   std.Io.Threaded.mutexLock(&queue_mutex);
+//   std.Io.Threaded.mutexLockUncancelable(&queue_mutex);
 //   defer std.Io.Threaded.mutexUnlock(&queue_mutex);
 //   try submit(ctx, fence, vkd, queue);
 pub fn submit(
@@ -647,7 +647,7 @@ pub fn submit(
         for (submission.wait_semaphores.items) |*wait_sem| {
             // Use compute shader stage as wait point - this is the standard
             // for compute-only pipelines in Vulkan
-            try stage_flags.append(ctx.allocator, .{ .compute_shader_bit = true });
+            try stage_flags.append(ctx.allocator, .{ .compute_shader = true });
             try tl_wait_vals.append(ctx.allocator, wait_sem.value);
             try tl_wait_semaphores.append(ctx.allocator, wait_sem.s);
         }
@@ -704,7 +704,7 @@ test "context: submit scratch retains nested capacities across begin" {
     try scratch.begin(std.testing.allocator, 2);
     try scratch.tl_wait_vals.items[0].append(std.testing.allocator, 1);
     try scratch.tl_signal_semaphores.items[1].append(std.testing.allocator, .null_handle);
-    try scratch.stage_flags.items[1].append(std.testing.allocator, .{ .compute_shader_bit = true });
+    try scratch.stage_flags.items[1].append(std.testing.allocator, .{ .compute_shader = true });
 
     const wait_capacity = scratch.tl_wait_vals.items[0].capacity;
     const signal_capacity = scratch.tl_signal_semaphores.items[1].capacity;
@@ -727,7 +727,7 @@ test "context: recorded submissions retain semaphore capacities across reuse" {
     var ctx = VkContext.init(std.testing.allocator);
     defer ctx.deinit();
 
-    const first = try activateSubmission(&ctx, VkSubmission.init(std.testing.allocator, @enumFromInt(1)));
+    const first = try activateSubmission(&ctx, VkSubmission.init(std.testing.allocator, @fromBackingInt(@intCast(1))));
     try first.wait_semaphores.append(std.testing.allocator, .{ .s = .null_handle, .value = 1 });
     try first.signal_semaphores.append(std.testing.allocator, .{ .s = .null_handle, .value = 2 });
 
@@ -736,9 +736,9 @@ test "context: recorded submissions retain semaphore capacities across reuse" {
 
     resetRecordedSubmissions(&ctx);
 
-    const second = try activateSubmission(&ctx, VkSubmission.init(std.testing.allocator, @enumFromInt(2)));
+    const second = try activateSubmission(&ctx, VkSubmission.init(std.testing.allocator, @fromBackingInt(@intCast(2))));
     try std.testing.expectEqual(@as(usize, 1), ctx.submission_count);
-    try std.testing.expect(second.buffer == @as(vk.CommandBuffer, @enumFromInt(2)));
+    try std.testing.expect(second.buffer == @as(vk.CommandBuffer, @fromBackingInt(@intCast(2))));
     try std.testing.expectEqual(@as(usize, 0), second.wait_semaphores.items.len);
     try std.testing.expectEqual(@as(usize, 0), second.signal_semaphores.items.len);
     try std.testing.expect(second.wait_semaphores.capacity >= wait_capacity);
@@ -859,7 +859,7 @@ pub fn begin_submission(
 
     // Begin command buffer recording
     const usage_flags: vk.CommandBufferUsageFlags = if (one_time)
-        .{ .one_time_submit_bit = true }
+        .{ .one_time_submit = true }
     else
         .{};
 
@@ -1073,20 +1073,20 @@ pub fn sync_buffers(
     // Determine access and stage flags based on queue type
     const access_flags: vk.AccessFlags = if (is_transfer_queue)
         // Transfer-only queue: only transfer read/write access
-        .{ .transfer_read_bit = true, .transfer_write_bit = true }
+        .{ .transfer_read = true, .transfer_write = true }
     else
         // Compute queue: shader + transfer read/write access
         .{
-            .shader_read_bit = true,
-            .shader_write_bit = true,
-            .transfer_read_bit = true,
-            .transfer_write_bit = true,
+            .shader_read = true,
+            .shader_write = true,
+            .transfer_read = true,
+            .transfer_write = true,
         };
 
     const stage_flags: vk.PipelineStageFlags = if (is_transfer_queue)
-        .{ .transfer_bit = true }
+        .{ .transfer = true }
     else
-        .{ .compute_shader_bit = true, .transfer_bit = true };
+        .{ .compute_shader = true, .transfer = true };
 
     // Memory barrier for global synchronization
     const memory_barrier = vk.MemoryBarrier{
@@ -1116,15 +1116,15 @@ extern fn unsetenv(name: [*:0]const u8) c_int;
 test "staging memcpy config uses AUTOTUNE tune when env unset" {
     const a = std.testing.allocator;
 
-    const var_autotune = try a.dupeZ(u8, "GGML_VK_AUTOTUNE");
+    const var_autotune = try a.dupeSentinel(u8, "GGML_VK_AUTOTUNE", 0);
     defer a.free(var_autotune);
-    const var_memcpy = try a.dupeZ(u8, "GGML_VK_PARALLEL_STAGING_MEMCPY");
+    const var_memcpy = try a.dupeSentinel(u8, "GGML_VK_PARALLEL_STAGING_MEMCPY", 0);
     defer a.free(var_memcpy);
-    const var_min_bytes = try a.dupeZ(u8, "GGML_VK_PARALLEL_STAGING_MIN_BYTES");
+    const var_min_bytes = try a.dupeSentinel(u8, "GGML_VK_PARALLEL_STAGING_MIN_BYTES", 0);
     defer a.free(var_min_bytes);
-    const var_max_threads = try a.dupeZ(u8, "GGML_VK_PARALLEL_STAGING_MAX_THREADS");
+    const var_max_threads = try a.dupeSentinel(u8, "GGML_VK_PARALLEL_STAGING_MAX_THREADS", 0);
     defer a.free(var_max_threads);
-    const val_1 = try a.dupeZ(u8, "1");
+    const val_1 = try a.dupeSentinel(u8, "1", 0);
     defer a.free(val_1);
 
     defer _ = unsetenv(var_autotune.ptr);
@@ -1144,20 +1144,20 @@ test "staging memcpy config uses AUTOTUNE tune when env unset" {
 test "staging memcpy config env overrides AUTOTUNE tune" {
     const a = std.testing.allocator;
 
-    const var_autotune = try a.dupeZ(u8, "GGML_VK_AUTOTUNE");
+    const var_autotune = try a.dupeSentinel(u8, "GGML_VK_AUTOTUNE", 0);
     defer a.free(var_autotune);
-    const var_memcpy = try a.dupeZ(u8, "GGML_VK_PARALLEL_STAGING_MEMCPY");
+    const var_memcpy = try a.dupeSentinel(u8, "GGML_VK_PARALLEL_STAGING_MEMCPY", 0);
     defer a.free(var_memcpy);
-    const var_min_bytes = try a.dupeZ(u8, "GGML_VK_PARALLEL_STAGING_MIN_BYTES");
+    const var_min_bytes = try a.dupeSentinel(u8, "GGML_VK_PARALLEL_STAGING_MIN_BYTES", 0);
     defer a.free(var_min_bytes);
-    const var_max_threads = try a.dupeZ(u8, "GGML_VK_PARALLEL_STAGING_MAX_THREADS");
+    const var_max_threads = try a.dupeSentinel(u8, "GGML_VK_PARALLEL_STAGING_MAX_THREADS", 0);
     defer a.free(var_max_threads);
 
-    const val_1 = try a.dupeZ(u8, "1");
+    const val_1 = try a.dupeSentinel(u8, "1", 0);
     defer a.free(val_1);
-    const val_777 = try a.dupeZ(u8, "777");
+    const val_777 = try a.dupeSentinel(u8, "777", 0);
     defer a.free(val_777);
-    const val_3 = try a.dupeZ(u8, "3");
+    const val_3 = try a.dupeSentinel(u8, "3", 0);
     defer a.free(val_3);
 
     defer _ = unsetenv(var_autotune.ptr);
@@ -1216,8 +1216,8 @@ pub fn wait_events(
     // Wait for events to be signaled before proceeding
     // Use compute and transfer stages for synchronization
     const stage_mask = vk.PipelineStageFlags{
-        .compute_shader_bit = true,
-        .transfer_bit = true,
+        .compute_shader = true,
+        .transfer = true,
     };
 
     vkd.cmdWaitEvents(
@@ -1255,8 +1255,8 @@ pub fn set_event(
 
     // Signal event after all compute and transfer work completes
     const stage_mask = vk.PipelineStageFlags{
-        .compute_shader_bit = true,
-        .transfer_bit = true,
+        .compute_shader = true,
+        .transfer = true,
     };
 
     vkd.cmdSetEvent(ctx.s.?.buffer, event, stage_mask);

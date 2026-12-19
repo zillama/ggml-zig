@@ -64,7 +64,7 @@ pub const DescriptorSetLayout = struct {
                 .binding = @intCast(i),
                 .descriptor_type = .storage_buffer,
                 .descriptor_count = 1,
-                .stage_flags = .{ .compute_bit = true },
+                .stage_flags = .{ .compute = true },
                 .p_immutable_samplers = null,
             };
         }
@@ -81,7 +81,7 @@ pub const DescriptorSetLayout = struct {
                 .binding = @intCast(i),
                 .descriptor_type = .storage_buffer,
                 .descriptor_count = 1,
-                .stage_flags = .{ .compute_bit = true },
+                .stage_flags = .{ .compute = true },
                 .p_immutable_samplers = null,
             };
         }
@@ -472,7 +472,7 @@ test "DescriptorSetLayout.initGgmlDefault" {
     // Check first binding
     try std.testing.expectEqual(@as(u32, 0), layout.bindings[0].binding);
     try std.testing.expectEqual(DescriptorType.storage_buffer, layout.bindings[0].descriptor_type);
-    try std.testing.expect(layout.bindings[0].stage_flags.compute_bit);
+    try std.testing.expect(layout.bindings[0].stage_flags.compute);
 
     // Check last binding
     try std.testing.expectEqual(MAX_PARAMETER_COUNT - 1, layout.bindings[MAX_PARAMETER_COUNT - 1].binding);
@@ -484,7 +484,7 @@ test "descriptor: initWithCount clamps requested binding count" {
     try std.testing.expectEqual(MAX_PARAMETER_COUNT, layout.binding_count);
     try std.testing.expectEqual(@as(u32, 0), layout.bindings[0].binding);
     try std.testing.expectEqual(MAX_PARAMETER_COUNT - 1, layout.bindings[MAX_PARAMETER_COUNT - 1].binding);
-    try std.testing.expect(layout.bindings[MAX_PARAMETER_COUNT - 1].stage_flags.compute_bit);
+    try std.testing.expect(layout.bindings[MAX_PARAMETER_COUNT - 1].stage_flags.compute);
 }
 
 test "DescriptorPool capacity" {
@@ -506,7 +506,7 @@ test "DescriptorBufferInfo helper" {
 }
 
 test "DescriptorBufferInfo helper uses WHOLE_SIZE for zero range" {
-    const info = bufferInfoFromVkBuffer(@enumFromInt(1), 24, 0);
+    const info = bufferInfoFromVkBuffer(@fromBackingInt(@intCast(1)), 24, 0);
     try std.testing.expectEqual(@as(u64, 24), info.offset);
     try std.testing.expectEqual(vk.WHOLE_SIZE, info.range);
 }
@@ -520,11 +520,11 @@ test "DescriptorSetUpdater" {
 test "DescriptorSetUpdater tracks bindings and reset" {
     var updater = DescriptorSetUpdater{};
 
-    const fake_buffer: vk.Buffer = @enumFromInt(1);
+    const fake_buffer: vk.Buffer = @fromBackingInt(@intCast(1));
     try updater.addBuffer(fake_buffer, 64, 0);
 
     var backing = buffer.VkBuffer{
-        .buffer = @enumFromInt(2),
+        .buffer = @fromBackingInt(@intCast(2)),
         .size = 4096,
     };
     const sub = buffer.VkSubbuffer{
@@ -542,7 +542,7 @@ test "DescriptorSetUpdater tracks bindings and reset" {
     try std.testing.expectEqual(@as(u64, 96), updater.buffer_infos[1].offset);
     try std.testing.expectEqual(@as(u64, 128), updater.buffer_infos[1].range);
 
-    const write = updater.buildWrite(@enumFromInt(3), updater.buffer_count);
+    const write = updater.buildWrite(@fromBackingInt(@intCast(3)), updater.buffer_count);
     try std.testing.expectEqual(@as(u32, 2), write.descriptor_count);
     try std.testing.expectEqual(vk.DescriptorType.storage_buffer, write.descriptor_type);
 
@@ -554,11 +554,11 @@ test "DescriptorSetUpdater rejects overflow" {
     var updater = DescriptorSetUpdater{};
 
     for (0..MAX_PARAMETER_COUNT) |i| {
-        try updater.addBuffer(@enumFromInt(i + 1), 0, 16);
+        try updater.addBuffer(@fromBackingInt(@intCast(i + 1)), 0, 16);
     }
 
     try std.testing.expectEqual(MAX_PARAMETER_COUNT, updater.buffer_count);
-    try std.testing.expectError(error.TooManyBindings, updater.addBuffer(@enumFromInt(255), 0, 16));
+    try std.testing.expectError(error.TooManyBindings, updater.addBuffer(@fromBackingInt(@intCast(255)), 0, 16));
 }
 
 test "DescriptorSetAllocator requires initialized device wrapper" {
@@ -585,16 +585,16 @@ test "descriptor: allocator usage counters reset with cursor" {
     };
     defer dsa.deinit();
 
-    try dsa.sets.append(allocator, @enumFromInt(11));
-    try dsa.sets.append(allocator, @enumFromInt(12));
+    try dsa.sets.append(allocator, @fromBackingInt(@intCast(11)));
+    try dsa.sets.append(allocator, @fromBackingInt(@intCast(12)));
 
     try std.testing.expectEqual(@as(usize, 2), dsa.getAllocatedCount());
     try std.testing.expectEqual(@as(usize, 0), dsa.getUsageCount());
 
-    try std.testing.expectEqual(@as(vk.DescriptorSet, @enumFromInt(11)), try dsa.getNext());
+    try std.testing.expectEqual(@as(vk.DescriptorSet, @fromBackingInt(@intCast(11))), try dsa.getNext());
     try std.testing.expectEqual(@as(usize, 1), dsa.getUsageCount());
 
     dsa.reset();
     try std.testing.expectEqual(@as(usize, 0), dsa.getUsageCount());
-    try std.testing.expectEqual(@as(vk.DescriptorSet, @enumFromInt(11)), try dsa.getNext());
+    try std.testing.expectEqual(@as(vk.DescriptorSet, @fromBackingInt(@intCast(11))), try dsa.getNext());
 }

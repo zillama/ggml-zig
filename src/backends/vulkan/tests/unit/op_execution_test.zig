@@ -35,7 +35,7 @@ fn createTensor(
     const stride2 = stride1 * @as(usize, @intCast(dims[1]));
     const stride3 = stride2 * @as(usize, @intCast(dims[2]));
 
-    const src_array = [_]?*ggml.ggml_tensor_struct{null} ** ggml.GGML_MAX_SRC;
+    const src_array = @as([ggml.GGML_MAX_SRC]?*ggml.ggml_tensor_struct, @splat(null));
 
     tensor.* = ggml.ggml_tensor_struct{
         .type_ = type_,
@@ -43,15 +43,15 @@ fn createTensor(
         .dims = dims,
         .strides = .{ stride0, stride1, stride2, stride3 },
         .op = .NONE,
-        .op_params = [_]i32{0} ** (ggml.GGML_MAX_OP_PARAMS / @sizeOf(i32)),
+        .op_params = @as([(ggml.GGML_MAX_OP_PARAMS / @sizeOf(i32))]i32, @splat(0)),
         .flags = 0,
         .src = src_array,
         .view_src = null,
         .view_offs = 0,
         .data = null,
-        .name = [_]u8{0} ** ggml.GGML_MAX_NAME,
+        .name = @as([ggml.GGML_MAX_NAME]u8, @splat(0)),
         .extra = null,
-        .padding = [_]u8{0} ** 8,
+        .padding = @as([8]u8, @splat(0)),
     };
 
     return tensor;
@@ -2797,7 +2797,7 @@ test "op_execution: ARGSORT (sort indices by value)" {
     const input_values = [_]f32{ 3.0, 1.0, 4.0, 1.5, 2.0 };
     try fillTensorF32(tensor_a, allocator, &input_values);
     defer freeTensorF32Data(allocator, tensor_a, 5);
-    tensor_b.op_params[0] = @intFromEnum(ggml.ggml_sort_order.ASC);
+    tensor_b.op_params[0] = @backingInt(ggml.ggml_sort_order.ASC);
 
     _ = try ctx.allocateAndUpload(tensor_a);
     _ = try ctx.allocateForTensor(tensor_b);

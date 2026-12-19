@@ -33,7 +33,7 @@ fn queueFamilyHasTimestamps(dev: *device_mod.VkDevice, allocator: std.mem.Alloca
 
 fn createCommandPool(dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper) !vk.CommandPool {
     const info = vk.CommandPoolCreateInfo{
-        .flags = .{ .reset_command_buffer_bit = true },
+        .flags = .{ .reset_command_buffer = true },
         .queue_family_index = dev.compute_queue.queue_family_index,
     };
     return vkd.createCommandPool(dev.device, &info, null);
@@ -53,7 +53,7 @@ fn allocatePrimaryCommandBuffer(vkd: vk.DeviceWrapper, device: vk.Device, pool: 
 
 fn beginCmd(vkd: vk.DeviceWrapper, cmd: vk.CommandBuffer) !void {
     const info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
     try vkd.beginCommandBuffer(cmd, &info);
@@ -87,7 +87,7 @@ fn submitAndWait(dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper, cmd: vk.Comma
 fn createDescriptorPool(dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper) !vk.DescriptorPool {
     const pool_size = vk.DescriptorPoolSize{ .type = .storage_buffer, .descriptor_count = 3 };
     const info = vk.DescriptorPoolCreateInfo{
-        .flags = .{ .free_descriptor_set_bit = true },
+        .flags = .{ .free_descriptor_set = true },
         .max_sets = 1,
         .pool_size_count = 1,
         .p_pool_sizes = @ptrCast(&pool_size),
@@ -173,7 +173,7 @@ fn recordMatmulDispatch(
     const sets = [_]vk.DescriptorSet{set};
     vkd.cmdBindDescriptorSets(cmd, .compute, pip.layout, 0, &sets, null);
 
-    vkd.cmdPushConstants(cmd, pip.layout, .{ .compute_bit = true }, 0, @sizeOf(push_constants.MatMatPushConstants), @ptrCast(pc));
+    vkd.cmdPushConstants(cmd, pip.layout, .{ .compute = true }, 0, @sizeOf(push_constants.MatMatPushConstants), @ptrCast(pc));
 
     vkd.cmdDispatch(cmd, @intCast(wg0), @intCast(wg1), @intCast(wg2));
 }
@@ -267,13 +267,13 @@ pub fn benchDeviceMatmul(dev: *device_mod.VkDevice, allocator: std.mem.Allocator
     vkd.cmdCopyBuffer(cmd, b_stage.buffer, b_dev.buffer, &.{copy_b});
 
     const barrier = vk.MemoryBarrier{
-        .src_access_mask = .{ .transfer_write_bit = true },
-        .dst_access_mask = .{ .shader_read_bit = true, .shader_write_bit = true },
+        .src_access_mask = .{ .transfer_write = true },
+        .dst_access_mask = .{ .shader_read = true, .shader_write = true },
     };
     vkd.cmdPipelineBarrier(
         cmd,
-        .{ .transfer_bit = true },
-        .{ .compute_shader_bit = true },
+        .{ .transfer = true },
+        .{ .compute_shader = true },
         .{},
         &.{barrier},
         null,
@@ -283,14 +283,14 @@ pub fn benchDeviceMatmul(dev: *device_mod.VkDevice, allocator: std.mem.Allocator
     updateDescriptorSet3(dev, vkd, set, a_dev, b_dev, d_dev);
 
     tq.cmdResetAll(vkd, cmd);
-    tq.cmdWrite(vkd, cmd, .{ .compute_shader_bit = true }, 0);
+    tq.cmdWrite(vkd, cmd, .{ .compute_shader = true }, 0);
 
     var i: u32 = 0;
     while (i < iters) : (i += 1) {
         recordMatmulDispatch(vkd, cmd, pip, set, &pc, elements);
     }
 
-    tq.cmdWrite(vkd, cmd, .{ .compute_shader_bit = true }, 1);
+    tq.cmdWrite(vkd, cmd, .{ .compute_shader = true }, 1);
 
     endCmd(vkd, cmd) catch return null;
     submitAndWait(dev, vkd, cmd) catch return null;

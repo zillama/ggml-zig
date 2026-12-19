@@ -52,7 +52,7 @@ fn vkGetInstanceProcAddrWrapper(instance: vk.Instance, procname: [*:0]const u8) 
 ///
 /// Note: We use std.c.dlopen/dlsym because std.DynLib.lookup() has issues
 /// with function pointer type conversion that cause segfaults when calling
-/// the looked-up function, even in Zig 0.16-dev. The C functions work reliably.
+/// the looked-up function, even in Zig 0.17.1. The C functions work reliably.
 pub fn loadBaseDispatch() !BaseWrapper {
     // Use std.c.dlopen for reliable function pointer loading
     if (vk_lib_handle == null) {

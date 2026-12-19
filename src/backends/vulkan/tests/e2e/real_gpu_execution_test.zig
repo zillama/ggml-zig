@@ -48,9 +48,9 @@ fn createTensor(
         .view_src = null,
         .view_offs = 0,
         .data = null,
-        .name = [_]u8{0} ** ggml.GGML_MAX_NAME,
+        .name = @as([ggml.GGML_MAX_NAME]u8, @splat(0)),
         .extra = null,
-        .padding = [_]u8{0} ** 8,
+        .padding = @as([8]u8, @splat(0)),
     };
 
     return tensor;
@@ -1837,8 +1837,8 @@ test "e2e: backendGraphCompute causal attention prefill matches reference" {
         }
     }
 
-    var empty_k_cache = [_]f32{0.0} ** (head_dim * @as(usize, @intCast(prefill_n_ctx)));
-    var empty_v_cache = [_]f32{0.0} ** (head_dim * @as(usize, @intCast(prefill_n_ctx)));
+    var empty_k_cache = @as([(head_dim * @as(usize, @intCast(prefill_n_ctx)))]f32, @splat(0.0));
+    var empty_v_cache = @as([(head_dim * @as(usize, @intCast(prefill_n_ctx)))]f32, @splat(0.0));
 
     const prefill_result = try runSingleHeadCausalAttentionCase(
         allocator,
@@ -1855,8 +1855,8 @@ test "e2e: backendGraphCompute causal attention prefill matches reference" {
     );
     defer allocator.free(prefill_result);
 
-    var prefill_k_cache_ref = [_]f32{0.0} ** (head_dim * @as(usize, @intCast(prefill_n_ctx)));
-    var prefill_v_cache_ref = [_]f32{0.0} ** (head_dim * @as(usize, @intCast(prefill_n_ctx)));
+    var prefill_k_cache_ref = @as([(head_dim * @as(usize, @intCast(prefill_n_ctx)))]f32, @splat(0.0));
+    var prefill_v_cache_ref = @as([(head_dim * @as(usize, @intCast(prefill_n_ctx)))]f32, @splat(0.0));
     try writeCacheRowsSingleHead(prefill_k_cache_ref[0..], head_dim, prefill_k[0..], prefill_positions[0..]);
     try writeCacheRowsSingleHead(prefill_v_cache_ref[0..], head_dim, prefill_v[0..], prefill_positions[0..]);
 
@@ -1925,8 +1925,8 @@ test "e2e: backendGraphCompute causal attention decode matches reference" {
 
     const decode_positions = [_]i32{@intCast(decode_n_past)};
 
-    var initial_k_cache = [_]f32{0.0} ** (head_dim * @as(usize, @intCast(decode_n_ctx)));
-    var initial_v_cache = [_]f32{0.0} ** (head_dim * @as(usize, @intCast(decode_n_ctx)));
+    var initial_k_cache = @as([(head_dim * @as(usize, @intCast(decode_n_ctx)))]f32, @splat(0.0));
+    var initial_v_cache = @as([(head_dim * @as(usize, @intCast(decode_n_ctx)))]f32, @splat(0.0));
 
     for (0..decode_n_past) |token_idx| {
         for (0..head_dim) |d| {
@@ -1970,7 +1970,7 @@ test "e2e: backendGraphCompute causal attention decode matches reference" {
     defer allocator.free(decode_expected);
 
     const synthetic_vocab: usize = 10;
-    var output_proj = [_]f32{0.0} ** (head_dim * synthetic_vocab);
+    var output_proj = @as([(head_dim * synthetic_vocab)]f32, @splat(0.0));
     for (0..synthetic_vocab) |col| {
         for (0..head_dim) |row| {
             const value = (@as(f32, @floatFromInt((col * 7 + row * 11 + 5) % 31)) * 0.04) - 0.52;
@@ -2026,14 +2026,14 @@ test "e2e: reusable single-token decode graph matches reference across runs" {
     var harness = try ReusableSingleHeadNormedDecodeHarness.init(allocator, buf_ctx, vk_backend, head_dim, 1, n_ctx, eps, rope_mode);
     defer harness.deinit();
 
-    var q_scale = [_]f32{0.0} ** head_dim;
-    var k_scale = [_]f32{0.0} ** head_dim;
+    var q_scale = @as([head_dim]f32, @splat(0.0));
+    var k_scale = @as([head_dim]f32, @splat(0.0));
     for (0..head_dim) |d| {
         q_scale[d] = 0.87 + @as(f32, @floatFromInt(d)) * 0.025;
         k_scale[d] = 1.09 - @as(f32, @floatFromInt(d)) * 0.03;
     }
 
-    var output_proj = [_]f32{0.0} ** (head_dim * vocab);
+    var output_proj = @as([(head_dim * vocab)]f32, @splat(0.0));
     for (0..vocab) |col| {
         for (0..head_dim) |row| {
             const value = (@as(f32, @floatFromInt((col * 9 + row * 5 + 1) % 31)) * 0.04) - 0.51;
@@ -2041,8 +2041,8 @@ test "e2e: reusable single-token decode graph matches reference across runs" {
         }
     }
 
-    var initial_k_cache = [_]f32{0.0} ** (head_dim * @as(usize, @intCast(n_ctx)));
-    var initial_v_cache = [_]f32{0.0} ** (head_dim * @as(usize, @intCast(n_ctx)));
+    var initial_k_cache = @as([(head_dim * @as(usize, @intCast(n_ctx)))]f32, @splat(0.0));
+    var initial_v_cache = @as([(head_dim * @as(usize, @intCast(n_ctx)))]f32, @splat(0.0));
     for (0..2) |token_idx| {
         for (0..head_dim) |d| {
             initial_k_cache[d + head_dim * token_idx] = (@as(f32, @floatFromInt((token_idx * 5 + d * 3 + 2) % 23)) * 0.05) - 0.45;
@@ -2051,9 +2051,9 @@ test "e2e: reusable single-token decode graph matches reference across runs" {
     }
 
     const pos1 = [_]i32{2};
-    var q_raw1 = [_]f32{0.0} ** head_dim;
-    var k_raw1 = [_]f32{0.0} ** head_dim;
-    var v_cur1 = [_]f32{0.0} ** head_dim;
+    var q_raw1 = @as([head_dim]f32, @splat(0.0));
+    var k_raw1 = @as([head_dim]f32, @splat(0.0));
+    var v_cur1 = @as([head_dim]f32, @splat(0.0));
     for (0..head_dim) |d| {
         q_raw1[d] = (@as(f32, @floatFromInt((d * 7 + 2) % 19)) * 0.07) - 0.47;
         k_raw1[d] = (@as(f32, @floatFromInt((d * 5 + 4) % 17)) * 0.08) - 0.43;
@@ -2095,9 +2095,9 @@ test "e2e: reusable single-token decode graph matches reference across runs" {
     try expectArgmaxMatches("reused single-token synthetic next-token step1", actual_logits1, expected_logits1);
 
     const pos2 = [_]i32{3};
-    var q_raw2 = [_]f32{0.0} ** head_dim;
-    var k_raw2 = [_]f32{0.0} ** head_dim;
-    var v_cur2 = [_]f32{0.0} ** head_dim;
+    var q_raw2 = @as([head_dim]f32, @splat(0.0));
+    var k_raw2 = @as([head_dim]f32, @splat(0.0));
+    var v_cur2 = @as([head_dim]f32, @splat(0.0));
     for (0..head_dim) |d| {
         q_raw2[d] = (@as(f32, @floatFromInt((d * 11 + 1) % 23)) * 0.065) - 0.44;
         k_raw2[d] = (@as(f32, @floatFromInt((d * 3 + 6) % 19)) * 0.07) - 0.4;
@@ -2168,14 +2168,14 @@ test "e2e: reusable prefill graph matches reference across runs" {
     var harness = try ReusableSingleHeadNormedDecodeHarness.init(allocator, buf_ctx, vk_backend, head_dim, 2, n_ctx, eps, rope_mode);
     defer harness.deinit();
 
-    var q_scale = [_]f32{0.0} ** head_dim;
-    var k_scale = [_]f32{0.0} ** head_dim;
+    var q_scale = @as([head_dim]f32, @splat(0.0));
+    var k_scale = @as([head_dim]f32, @splat(0.0));
     for (0..head_dim) |d| {
         q_scale[d] = 0.83 + @as(f32, @floatFromInt(d)) * 0.035;
         k_scale[d] = 1.04 - @as(f32, @floatFromInt(d)) * 0.028;
     }
 
-    var output_proj = [_]f32{0.0} ** (head_dim * vocab);
+    var output_proj = @as([(head_dim * vocab)]f32, @splat(0.0));
     for (0..vocab) |col| {
         for (0..head_dim) |row| {
             const value = (@as(f32, @floatFromInt((col * 7 + row * 9 + 2) % 29)) * 0.05) - 0.58;
@@ -2183,13 +2183,13 @@ test "e2e: reusable prefill graph matches reference across runs" {
         }
     }
 
-    const zero_k_cache = [_]f32{0.0} ** (head_dim * @as(usize, @intCast(n_ctx)));
-    const zero_v_cache = [_]f32{0.0} ** (head_dim * @as(usize, @intCast(n_ctx)));
+    const zero_k_cache = @as([(head_dim * @as(usize, @intCast(n_ctx)))]f32, @splat(0.0));
+    const zero_v_cache = @as([(head_dim * @as(usize, @intCast(n_ctx)))]f32, @splat(0.0));
 
     const pos1 = [_]i32{ 0, 1 };
-    var q_raw1 = [_]f32{0.0} ** (head_dim * 2);
-    var k_raw1 = [_]f32{0.0} ** (head_dim * 2);
-    var v_cur1 = [_]f32{0.0} ** (head_dim * 2);
+    var q_raw1 = @as([(head_dim * 2)]f32, @splat(0.0));
+    var k_raw1 = @as([(head_dim * 2)]f32, @splat(0.0));
+    var v_cur1 = @as([(head_dim * 2)]f32, @splat(0.0));
     for (0..2) |token_idx| {
         for (0..head_dim) |d| {
             const idx_flat = d + head_dim * token_idx;
@@ -2236,9 +2236,9 @@ test "e2e: reusable prefill graph matches reference across runs" {
     try expectArgmaxMatches("reused prefill synthetic next-token step1", actual_logits1, expected_logits1);
 
     const pos2 = [_]i32{ 2, 3 };
-    var q_raw2 = [_]f32{0.0} ** (head_dim * 2);
-    var k_raw2 = [_]f32{0.0} ** (head_dim * 2);
-    var v_cur2 = [_]f32{0.0} ** (head_dim * 2);
+    var q_raw2 = @as([(head_dim * 2)]f32, @splat(0.0));
+    var k_raw2 = @as([(head_dim * 2)]f32, @splat(0.0));
+    var v_cur2 = @as([(head_dim * 2)]f32, @splat(0.0));
     for (0..2) |token_idx| {
         for (0..head_dim) |d| {
             const idx_flat = d + head_dim * token_idx;
@@ -2316,11 +2316,11 @@ test "e2e: backendGraphCompute qwen3-style decode front-half matches reference" 
     const eps: f32 = 1e-5;
     const rope_mode: i32 = 0;
 
-    var q_raw = [_]f32{0.0} ** (head_dim * decode_n_tokens);
-    var k_raw = [_]f32{0.0} ** (head_dim * decode_n_tokens);
-    var v_cur = [_]f32{0.0} ** (head_dim * decode_n_tokens);
-    var q_scale = [_]f32{0.0} ** head_dim;
-    var k_scale = [_]f32{0.0} ** head_dim;
+    var q_raw = @as([(head_dim * decode_n_tokens)]f32, @splat(0.0));
+    var k_raw = @as([(head_dim * decode_n_tokens)]f32, @splat(0.0));
+    var v_cur = @as([(head_dim * decode_n_tokens)]f32, @splat(0.0));
+    var q_scale = @as([head_dim]f32, @splat(0.0));
+    var k_scale = @as([head_dim]f32, @splat(0.0));
 
     for (0..head_dim) |d| {
         q_raw[d] = (@as(f32, @floatFromInt((d * 7 + 1) % 17)) * 0.08) - 0.55;
@@ -2332,8 +2332,8 @@ test "e2e: backendGraphCompute qwen3-style decode front-half matches reference" 
 
     const positions = [_]i32{@intCast(decode_n_past)};
 
-    var initial_k_cache = [_]f32{0.0} ** (head_dim * @as(usize, @intCast(decode_n_ctx)));
-    var initial_v_cache = [_]f32{0.0} ** (head_dim * @as(usize, @intCast(decode_n_ctx)));
+    var initial_k_cache = @as([(head_dim * @as(usize, @intCast(decode_n_ctx)))]f32, @splat(0.0));
+    var initial_v_cache = @as([(head_dim * @as(usize, @intCast(decode_n_ctx)))]f32, @splat(0.0));
     for (0..@as(usize, @intCast(decode_n_ctx))) |row| {
         for (0..head_dim) |d| {
             initial_k_cache[d + head_dim * row] = (@as(f32, @floatFromInt((row * 5 + d * 3 + 2) % 29)) * 0.035) - 0.48;
@@ -2392,7 +2392,7 @@ test "e2e: backendGraphCompute qwen3-style decode front-half matches reference" 
     defer allocator.free(expected_output);
 
     const synthetic_vocab: usize = 9;
-    var output_proj = [_]f32{0.0} ** (head_dim * synthetic_vocab);
+    var output_proj = @as([(head_dim * synthetic_vocab)]f32, @splat(0.0));
     for (0..synthetic_vocab) |col| {
         for (0..head_dim) |row| {
             const value = (@as(f32, @floatFromInt((col * 11 + row * 7 + 3) % 29)) * 0.045) - 0.55;
@@ -2459,11 +2459,11 @@ test "e2e: backendGraphCompute generic multi-head GQA decode matches reference" 
     const rope_mode: i32 = 0;
     const q_embed = head_dim * n_head;
     const kv_embed = head_dim * n_head_kv;
-    var q_raw = [_]f32{0.0} ** (q_embed * n_tokens);
-    var k_raw = [_]f32{0.0} ** (kv_embed * n_tokens);
-    var v_cur = [_]f32{0.0} ** (kv_embed * n_tokens);
-    var q_scale = [_]f32{0.0} ** head_dim;
-    var k_scale = [_]f32{0.0} ** head_dim;
+    var q_raw = @as([(q_embed * n_tokens)]f32, @splat(0.0));
+    var k_raw = @as([(kv_embed * n_tokens)]f32, @splat(0.0));
+    var v_cur = @as([(kv_embed * n_tokens)]f32, @splat(0.0));
+    var q_scale = @as([head_dim]f32, @splat(0.0));
+    var k_scale = @as([head_dim]f32, @splat(0.0));
 
     std.debug.assert((n_head % n_head_kv) == 0);
 
@@ -2490,8 +2490,8 @@ test "e2e: backendGraphCompute generic multi-head GQA decode matches reference" 
 
     const positions = [_]i32{ @intCast(n_past), @intCast(n_past + 1) };
 
-    var initial_k_cache = [_]f32{0.0} ** (kv_embed * @as(usize, @intCast(n_ctx)));
-    var initial_v_cache = [_]f32{0.0} ** (kv_embed * @as(usize, @intCast(n_ctx)));
+    var initial_k_cache = @as([(kv_embed * @as(usize, @intCast(n_ctx)))]f32, @splat(0.0));
+    var initial_v_cache = @as([(kv_embed * @as(usize, @intCast(n_ctx)))]f32, @splat(0.0));
     for (0..@as(usize, @intCast(n_ctx))) |row| {
         for (0..n_head_kv) |head_idx| {
             for (0..head_dim) |d| {
@@ -2547,7 +2547,7 @@ test "e2e: backendGraphCompute generic multi-head GQA decode matches reference" 
     defer allocator.free(expected.v_cache);
 
     const synthetic_vocab: usize = 13;
-    var output_proj = [_]f32{0.0} ** (q_embed * synthetic_vocab);
+    var output_proj = @as([(q_embed * synthetic_vocab)]f32, @splat(0.0));
     for (0..synthetic_vocab) |col| {
         for (0..q_embed) |row| {
             const value = (@as(f32, @floatFromInt((col * 17 + row * 3 + 1) % 41)) * 0.03) - 0.46;
@@ -2612,11 +2612,11 @@ test "e2e: backendGraphCompute generic single-token GQA decode matches reference
     const q_embed = head_dim * n_head;
     const kv_embed = head_dim * n_head_kv;
 
-    var q_raw = [_]f32{0.0} ** (q_embed * n_tokens);
-    var k_raw = [_]f32{0.0} ** (kv_embed * n_tokens);
-    var v_cur = [_]f32{0.0} ** (kv_embed * n_tokens);
-    var q_scale = [_]f32{0.0} ** head_dim;
-    var k_scale = [_]f32{0.0} ** head_dim;
+    var q_raw = @as([(q_embed * n_tokens)]f32, @splat(0.0));
+    var k_raw = @as([(kv_embed * n_tokens)]f32, @splat(0.0));
+    var v_cur = @as([(kv_embed * n_tokens)]f32, @splat(0.0));
+    var q_scale = @as([head_dim]f32, @splat(0.0));
+    var k_scale = @as([head_dim]f32, @splat(0.0));
 
     std.debug.assert((n_head % n_head_kv) == 0);
 
@@ -2641,8 +2641,8 @@ test "e2e: backendGraphCompute generic single-token GQA decode matches reference
 
     const positions = [_]i32{@intCast(n_past)};
 
-    var initial_k_cache = [_]f32{0.0} ** (kv_embed * @as(usize, @intCast(n_ctx)));
-    var initial_v_cache = [_]f32{0.0} ** (kv_embed * @as(usize, @intCast(n_ctx)));
+    var initial_k_cache = @as([(kv_embed * @as(usize, @intCast(n_ctx)))]f32, @splat(0.0));
+    var initial_v_cache = @as([(kv_embed * @as(usize, @intCast(n_ctx)))]f32, @splat(0.0));
     for (0..@as(usize, @intCast(n_ctx))) |row| {
         for (0..n_head_kv) |head_idx| {
             for (0..head_dim) |d| {
@@ -2698,7 +2698,7 @@ test "e2e: backendGraphCompute generic single-token GQA decode matches reference
     defer allocator.free(expected.v_cache);
 
     const synthetic_vocab: usize = 11;
-    var output_proj = [_]f32{0.0} ** (q_embed * synthetic_vocab);
+    var output_proj = @as([(q_embed * synthetic_vocab)]f32, @splat(0.0));
     for (0..synthetic_vocab) |col| {
         for (0..q_embed) |row| {
             const value = (@as(f32, @floatFromInt((col * 13 + row * 5 + 7) % 37)) * 0.035) - 0.5;
@@ -2756,11 +2756,11 @@ test "e2e: backendGraphCompute repeated single-token GQA decode matches referenc
     const q_embed = head_dim * n_head;
     const kv_embed = head_dim * n_head_kv;
 
-    var q_raw = [_]f32{0.0} ** (q_embed * n_tokens);
-    var k_raw = [_]f32{0.0} ** (kv_embed * n_tokens);
-    var v_cur = [_]f32{0.0} ** (kv_embed * n_tokens);
-    var q_scale = [_]f32{0.0} ** head_dim;
-    var k_scale = [_]f32{0.0} ** head_dim;
+    var q_raw = @as([(q_embed * n_tokens)]f32, @splat(0.0));
+    var k_raw = @as([(kv_embed * n_tokens)]f32, @splat(0.0));
+    var v_cur = @as([(kv_embed * n_tokens)]f32, @splat(0.0));
+    var q_scale = @as([head_dim]f32, @splat(0.0));
+    var k_scale = @as([head_dim]f32, @splat(0.0));
 
     std.debug.assert((n_head % n_head_kv) == 0);
 
@@ -2785,8 +2785,8 @@ test "e2e: backendGraphCompute repeated single-token GQA decode matches referenc
 
     const positions = [_]i32{@intCast(n_past)};
 
-    var initial_k_cache = [_]f32{0.0} ** (kv_embed * @as(usize, @intCast(n_ctx)));
-    var initial_v_cache = [_]f32{0.0} ** (kv_embed * @as(usize, @intCast(n_ctx)));
+    var initial_k_cache = @as([(kv_embed * @as(usize, @intCast(n_ctx)))]f32, @splat(0.0));
+    var initial_v_cache = @as([(kv_embed * @as(usize, @intCast(n_ctx)))]f32, @splat(0.0));
     for (0..@as(usize, @intCast(n_ctx))) |row| {
         for (0..n_head_kv) |head_idx| {
             for (0..head_dim) |d| {
@@ -2891,12 +2891,12 @@ test "e2e: generic grouped-head decode full block logits match reference" {
 
     const positions = [_]i32{@intCast(n_past)};
 
-    var token_embedding = [_]f32{0.0} ** n_embd;
-    var attn_norm_scale = [_]f32{0.0} ** n_embd;
-    var q_norm_scale = [_]f32{0.0} ** head_dim;
-    var k_norm_scale = [_]f32{0.0} ** head_dim;
-    var ffn_norm_scale = [_]f32{0.0} ** n_embd;
-    var output_norm_scale = [_]f32{0.0} ** n_embd;
+    var token_embedding = @as([n_embd]f32, @splat(0.0));
+    var attn_norm_scale = @as([n_embd]f32, @splat(0.0));
+    var q_norm_scale = @as([head_dim]f32, @splat(0.0));
+    var k_norm_scale = @as([head_dim]f32, @splat(0.0));
+    var ffn_norm_scale = @as([n_embd]f32, @splat(0.0));
+    var output_norm_scale = @as([n_embd]f32, @splat(0.0));
 
     for (0..n_embd) |idx_fill| {
         token_embedding[idx_fill] = (@as(f32, @floatFromInt((idx_fill * 7 + 3) % 29)) * 0.055) - 0.62;
@@ -2909,14 +2909,14 @@ test "e2e: generic grouped-head decode full block logits match reference" {
         k_norm_scale[idx_fill] = 0.93 + @as(f32, @floatFromInt(idx_fill)) * 0.052;
     }
 
-    var wq_data = [_]f32{0.0} ** (n_embd * n_embd);
-    var wk_data = [_]f32{0.0} ** (n_embd * kv_embed);
-    var wv_data = [_]f32{0.0} ** (n_embd * kv_embed);
-    var wo_data = [_]f32{0.0} ** (n_embd * n_embd);
-    var ffn_up_data = [_]f32{0.0} ** (n_embd * ff_dim);
-    var ffn_gate_data = [_]f32{0.0} ** (n_embd * ff_dim);
-    var ffn_down_data = [_]f32{0.0} ** (ff_dim * n_embd);
-    var output_data = [_]f32{0.0} ** (n_embd * vocab);
+    var wq_data = @as([(n_embd * n_embd)]f32, @splat(0.0));
+    var wk_data = @as([(n_embd * kv_embed)]f32, @splat(0.0));
+    var wv_data = @as([(n_embd * kv_embed)]f32, @splat(0.0));
+    var wo_data = @as([(n_embd * n_embd)]f32, @splat(0.0));
+    var ffn_up_data = @as([(n_embd * ff_dim)]f32, @splat(0.0));
+    var ffn_gate_data = @as([(n_embd * ff_dim)]f32, @splat(0.0));
+    var ffn_down_data = @as([(ff_dim * n_embd)]f32, @splat(0.0));
+    var output_data = @as([(n_embd * vocab)]f32, @splat(0.0));
 
     for (0..n_embd) |col| {
         for (0..n_embd) |row| {
@@ -2995,8 +2995,8 @@ test "e2e: generic grouped-head decode full block logits match reference" {
         }
     }
 
-    var initial_k_cache = [_]f32{0.0} ** (kv_embed * n_ctx);
-    var initial_v_cache = [_]f32{0.0} ** (kv_embed * n_ctx);
+    var initial_k_cache = @as([(kv_embed * n_ctx)]f32, @splat(0.0));
+    var initial_v_cache = @as([(kv_embed * n_ctx)]f32, @splat(0.0));
     for (0..n_ctx) |row| {
         for (0..n_head_kv) |head_idx| {
             for (0..head_dim) |d| {
@@ -3007,8 +3007,8 @@ test "e2e: generic grouped-head decode full block logits match reference" {
         }
     }
 
-    var initial_k_cache_f16 = [_]f16{0.0} ** (kv_embed * n_ctx);
-    var initial_v_cache_f16 = [_]f16{0.0} ** (kv_embed * n_ctx);
+    var initial_k_cache_f16 = @as([(kv_embed * n_ctx)]f16, @splat(0.0));
+    var initial_v_cache_f16 = @as([(kv_embed * n_ctx)]f16, @splat(0.0));
     for (initial_k_cache, 0..) |value, idx_fill| {
         initial_k_cache_f16[idx_fill] = @as(f16, @floatCast(value));
     }
@@ -3175,7 +3175,7 @@ test "e2e: generic grouped-head decode full block logits match reference" {
     const attn_proj_ref = try projectVectorReference(allocator, wo_data[0..], n_embd, n_embd, expected_attn.output);
     defer allocator.free(attn_proj_ref);
 
-    var ffn_inp_ref = [_]f32{0.0} ** n_embd;
+    var ffn_inp_ref = @as([n_embd]f32, @splat(0.0));
     for (0..n_embd) |idx_ref| {
         ffn_inp_ref[idx_ref] = token_embedding[idx_ref] + attn_proj_ref[idx_ref];
     }
@@ -3187,8 +3187,8 @@ test "e2e: generic grouped-head decode full block logits match reference" {
     const ffn_gate_ref = try projectVectorReference(allocator, ffn_gate_data[0..], n_embd, ff_dim, ffn_normed_ref);
     defer allocator.free(ffn_gate_ref);
 
-    var ffn_gate_act_ref = [_]f32{0.0} ** ff_dim;
-    var ffn_hidden_ref = [_]f32{0.0} ** ff_dim;
+    var ffn_gate_act_ref = @as([ff_dim]f32, @splat(0.0));
+    var ffn_hidden_ref = @as([ff_dim]f32, @splat(0.0));
     for (0..ff_dim) |idx_ref| {
         ffn_gate_act_ref[idx_ref] = siluReference(ffn_gate_ref[idx_ref]);
         ffn_hidden_ref[idx_ref] = ffn_up_ref[idx_ref] * ffn_gate_act_ref[idx_ref];
@@ -3197,7 +3197,7 @@ test "e2e: generic grouped-head decode full block logits match reference" {
     const ffn_out_ref = try projectVectorReference(allocator, ffn_down_data[0..], ff_dim, n_embd, ffn_hidden_ref[0..]);
     defer allocator.free(ffn_out_ref);
 
-    var layer_out_ref = [_]f32{0.0} ** n_embd;
+    var layer_out_ref = @as([n_embd]f32, @splat(0.0));
     for (0..n_embd) |idx_ref| {
         layer_out_ref[idx_ref] = ffn_inp_ref[idx_ref] + ffn_out_ref[idx_ref];
     }
@@ -3262,7 +3262,7 @@ test "e2e: qwen3-style decode full block logits match reference" {
     const ffn_norm_scale = [_]f32{ 1.05, 0.95, 1.1, 0.9, 0.8, 1.2, 0.85, 1.15 };
     const output_norm_scale = [_]f32{ 0.9, 1.0, 1.1, 0.95, 1.05, 0.85, 1.15, 0.8 };
 
-    var wq_data = [_]f32{0.0} ** (n_embd * n_embd);
+    var wq_data = @as([(n_embd * n_embd)]f32, @splat(0.0));
     setMatrixValue(wq_data[0..], n_embd, 0, 0, 1.0);
     setMatrixValue(wq_data[0..], n_embd, 1, 0, 0.2);
     setMatrixValue(wq_data[0..], n_embd, 0, 1, -0.1);
@@ -3280,7 +3280,7 @@ test "e2e: qwen3-style decode full block logits match reference" {
     setMatrixValue(wq_data[0..], n_embd, 6, 7, -0.08);
     setMatrixValue(wq_data[0..], n_embd, 7, 7, 0.9);
 
-    var wk_data = [_]f32{0.0} ** (n_embd * n_embd);
+    var wk_data = @as([(n_embd * n_embd)]f32, @splat(0.0));
     setMatrixValue(wk_data[0..], n_embd, 0, 0, 0.85);
     setMatrixValue(wk_data[0..], n_embd, 1, 0, -0.15);
     setMatrixValue(wk_data[0..], n_embd, 0, 1, 0.05);
@@ -3298,7 +3298,7 @@ test "e2e: qwen3-style decode full block logits match reference" {
     setMatrixValue(wk_data[0..], n_embd, 6, 7, 0.14);
     setMatrixValue(wk_data[0..], n_embd, 7, 7, 0.83);
 
-    var wv_data = [_]f32{0.0} ** (n_embd * n_embd);
+    var wv_data = @as([(n_embd * n_embd)]f32, @splat(0.0));
     setMatrixValue(wv_data[0..], n_embd, 0, 0, 0.7);
     setMatrixValue(wv_data[0..], n_embd, 1, 1, 1.1);
     setMatrixValue(wv_data[0..], n_embd, 2, 2, 0.6);
@@ -3312,7 +3312,7 @@ test "e2e: qwen3-style decode full block logits match reference" {
     setMatrixValue(wv_data[0..], n_embd, 6, 7, 0.25);
     setMatrixValue(wv_data[0..], n_embd, 7, 7, 0.8);
 
-    var wo_data = [_]f32{0.0} ** (n_embd * n_embd);
+    var wo_data = @as([(n_embd * n_embd)]f32, @splat(0.0));
     setMatrixValue(wo_data[0..], n_embd, 0, 0, 1.0);
     setMatrixValue(wo_data[0..], n_embd, 4, 0, 0.25);
     setMatrixValue(wo_data[0..], n_embd, 1, 1, 0.8);
@@ -3330,7 +3330,7 @@ test "e2e: qwen3-style decode full block logits match reference" {
     setMatrixValue(wo_data[0..], n_embd, 3, 7, 0.4);
     setMatrixValue(wo_data[0..], n_embd, 7, 7, 0.75);
 
-    var ffn_up_data = [_]f32{0.0} ** (n_embd * ff_dim);
+    var ffn_up_data = @as([(n_embd * ff_dim)]f32, @splat(0.0));
     setMatrixValue(ffn_up_data[0..], n_embd, 0, 0, 0.6);
     setMatrixValue(ffn_up_data[0..], n_embd, 4, 0, -0.2);
     setMatrixValue(ffn_up_data[0..], n_embd, 1, 1, 0.5);
@@ -3340,7 +3340,7 @@ test "e2e: qwen3-style decode full block logits match reference" {
     setMatrixValue(ffn_up_data[0..], n_embd, 3, 3, 0.7);
     setMatrixValue(ffn_up_data[0..], n_embd, 7, 3, -0.15);
 
-    var ffn_gate_data = [_]f32{0.0} ** (n_embd * ff_dim);
+    var ffn_gate_data = @as([(n_embd * ff_dim)]f32, @splat(0.0));
     setMatrixValue(ffn_gate_data[0..], n_embd, 0, 0, 0.25);
     setMatrixValue(ffn_gate_data[0..], n_embd, 4, 0, 0.1);
     setMatrixValue(ffn_gate_data[0..], n_embd, 1, 1, -0.35);
@@ -3350,7 +3350,7 @@ test "e2e: qwen3-style decode full block logits match reference" {
     setMatrixValue(ffn_gate_data[0..], n_embd, 3, 3, 0.3);
     setMatrixValue(ffn_gate_data[0..], n_embd, 7, 3, 0.15);
 
-    var ffn_down_data = [_]f32{0.0} ** (ff_dim * n_embd);
+    var ffn_down_data = @as([(ff_dim * n_embd)]f32, @splat(0.0));
     setMatrixValue(ffn_down_data[0..], ff_dim, 0, 0, 0.5);
     setMatrixValue(ffn_down_data[0..], ff_dim, 1, 0, -0.1);
     setMatrixValue(ffn_down_data[0..], ff_dim, 1, 1, 0.45);
@@ -3366,7 +3366,7 @@ test "e2e: qwen3-style decode full block logits match reference" {
     setMatrixValue(ffn_down_data[0..], ff_dim, 0, 7, 0.1);
     setMatrixValue(ffn_down_data[0..], ff_dim, 3, 7, -0.4);
 
-    var output_data = [_]f32{0.0} ** (n_embd * vocab);
+    var output_data = @as([(n_embd * vocab)]f32, @splat(0.0));
     setMatrixValue(output_data[0..], n_embd, 0, 0, 1.0);
     setMatrixValue(output_data[0..], n_embd, 4, 0, 0.2);
     setMatrixValue(output_data[0..], n_embd, 1, 1, 0.85);
@@ -3382,8 +3382,8 @@ test "e2e: qwen3-style decode full block logits match reference" {
     setMatrixValue(output_data[0..], n_embd, 3, 5, -0.3);
     setMatrixValue(output_data[0..], n_embd, 5, 5, 0.45);
 
-    var initial_k_cache = [_]f32{0.0} ** (n_embd * n_ctx);
-    var initial_v_cache = [_]f32{0.0} ** (n_embd * n_ctx);
+    var initial_k_cache = @as([(n_embd * n_ctx)]f32, @splat(0.0));
+    var initial_v_cache = @as([(n_embd * n_ctx)]f32, @splat(0.0));
     const head0_k = [_]f32{ 0.35, -0.25, 0.5, -0.15 };
     const head1_k = [_]f32{ -0.2, 0.45, 0.1, -0.35 };
     const head0_v = [_]f32{ 0.2, -0.1, 0.4, 0.3 };
@@ -3395,8 +3395,8 @@ test "e2e: qwen3-style decode full block logits match reference" {
         initial_v_cache[head_dim + d] = head1_v[d];
     }
 
-    var initial_k_cache_f16 = [_]f16{0.0} ** (n_embd * n_ctx);
-    var initial_v_cache_f16 = [_]f16{0.0} ** (n_embd * n_ctx);
+    var initial_k_cache_f16 = @as([(n_embd * n_ctx)]f16, @splat(0.0));
+    var initial_v_cache_f16 = @as([(n_embd * n_ctx)]f16, @splat(0.0));
     for (initial_k_cache, 0..) |value, idx| {
         initial_k_cache_f16[idx] = @as(f16, @floatCast(value));
     }
@@ -3570,9 +3570,9 @@ test "e2e: qwen3-style decode full block logits match reference" {
     roundTripSliceThroughF16(expected_k_cache[0..]);
     roundTripSliceThroughF16(expected_v_cache[0..]);
 
-    var attn_concat = [_]f32{0.0} ** n_embd;
-    var expected_q_rope = [_]f32{0.0} ** n_embd;
-    var expected_k_rope = [_]f32{0.0} ** n_embd;
+    var attn_concat = @as([n_embd]f32, @splat(0.0));
+    var expected_q_rope = @as([n_embd]f32, @splat(0.0));
+    var expected_k_rope = @as([n_embd]f32, @splat(0.0));
     for (0..n_head) |head_idx| {
         const head_off = head_idx * head_dim;
 
@@ -3632,7 +3632,7 @@ test "e2e: qwen3-style decode full block logits match reference" {
     const attn_proj_ref = try projectVectorReference(allocator, wo_data[0..], n_embd, n_embd, attn_concat[0..]);
     defer allocator.free(attn_proj_ref);
 
-    var ffn_inp_ref = [_]f32{0.0} ** n_embd;
+    var ffn_inp_ref = @as([n_embd]f32, @splat(0.0));
     for (0..n_embd) |idx_ref| {
         ffn_inp_ref[idx_ref] = token_embedding[idx_ref] + attn_proj_ref[idx_ref];
     }
@@ -3646,8 +3646,8 @@ test "e2e: qwen3-style decode full block logits match reference" {
     const ffn_gate_ref = try projectVectorReference(allocator, ffn_gate_data[0..], n_embd, ff_dim, ffn_normed_ref);
     defer allocator.free(ffn_gate_ref);
 
-    var ffn_gate_act_ref = [_]f32{0.0} ** ff_dim;
-    var ffn_hidden_ref = [_]f32{0.0} ** ff_dim;
+    var ffn_gate_act_ref = @as([ff_dim]f32, @splat(0.0));
+    var ffn_hidden_ref = @as([ff_dim]f32, @splat(0.0));
     for (0..ff_dim) |idx_ref| {
         ffn_gate_act_ref[idx_ref] = siluReference(ffn_gate_ref[idx_ref]);
         ffn_hidden_ref[idx_ref] = ffn_up_ref[idx_ref] * ffn_gate_act_ref[idx_ref];
@@ -3656,7 +3656,7 @@ test "e2e: qwen3-style decode full block logits match reference" {
     const ffn_out_ref = try projectVectorReference(allocator, ffn_down_data[0..], ff_dim, n_embd, ffn_hidden_ref[0..]);
     defer allocator.free(ffn_out_ref);
 
-    var layer_out_ref = [_]f32{0.0} ** n_embd;
+    var layer_out_ref = @as([n_embd]f32, @splat(0.0));
     for (0..n_embd) |idx_ref| {
         layer_out_ref[idx_ref] = ffn_inp_ref[idx_ref] + ffn_out_ref[idx_ref];
     }
@@ -4101,14 +4101,14 @@ test "e2e: backendGraphCompute routed MoE slice matches reference" {
     const result = try readTensorF32(moe_out, buf_ctx);
     defer allocator.free(result);
 
-    var expected = [_]f32{0.0} ** @as(usize, @intCast(M * N));
+    var expected = @as([@as(usize, @intCast(M * N))]f32, @splat(0.0));
     const K_usize: usize = @intCast(K);
     const M_usize: usize = @intCast(M);
     const N_usize: usize = @intCast(N);
     const expert_count_usize: usize = @intCast(expert_count);
     const expert_used_usize: usize = @intCast(expert_used);
 
-    var proj = [_]f32{0.0} ** (M_usize * vocab);
+    var proj = @as([(M_usize * vocab)]f32, @splat(0.0));
     for (0..vocab) |col| {
         for (0..M_usize) |row| {
             const value = (@as(f32, @floatFromInt((col * 5 + row * 7 + 3) % 23)) * 0.06) - 0.4;
@@ -4117,7 +4117,7 @@ test "e2e: backendGraphCompute routed MoE slice matches reference" {
     }
 
     for (0..N_usize) |token| {
-        var probs_ref = [_]f32{0.0} ** @as(usize, @intCast(expert_count));
+        var probs_ref = @as([@as(usize, @intCast(expert_count))]f32, @splat(0.0));
         var max_logit = -std.math.inf(f32);
         for (0..expert_count_usize) |expert| {
             const logit = host_router_logits[expert + expert_count_usize * token];
@@ -4134,8 +4134,8 @@ test "e2e: backendGraphCompute routed MoE slice matches reference" {
             probs_ref[expert] /= sum_exp;
         }
 
-        var top_idx = [_]usize{0} ** @as(usize, @intCast(expert_used));
-        var top_weight = [_]f32{0.0} ** @as(usize, @intCast(expert_used));
+        var top_idx = @as([@as(usize, @intCast(expert_used))]usize, @splat(0));
+        var top_weight = @as([@as(usize, @intCast(expert_used))]f32, @splat(0.0));
         for (0..expert_count_usize) |expert| {
             const prob = probs_ref[expert];
             var insert_at = expert_used_usize;
@@ -4359,8 +4359,8 @@ test "e2e: backendGraphCompute GET_ROWS q4_k dequantizes correctly (synthetic bl
     var blk: Q4KBlock = .{
         .d = @as(f16, 1.0),
         .dmin = @as(f16, 0.0),
-        .scales = [_]u8{0} ** 12,
-        .qs = [_]u8{0} ** 128,
+        .scales = @as([12]u8, @splat(0)),
+        .qs = @as([128]u8, @splat(0)),
     };
     blk.scales[0] = 1; // scale0 low 6 bits => sc=1
     // scale4 low 6 bits => mbyte=0 (already 0)
@@ -4444,9 +4444,9 @@ test "e2e: backendGraphCompute GET_ROWS q6_k dequantizes correctly (synthetic bl
     };
 
     var blk: Q6KBlock = .{
-        .ql = [_]u8{0} ** 128,
-        .qh = [_]u8{0} ** 64,
-        .scales = [_]i8{1} ** 16, // scales=1
+        .ql = @as([128]u8, @splat(0)),
+        .qh = @as([64]u8, @splat(0)),
+        .scales = @as([16]i8, @splat(1)), // scales=1
         .d = @as(f16, 1.0),
     };
 

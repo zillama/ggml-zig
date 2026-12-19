@@ -28,13 +28,13 @@ pub const VkDevice = struct {
     architecture: constants.VkDeviceArchitecture = .OTHER,
     vendor_id: u32 = 0, // VK_VENDOR_ID_*
     // Use 0 as "unknown/unset" since VK_DRIVER_ID values start at 1
-    driver_id: vk.DriverId = @enumFromInt(0), // vk::DriverId (default=unknown)
+    driver_id: vk.DriverId = @fromBackingInt(@intCast(0)), // vk::DriverId (default=unknown)
 
     // -- Stable identity (for comparisons across runs) --
     // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: vk_device_struct
     // (queried via vkGetPhysicalDeviceProperties2 pNext chain).
     has_device_uuid: bool = false,
-    device_uuid: [16]u8 = [_]u8{0} ** 16,
+    device_uuid: [16]u8 = @as([16]u8, @splat(0)),
     has_pci_bus_info: bool = false,
     pci_domain: u32 = 0,
     pci_bus: u32 = 0,
@@ -48,9 +48,9 @@ pub const VkDevice = struct {
     // -- Memory budgeting (VK_EXT_memory_budget)
     memory_budget_supported: bool = false,
     memory_heap_count: u32 = 0,
-    memory_heap_budget: [vk.MAX_MEMORY_HEAPS]u64 = [_]u64{0} ** vk.MAX_MEMORY_HEAPS,
-    memory_heap_usage: [vk.MAX_MEMORY_HEAPS]u64 = [_]u64{0} ** vk.MAX_MEMORY_HEAPS,
-    memory_heap_device_local: [vk.MAX_MEMORY_HEAPS]bool = [_]bool{false} ** vk.MAX_MEMORY_HEAPS,
+    memory_heap_budget: [vk.MAX_MEMORY_HEAPS]u64 = @as([vk.MAX_MEMORY_HEAPS]u64, @splat(0)),
+    memory_heap_usage: [vk.MAX_MEMORY_HEAPS]u64 = @as([vk.MAX_MEMORY_HEAPS]u64, @splat(0)),
+    memory_heap_device_local: [vk.MAX_MEMORY_HEAPS]bool = @as([vk.MAX_MEMORY_HEAPS]bool, @splat(false)),
 
     // -- Feature flags --
     fp16: bool = false, // VK_KHR_16bit_storage + VK_KHR_shader_float16_int8
@@ -368,8 +368,8 @@ pub fn discoverAndInitQueues(
     // Find compute queue family: requires COMPUTE, avoid GRAPHICS if possible, prefer independent family
     const compute_queue_family_index = try queue.find_queue_family_index(
         queue_family_props,
-        .{ .compute_bit = true },
-        .{ .graphics_bit = true },
+        .{ .compute = true },
+        .{ .graphics = true },
         -1,
         1,
     );
@@ -377,8 +377,8 @@ pub fn discoverAndInitQueues(
     // Find transfer queue family: requires TRANSFER, avoid COMPUTE|GRAPHICS if possible, don't reuse compute
     const transfer_queue_family_index = try queue.find_queue_family_index(
         queue_family_props,
-        .{ .transfer_bit = true },
-        .{ .compute_bit = true, .graphics_bit = true },
+        .{ .transfer = true },
+        .{ .compute = true, .graphics = true },
         @as(i32, @intCast(compute_queue_family_index)),
         1,
     );
@@ -432,7 +432,7 @@ pub fn cleanupQueueCommandPools(device: *VkDevice) void {
 /// Global device storage
 /// Ported from: static std::vector<std::shared_ptr<vk_device_struct>> devices in vk_instance_t
 pub const MAX_DEVICES: usize = 16;
-var vk_devices_storage: [MAX_DEVICES]?*VkDevice = [_]?*VkDevice{null} ** MAX_DEVICES;
+var vk_devices_storage: [MAX_DEVICES]?*VkDevice = @as([MAX_DEVICES]?*VkDevice, @splat(null));
 var vk_devices_count: usize = 0;
 
 /// Get a device by index

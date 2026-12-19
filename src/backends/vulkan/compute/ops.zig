@@ -773,7 +773,7 @@ pub const OpDescriptor = struct {
     dst_ne: [4]i64 = .{ 0, 0, 0, 0 },
 
     /// Operation parameters (op_params)
-    params: [16]i32 = .{0} ** 16,
+    params: [16]i32 = @splat(0),
 
     /// Create from basic types
     pub fn init(op: GgmlOp, src0_type: GgmlType, dst_type: GgmlType) OpDescriptor {
@@ -813,8 +813,8 @@ pub const OpDescriptor = struct {
     pub fn getUnaryOp(self: *const OpDescriptor) ?GgmlUnaryOp {
         if (self.op != .unary) return null;
         const value = self.params[0];
-        if (value >= 0 and value < @intFromEnum(GgmlUnaryOp.count)) {
-            return @enumFromInt(@as(u32, @intCast(value)));
+        if (value >= 0 and value < @backingInt(GgmlUnaryOp.count)) {
+            return @fromBackingInt(@intCast(@as(u32, @intCast(value))));
         }
         return null;
     }
@@ -823,8 +823,8 @@ pub const OpDescriptor = struct {
     pub fn getGluOp(self: *const OpDescriptor) ?GgmlGluOp {
         if (self.op != .glu) return null;
         const value = self.params[0];
-        if (value >= 0 and value < @intFromEnum(GgmlGluOp.count)) {
-            return @enumFromInt(@as(u32, @intCast(value)));
+        if (value >= 0 and value < @backingInt(GgmlGluOp.count)) {
+            return @fromBackingInt(@intCast(@as(u32, @intCast(value))));
         }
         return null;
     }
@@ -949,7 +949,7 @@ test "OpDescriptor binary" {
 
 test "OpDescriptor unary op extraction" {
     var desc = OpDescriptor.init(.unary, .f32, .f32);
-    desc.params[0] = @intFromEnum(GgmlUnaryOp.silu);
+    desc.params[0] = @backingInt(GgmlUnaryOp.silu);
 
     const unary_op = desc.getUnaryOp();
     try std.testing.expect(unary_op != null);

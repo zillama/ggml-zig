@@ -52,15 +52,15 @@ fn createTensor(
         .dims = dims,
         .strides = .{ stride0, stride1, stride2, stride3 },
         .op = .NONE,
-        .op_params = [_]i32{0} ** (ggml.GGML_MAX_OP_PARAMS / @sizeOf(i32)),
+        .op_params = @as([(ggml.GGML_MAX_OP_PARAMS / @sizeOf(i32))]i32, @splat(0)),
         .flags = 0,
         .src = src_array,
         .view_src = null,
         .view_offs = 0,
         .data = null,
-        .name = [_]u8{0} ** ggml.GGML_MAX_NAME,
+        .name = @as([ggml.GGML_MAX_NAME]u8, @splat(0)),
         .extra = null,
-        .padding = [_]u8{0} ** 8,
+        .padding = @as([8]u8, @splat(0)),
     };
 
     return tensor;

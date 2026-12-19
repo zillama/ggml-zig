@@ -15,17 +15,17 @@ pub const MemoryPropertyFlags = vk.MemoryPropertyFlags;
 
 // Common presets matching vendor patterns
 pub const MemoryPropertyPresets = struct {
-    pub const DeviceLocal = MemoryPropertyFlags{ .device_local_bit = true };
-    pub const HostVisible = MemoryPropertyFlags{ .host_visible_bit = true };
-    pub const HostCoherent = MemoryPropertyFlags{ .host_coherent_bit = true };
+    pub const DeviceLocal = MemoryPropertyFlags{ .device_local = true };
+    pub const HostVisible = MemoryPropertyFlags{ .host_visible = true };
+    pub const HostCoherent = MemoryPropertyFlags{ .host_coherent = true };
     pub const HostVisibleCoherent = MemoryPropertyFlags{
-        .host_visible_bit = true,
-        .host_coherent_bit = true,
+        .host_visible = true,
+        .host_coherent = true,
     };
     pub const DeviceLocalHostVisible = MemoryPropertyFlags{
-        .device_local_bit = true,
-        .host_visible_bit = true,
-        .host_coherent_bit = true,
+        .device_local = true,
+        .host_visible = true,
+        .host_coherent = true,
     };
 };
 
@@ -222,19 +222,19 @@ pub fn buildDeviceMemoryStrategy(caps: *const DeviceMemoryCapabilities) MemoryAl
 // Check if buffer memory is host visible and can be mapped
 pub fn isHostVisible(memory_flags: u32) bool {
     const flags = MemoryPropertyFlags.fromInt(memory_flags);
-    return flags.host_visible_bit;
+    return flags.host_visible;
 }
 
 // Check if buffer memory is device local
 pub fn isDeviceLocal(memory_flags: u32) bool {
     const flags = MemoryPropertyFlags.fromInt(memory_flags);
-    return flags.device_local_bit;
+    return flags.device_local;
 }
 
 // Check if buffer memory is coherent (no flush needed)
 pub fn isHostCoherent(memory_flags: u32) bool {
     const flags = MemoryPropertyFlags.fromInt(memory_flags);
-    return flags.host_coherent_bit;
+    return flags.host_coherent;
 }
 
 // =============================================================================
@@ -287,19 +287,19 @@ pub fn loadMemoryConfigFromEnv(caps: *DeviceMemoryCapabilities) void {
 
 test "memory: property flag presets" {
     const device_local = MemoryPropertyPresets.DeviceLocal;
-    try std.testing.expect(device_local.device_local_bit);
-    try std.testing.expect(!device_local.host_visible_bit);
+    try std.testing.expect(device_local.device_local);
+    try std.testing.expect(!device_local.host_visible);
     try std.testing.expectEqual(@as(u32, 0x00000001), device_local.toInt());
 
     const host_visible = MemoryPropertyPresets.HostVisibleCoherent;
-    try std.testing.expect(host_visible.host_visible_bit);
-    try std.testing.expect(host_visible.host_coherent_bit);
+    try std.testing.expect(host_visible.host_visible);
+    try std.testing.expect(host_visible.host_coherent);
     try std.testing.expectEqual(@as(u32, 0x00000006), host_visible.toInt());
 
     const rebar = MemoryPropertyPresets.DeviceLocalHostVisible;
-    try std.testing.expect(rebar.device_local_bit);
-    try std.testing.expect(rebar.host_visible_bit);
-    try std.testing.expect(rebar.host_coherent_bit);
+    try std.testing.expect(rebar.device_local);
+    try std.testing.expect(rebar.host_visible);
+    try std.testing.expect(rebar.host_coherent);
 }
 
 test "memory: findMemoryProperties selects matching types" {
@@ -348,10 +348,10 @@ test "memory: buildDeviceMemoryStrategy follows fallback order" {
     };
     const discrete_strategy = buildDeviceMemoryStrategy(&discrete_caps);
     try std.testing.expectEqual(@as(usize, 2), discrete_strategy.count);
-    try std.testing.expect(discrete_strategy.flags[0].device_local_bit);
-    try std.testing.expect(discrete_strategy.flags[0].host_visible_bit);
-    try std.testing.expect(discrete_strategy.flags[1].device_local_bit);
-    try std.testing.expect(!discrete_strategy.flags[1].host_visible_bit);
+    try std.testing.expect(discrete_strategy.flags[0].device_local);
+    try std.testing.expect(discrete_strategy.flags[0].host_visible);
+    try std.testing.expect(discrete_strategy.flags[1].device_local);
+    try std.testing.expect(!discrete_strategy.flags[1].host_visible);
 
     // Test discrete GPU with explicit system memory fallback enabled
     var discrete_fallback_caps = DeviceMemoryCapabilities{
@@ -362,8 +362,8 @@ test "memory: buildDeviceMemoryStrategy follows fallback order" {
     };
     const discrete_fallback_strategy = buildDeviceMemoryStrategy(&discrete_fallback_caps);
     try std.testing.expectEqual(@as(usize, 3), discrete_fallback_strategy.count);
-    try std.testing.expect(discrete_fallback_strategy.flags[2].host_visible_bit);
-    try std.testing.expect(discrete_fallback_strategy.flags[2].host_coherent_bit);
+    try std.testing.expect(discrete_fallback_strategy.flags[2].host_visible);
+    try std.testing.expect(discrete_fallback_strategy.flags[2].host_coherent);
 
     // Test UMA (integrated GPU)
     var uma_caps = DeviceMemoryCapabilities{
@@ -374,8 +374,8 @@ test "memory: buildDeviceMemoryStrategy follows fallback order" {
     };
     const uma_strategy = buildDeviceMemoryStrategy(&uma_caps);
     try std.testing.expectEqual(@as(usize, 2), uma_strategy.count);
-    try std.testing.expect(uma_strategy.flags[0].device_local_bit);
-    try std.testing.expect(uma_strategy.flags[1].host_visible_bit);
+    try std.testing.expect(uma_strategy.flags[0].device_local);
+    try std.testing.expect(uma_strategy.flags[1].host_visible);
 
     // Test prefer host memory
     var host_caps = DeviceMemoryCapabilities{
@@ -386,8 +386,8 @@ test "memory: buildDeviceMemoryStrategy follows fallback order" {
     };
     const host_strategy = buildDeviceMemoryStrategy(&host_caps);
     try std.testing.expectEqual(@as(usize, 2), host_strategy.count);
-    try std.testing.expect(host_strategy.flags[0].host_visible_bit);
-    try std.testing.expect(host_strategy.flags[1].device_local_bit);
+    try std.testing.expect(host_strategy.flags[0].host_visible);
+    try std.testing.expect(host_strategy.flags[1].device_local);
 }
 
 test "memory: isHostVisible detects mapped memory" {
@@ -435,8 +435,8 @@ test "memory: strategy helpers preserve order and empty matches" {
     strategy.add(MemoryPropertyPresets.DeviceLocal);
 
     try std.testing.expectEqual(@as(usize, 2), strategy.count);
-    try std.testing.expect(strategy.get(0).?.host_visible_bit);
-    try std.testing.expect(strategy.get(1).?.device_local_bit);
+    try std.testing.expect(strategy.get(0).?.host_visible);
+    try std.testing.expect(strategy.get(1).?.device_local);
     try std.testing.expect(strategy.get(2) == null);
     try std.testing.expectEqual(@as(usize, 2), strategy.slice().len);
 

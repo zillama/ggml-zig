@@ -125,7 +125,7 @@ pub fn getOrLoadGlobalVendoredShaders(
     allocator: std.mem.Allocator,
 ) !*const VendoredShaderRegistry {
     _ = allocator;
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_registry_initialized) return &global_registry;
@@ -167,7 +167,7 @@ pub fn getOrLoadGlobalVendoredShaders(
 }
 
 pub fn deinitGlobalVendoredShaders() void {
-    std.Io.Threaded.mutexLock(&global_mutex);
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
     global_registry_initialized = false;
 }

@@ -75,7 +75,7 @@ pub const VkDescriptorPool = struct {
         };
 
         const pool_info = vk.DescriptorPoolCreateInfo{
-            .flags = .{ .free_descriptor_set_bit = true },
+            .flags = .{ .free_descriptor_set = true },
             .max_sets = max_sets,
             .pool_size_count = 1,
             .p_pool_sizes = @ptrCast(&pool_size),
@@ -285,7 +285,7 @@ pub fn create_pipeline(
 
     // 3. Create pipeline layout with push constant range
     const pcr = vk.PushConstantRange{
-        .stage_flags = .{ .compute_bit = true },
+        .stage_flags = .{ .compute = true },
         .offset = 0,
         .size = push_constant_size,
     };
@@ -330,7 +330,7 @@ pub fn create_pipeline(
     // VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT = 0x1
     var stage_flags: vk.PipelineShaderStageCreateFlags = .{};
     if (require_full_subgroups and dev.subgroup_require_full_support) {
-        stage_flags.require_full_subgroups_bit = true;
+        stage_flags.require_full_subgroups = true;
     }
 
     // 6. Build subgroup size create info if required (VK_EXT_subgroup_size_control)
@@ -361,7 +361,7 @@ pub fn create_pipeline(
     const stage_info = vk.PipelineShaderStageCreateInfo{
         .p_next = if (subgroup_size_info != null) @ptrCast(&subgroup_size_info.?) else null,
         .flags = stage_flags,
-        .stage = .{ .compute_bit = true },
+        .stage = .{ .compute = true },
         .module = shader_module,
         .p_name = entrypoint,
         .p_specialization_info = if (spec_info != null) &spec_info.? else null,
@@ -541,7 +541,7 @@ pub fn dispatch_pipeline(
         vkd.cmdPushConstants(
             cmd_buf,
             p.layout,
-            .{ .compute_bit = true },
+            .{ .compute = true },
             0,
             @intCast(push_constants_data.len),
             push_constants_data.ptr,
@@ -649,7 +649,7 @@ pub fn create_pipeline_from_shader(
 
         const owned = try allocator.alignedAlloc(
             u32,
-            comptime @enumFromInt(std.math.log2_int(usize, @as(usize, @alignOf(u32)))),
+            comptime @fromBackingInt(@intCast(std.math.log2_int(usize, @as(usize, @alignOf(u32))))),
             u32_count,
         );
         tmp_u32 = owned;
@@ -987,15 +987,15 @@ test "pipeline: descriptor pool reset rewinds descriptor cursor" {
     var pool = VkDescriptorPool.init(allocator);
     defer pool.deinit(null);
 
-    try pool.sets.append(allocator, @enumFromInt(21));
-    try pool.sets.append(allocator, @enumFromInt(22));
+    try pool.sets.append(allocator, @fromBackingInt(@intCast(21)));
+    try pool.sets.append(allocator, @fromBackingInt(@intCast(22)));
 
-    try std.testing.expectEqual(@as(?vk.DescriptorSet, @enumFromInt(21)), pool.next_set());
+    try std.testing.expectEqual(@as(?vk.DescriptorSet, @fromBackingInt(@intCast(21))), pool.next_set());
     try std.testing.expectEqual(@as(usize, 1), pool.set_idx);
 
     pool.reset(null);
     try std.testing.expectEqual(@as(usize, 0), pool.set_idx);
-    try std.testing.expectEqual(@as(?vk.DescriptorSet, @enumFromInt(21)), pool.next_set());
+    try std.testing.expectEqual(@as(?vk.DescriptorSet, @fromBackingInt(@intCast(21))), pool.next_set());
 }
 
 test "VkPipeline default state" {
@@ -1137,9 +1137,9 @@ test "dispatch_pipeline requires active submission" {
 
     var p = VkPipeline{
         .name = "no_active_submission",
-        .pipeline = @enumFromInt(1),
-        .layout = @enumFromInt(2),
-        .dsl = @enumFromInt(3),
+        .pipeline = @fromBackingInt(@intCast(1)),
+        .layout = @fromBackingInt(@intCast(2)),
+        .dsl = @fromBackingInt(@intCast(3)),
         .push_constant_size = 0,
         .parameter_count = 1,
         .wg_denoms = .{ 1, 1, 1 },
@@ -1149,7 +1149,7 @@ test "dispatch_pipeline requires active submission" {
     p.compiled.store(true, .release);
 
     const descriptor_infos = [_]vk.DescriptorBufferInfo{.{
-        .buffer = @enumFromInt(4),
+        .buffer = @fromBackingInt(@intCast(4)),
         .offset = 0,
         .range = 16,
     }};
@@ -1162,9 +1162,9 @@ test "dispatch_pipeline requires active submission" {
             &descriptor_infos,
             &[_]u8{},
             .{ 1, 1, 1 },
-            @enumFromInt(5),
+            @fromBackingInt(@intCast(5)),
             undefined,
-            @enumFromInt(6),
+            @fromBackingInt(@intCast(6)),
         ),
     );
 }
@@ -1175,15 +1175,15 @@ test "dispatch_pipeline validates descriptor count before Vulkan writes" {
     var subctx = context_mod.VkContext.init(allocator);
     defer subctx.deinit();
 
-    var submission = context_mod.VkSubmission.init(allocator, @enumFromInt(1));
+    var submission = context_mod.VkSubmission.init(allocator, @fromBackingInt(@intCast(1)));
     defer submission.deinit(allocator);
     subctx.s = &submission;
 
     var p = VkPipeline{
         .name = "descriptor_count_mismatch",
-        .pipeline = @enumFromInt(2),
-        .layout = @enumFromInt(3),
-        .dsl = @enumFromInt(4),
+        .pipeline = @fromBackingInt(@intCast(2)),
+        .layout = @fromBackingInt(@intCast(3)),
+        .dsl = @fromBackingInt(@intCast(4)),
         .push_constant_size = 0,
         .parameter_count = 2,
         .wg_denoms = .{ 1, 1, 1 },
@@ -1193,7 +1193,7 @@ test "dispatch_pipeline validates descriptor count before Vulkan writes" {
     p.compiled.store(true, .release);
 
     const descriptor_infos = [_]vk.DescriptorBufferInfo{.{
-        .buffer = @enumFromInt(5),
+        .buffer = @fromBackingInt(@intCast(5)),
         .offset = 0,
         .range = 16,
     }};
@@ -1206,9 +1206,9 @@ test "dispatch_pipeline validates descriptor count before Vulkan writes" {
             &descriptor_infos,
             &[_]u8{},
             .{ 1, 1, 1 },
-            @enumFromInt(6),
+            @fromBackingInt(@intCast(6)),
             undefined,
-            @enumFromInt(7),
+            @fromBackingInt(@intCast(7)),
         ),
     );
 }

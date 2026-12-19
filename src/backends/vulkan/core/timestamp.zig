@@ -43,7 +43,7 @@ pub const TimestampQuery = struct {
         if (first_query + 1 >= self.query_count) return error.QueryOutOfRange;
 
         var data: [2]u64 = .{ 0, 0 };
-        const flags = vk.QueryResultFlags{ .@"64_bit" = true, .wait_bit = true };
+        const flags = vk.QueryResultFlags{ .@"64" = true, .wait = true };
 
         _ = try vkd.getQueryPoolResults(
             device,

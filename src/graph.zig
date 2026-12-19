@@ -117,7 +117,7 @@ pub fn Graph(comptime T: type) type {
 
 const TestNode = struct {
     id: u8,
-    deps: [MAX_SRC]?*@This() = [_]?*@This(){null} ** MAX_SRC,
+    deps: [MAX_SRC]?*@This() = @as([MAX_SRC]?*@This(), @splat(null)),
     leaf: bool = true,
 };
 

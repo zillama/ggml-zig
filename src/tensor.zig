@@ -44,12 +44,12 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
 
         // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_set_input`
         pub fn set_input(self: ?*@This()) void {
-            if (self) |s| s.*.flags |= @intFromEnum(types.ggml_tensor_flag.INPUT);
+            if (self) |s| s.*.flags |= @backingInt(types.ggml_tensor_flag.INPUT);
         }
 
         // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_set_output`
         pub fn set_output(self: ?*@This()) void {
-            if (self) |s| s.*.flags |= @intFromEnum(types.ggml_tensor_flag.OUTPUT);
+            if (self) |s| s.*.flags |= @backingInt(types.ggml_tensor_flag.OUTPUT);
         }
 
         // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_get_data`
@@ -219,7 +219,7 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
         // more naturally a method on the tensor type itself.
         pub fn mul_mat_set_prec(self: *@This(), prec: types.ggml_prec) void {
             std.debug.assert(self.*.op == types.ggml_op.MUL_MAT);
-            const prec_i32 = @intFromEnum(prec);
+            const prec_i32 = @backingInt(prec);
             self.*.op_params[0] = prec_i32;
         }
 
@@ -259,7 +259,7 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
         // prevent circular imports. `op == 0` means no op assigned; `flags`
         // bit 2 (0x4) is PARAM in the ggml API.
         pub fn is_leaf_node(self: *const @This()) bool {
-            return @intFromEnum(self.*.op) == 0 and (self.*.flags & 0x4) == 0;
+            return @backingInt(self.*.op) == 0 and (self.*.flags & 0x4) == 0;
         }
 
         // Helper for broadcasting: check if other can be broadcasted to self
@@ -308,21 +308,21 @@ fn makeTestTensor(type_: types.ggml_type, dims: [4]i64, strides: [4]usize) TestT
         .buffer = null,
         .dims = dims,
         .strides = strides,
-        .op = @enumFromInt(0),
-        .op_params = [_]i32{0} ** (types.GGML_MAX_OP_PARAMS / @sizeOf(i32)),
+        .op = @fromBackingInt(@intCast(0)),
+        .op_params = @as([(types.GGML_MAX_OP_PARAMS / @sizeOf(i32))]i32, @splat(0)),
         .flags = 0,
-        .src = [_]?*TestTensor{null} ** types.GGML_MAX_SRC,
+        .src = @as([types.GGML_MAX_SRC]?*TestTensor, @splat(null)),
         .view_src = null,
         .view_offs = 0,
         .data = null,
-        .name = [_]u8{0} ** types.GGML_MAX_NAME,
+        .name = @as([types.GGML_MAX_NAME]u8, @splat(0)),
         .extra = null,
-        .padding = [_]u8{0} ** 8,
+        .padding = @as([8]u8, @splat(0)),
     };
 }
 
 fn contiguousStrides(type_: types.ggml_type, dims: [4]i64) [4]usize {
-    var strides = [_]usize{0} ** types.GGML_MAX_DIMS;
+    var strides = @as([types.GGML_MAX_DIMS]usize, @splat(0));
     strides[0] = type_.type_size();
 
     var i: usize = 1;
@@ -347,8 +347,8 @@ test "tensor: shape helpers flags and byte counts" {
     matrix.data = @ptrCast(&raw);
     setTestTensorName(&matrix, "mat");
 
-    try std.testing.expect((scalar.flags & @intFromEnum(types.ggml_tensor_flag.INPUT)) != 0);
-    try std.testing.expect((scalar.flags & @intFromEnum(types.ggml_tensor_flag.OUTPUT)) != 0);
+    try std.testing.expect((scalar.flags & @backingInt(types.ggml_tensor_flag.INPUT)) != 0);
+    try std.testing.expect((scalar.flags & @backingInt(types.ggml_tensor_flag.OUTPUT)) != 0);
 
     try std.testing.expectEqual(@as(i64, 12), matrix.nelements());
     try std.testing.expectEqual(@as(i64, 3), matrix.nrows());
@@ -395,8 +395,8 @@ test "tensor: dependency ordering broadcast and mul_mat helpers" {
     var matmul_rhs = makeTestTensor(.F32, .{ 8, 6, 2, 3 }, contiguousStrides(.F32, .{ 8, 6, 2, 3 }));
     var matmul_bad_rhs = makeTestTensor(.F32, .{ 7, 6, 2, 3 }, contiguousStrides(.F32, .{ 7, 6, 2, 3 }));
     var mul_mat_node = makeTestTensor(.F32, .{ 4, 4, 1, 1 }, contiguousStrides(.F32, .{ 4, 4, 1, 1 }));
-    var left_buf = [_]?*TestTensor{null} ** types.GGML_MAX_SRC;
-    var right_buf = [_]?*TestTensor{null} ** types.GGML_MAX_SRC;
+    var left_buf = @as([types.GGML_MAX_SRC]?*TestTensor, @splat(null));
+    var right_buf = @as([types.GGML_MAX_SRC]?*TestTensor, @splat(null));
 
     root.src[0] = &dep_a;
     root.src[1] = &dep_b;
@@ -421,5 +421,5 @@ test "tensor: dependency ordering broadcast and mul_mat helpers" {
     try std.testing.expect(!root.can_mul_mat(&matmul_bad_rhs));
 
     mul_mat_node.mul_mat_set_prec(.F32);
-    try std.testing.expectEqual(@intFromEnum(types.ggml_prec.F32), mul_mat_node.op_params[0]);
+    try std.testing.expectEqual(@backingInt(types.ggml_prec.F32), mul_mat_node.op_params[0]);
 }

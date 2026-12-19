@@ -111,9 +111,9 @@ fn createTensor(
         .view_src = null,
         .view_offs = 0,
         .data = null,
-        .name = [_]u8{0} ** ggml.GGML_MAX_NAME,
+        .name = @as([ggml.GGML_MAX_NAME]u8, @splat(0)),
         .extra = null,
-        .padding = [_]u8{0} ** 8,
+        .padding = @as([8]u8, @splat(0)),
     };
 
     return tensor;
@@ -211,7 +211,7 @@ fn createDescriptorPool(dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper) !vk.De
 fn createCommandPool(dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper) !vk.CommandPool {
     const info = vk.CommandPoolCreateInfo{
         .queue_family_index = dev.compute_queue.queue_family_index,
-        .flags = .{ .reset_command_buffer_bit = true },
+        .flags = .{ .reset_command_buffer = true },
     };
     return try vkd.createCommandPool(dev.device, &info, null);
 }
@@ -230,7 +230,7 @@ fn allocatePrimaryCommandBuffer(dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper
 
 fn beginCmd(vkd: vk.DeviceWrapper, cmd: vk.CommandBuffer) !void {
     const info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
     try vkd.beginCommandBuffer(cmd, &info);
@@ -305,7 +305,7 @@ fn recordMatmulDispatch(
     const sets = [_]vk.DescriptorSet{set};
     vkd.cmdBindDescriptorSets(cmd, .compute, pip.layout, 0, &sets, null);
 
-    vkd.cmdPushConstants(cmd, pip.layout, .{ .compute_bit = true }, 0, @sizeOf(push_constants.MatMatPushConstants), @ptrCast(pc));
+    vkd.cmdPushConstants(cmd, pip.layout, .{ .compute = true }, 0, @sizeOf(push_constants.MatMatPushConstants), @ptrCast(pc));
 
     vkd.cmdDispatch(cmd, @intCast(wg0), @intCast(wg1), @intCast(wg2));
 }
@@ -342,14 +342,14 @@ fn timePipelineMatmulNs(
     updateDescriptorSet3(dev, vkd, set, buf_a, buf_b, buf_d);
 
     tq.cmdResetAll(vkd, cmd);
-    tq.cmdWrite(vkd, cmd, .{ .compute_shader_bit = true }, 0);
+    tq.cmdWrite(vkd, cmd, .{ .compute_shader = true }, 0);
 
     var i: u32 = 0;
     while (i < iterations) : (i += 1) {
         recordMatmulDispatch(vkd, cmd, pip, set, pc, elements);
     }
 
-    tq.cmdWrite(vkd, cmd, .{ .compute_shader_bit = true }, 1);
+    tq.cmdWrite(vkd, cmd, .{ .compute_shader = true }, 1);
 
     try endCmd(vkd, cmd);
     try submitAndWait(dev, vkd, cmd);

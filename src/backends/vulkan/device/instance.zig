@@ -197,7 +197,7 @@ pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
     const instance_create_info = vk.InstanceCreateInfo{
         // On macOS/MoltenVK, when VK_KHR_portability_enumeration is enabled,
         // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR must be set.
-        .flags = if (portability_enumeration_enabled) .{ .enumerate_portability_bit_khr = true } else .{},
+        .flags = if (portability_enumeration_enabled) .{ .enumerate_portability_khr = true } else .{},
         .p_application_info = &app_info,
         .enabled_layer_count = 0,
         .pp_enabled_layer_names = @ptrCast(&[_][*:0]const u8{}),

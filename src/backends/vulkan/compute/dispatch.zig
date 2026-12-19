@@ -851,8 +851,8 @@ test "CommandBufferTracker" {
 
 test "CommandPoolCreateFlags packing" {
     const flags = CommandPoolCreateFlags{
-        .transient_bit = true,
-        .reset_command_buffer_bit = true,
+        .transient = true,
+        .reset_command_buffer = true,
     };
 
     const bits: u32 = flags.toInt();
@@ -861,7 +861,7 @@ test "CommandPoolCreateFlags packing" {
 
 test "CommandBufferUsageFlags packing" {
     const flags = CommandBufferUsageFlags{
-        .one_time_submit_bit = true,
+        .one_time_submit = true,
     };
 
     const bits: u32 = flags.toInt();

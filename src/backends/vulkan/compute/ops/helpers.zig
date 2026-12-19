@@ -43,7 +43,7 @@ pub fn ensureSparseDstClearedOnce(ctx: *graph.GraphComputeContext, dst: *graph.G
     // subsequent compute dispatch, then insert a transfer->compute barrier.
     if (buffer_context.getGlobalContext()) |buf_ctx| {
         if (buf_ctx.getTensorBuffer(dst)) |dst_buf| {
-            std.Io.Threaded.mutexLock(&g_set_rows_cleared_mu);
+            std.Io.Threaded.mutexLockUncancelable(&g_set_rows_cleared_mu);
             defer std.Io.Threaded.mutexUnlock(&g_set_rows_cleared_mu);
 
             if (g_set_rows_cleared == null) {
@@ -71,13 +71,13 @@ pub fn ensureSparseDstClearedOnce(ctx: *graph.GraphComputeContext, dst: *graph.G
 /// Convert ggml_type to Vulkan GgmlType
 /// The main tensor uses ggml_type (i32-based enum) but Vulkan backend uses GgmlType (u32-based)
 pub fn toVkType(t: @import("../../../../types.zig").ggml_type) ops.GgmlType {
-    return @enumFromInt(@as(u32, @intCast(@intFromEnum(t))));
+    return @fromBackingInt(@intCast(@as(u32, @intCast(@backingInt(t)))));
 }
 
 /// Get type size in bytes for stride calculation
 /// Ported from vendor/llama.cpp/include/ggml.h: `ggml_type_size`
 pub fn getTypeSize(t: ops.GgmlType) u32 {
-    const ggml_type: ggml_types.ggml_type = @enumFromInt(@intFromEnum(t));
+    const ggml_type: ggml_types.ggml_type = @fromBackingInt(@intCast(@backingInt(t)));
     return @intCast(ggml_type.type_size());
 }
 
@@ -918,15 +918,15 @@ test "initBinaryPushConstants" {
         .type_ = .F32,
         .buffer = null,
         .op = .NONE,
-        .op_params = [_]i32{0} ** 16,
+        .op_params = @as([16]i32, @splat(0)),
         .flags = 0,
-        .src = [_]?*graph.GgmlTensor{null} ** 10,
+        .src = @as([10]?*graph.GgmlTensor, @splat(null)),
         .view_src = null,
         .view_offs = 0,
         .data = null,
-        .name = [_]u8{0} ** 64,
+        .name = @as([64]u8, @splat(0)),
         .extra = null,
-        .padding = [_]u8{0} ** 8,
+        .padding = @as([8]u8, @splat(0)),
     };
     var src1 = graph.GgmlTensor{
         .dims = .{ 128, 64, 1, 1 },
@@ -934,15 +934,15 @@ test "initBinaryPushConstants" {
         .type_ = .F32,
         .buffer = null,
         .op = .NONE,
-        .op_params = [_]i32{0} ** 16,
+        .op_params = @as([16]i32, @splat(0)),
         .flags = 0,
-        .src = [_]?*graph.GgmlTensor{null} ** 10,
+        .src = @as([10]?*graph.GgmlTensor, @splat(null)),
         .view_src = null,
         .view_offs = 0,
         .data = null,
-        .name = [_]u8{0} ** 64,
+        .name = @as([64]u8, @splat(0)),
         .extra = null,
-        .padding = [_]u8{0} ** 8,
+        .padding = @as([8]u8, @splat(0)),
     };
     var dst = graph.GgmlTensor{
         .dims = .{ 128, 64, 1, 1 },
@@ -950,15 +950,15 @@ test "initBinaryPushConstants" {
         .type_ = .F32,
         .buffer = null,
         .op = .NONE,
-        .op_params = [_]i32{0} ** 16,
+        .op_params = @as([16]i32, @splat(0)),
         .flags = 0,
-        .src = [_]?*graph.GgmlTensor{null} ** 10,
+        .src = @as([10]?*graph.GgmlTensor, @splat(null)),
         .view_src = null,
         .view_offs = 0,
         .data = null,
-        .name = [_]u8{0} ** 64,
+        .name = @as([64]u8, @splat(0)),
         .extra = null,
-        .padding = [_]u8{0} ** 8,
+        .padding = @as([8]u8, @splat(0)),
     };
 
     const pc = initBinaryPushConstants(&src0, &src1, &dst);

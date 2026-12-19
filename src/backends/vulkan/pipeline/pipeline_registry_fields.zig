@@ -133,7 +133,7 @@ pub const matmul_pipeline_field_specs = blk: {
 
 fn makePipelinesType(comptime slot_names: []const []const u8) type {
     comptime var field_types: [slot_names.len]type = undefined;
-    comptime var field_attrs: [slot_names.len]std.builtin.Type.StructField.Attributes = undefined;
+    comptime var field_attrs: [slot_names.len]std.builtin.Type.Struct.FieldAttributes = undefined;
 
     inline for (slot_names, 0..) |_, index| {
         field_types[index] = ?*pipeline.VkPipeline;
@@ -150,7 +150,7 @@ pub const Pipelines = makePipelinesType(fixed_pipeline_slot_names);
 fn makeDynamicPipelinesType(comptime specs: []const DynamicPipelineMapFieldSpec) type {
     comptime var field_names: [specs.len][]const u8 = undefined;
     comptime var field_types: [specs.len]type = undefined;
-    comptime var field_attrs: [specs.len]std.builtin.Type.StructField.Attributes = undefined;
+    comptime var field_attrs: [specs.len]std.builtin.Type.Struct.FieldAttributes = undefined;
 
     inline for (specs, 0..) |spec, index| {
         const DynamicPipelineMap = std.AutoHashMap(spec.key_type, *pipeline.VkPipeline);
@@ -176,7 +176,7 @@ pub const DynamicPipelines = makeDynamicPipelinesType(dynamic_pipeline_map_field
 fn makeMatmulPipelinesType(comptime specs: []const PipelineSlotFieldSpec) type {
     comptime var field_names: [specs.len][]const u8 = undefined;
     comptime var field_types: [specs.len]type = undefined;
-    comptime var field_attrs: [specs.len]std.builtin.Type.StructField.Attributes = undefined;
+    comptime var field_attrs: [specs.len]std.builtin.Type.Struct.FieldAttributes = undefined;
 
     inline for (specs, 0..) |spec, index| {
         field_names[index] = spec.slot_field;

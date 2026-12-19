@@ -32,13 +32,13 @@ fn syncQueue(dev: *device_mod.VkDevice) *queue_mod.VkQueue {
 fn cmdBarrierBeforeTransferRead(vkd: vk.DeviceWrapper, cmd_buf: vk.CommandBuffer) void {
     // Ensure prior shader/transfer writes are visible to transfer reads in this command stream.
     const barrier = vk.MemoryBarrier{
-        .src_access_mask = .{ .shader_write_bit = true, .transfer_write_bit = true },
-        .dst_access_mask = .{ .transfer_read_bit = true },
+        .src_access_mask = .{ .shader_write = true, .transfer_write = true },
+        .dst_access_mask = .{ .transfer_read = true },
     };
     vkd.cmdPipelineBarrier(
         cmd_buf,
-        .{ .compute_shader_bit = true, .transfer_bit = true }, // srcStageMask
-        .{ .transfer_bit = true }, // dstStageMask
+        .{ .compute_shader = true, .transfer = true }, // srcStageMask
+        .{ .transfer = true }, // dstStageMask
         .{},
         &.{barrier},
         null,
@@ -50,13 +50,13 @@ fn cmdBarrierBeforeTransferWrite(vkd: vk.DeviceWrapper, cmd_buf: vk.CommandBuffe
     // Ensure prior shader/transfer operations are complete before transfer writes.
     // Vendor parity: ggml_vk_sync_buffers is called before every copy operation.
     const barrier = vk.MemoryBarrier{
-        .src_access_mask = .{ .shader_write_bit = true, .shader_read_bit = true, .transfer_write_bit = true, .transfer_read_bit = true },
-        .dst_access_mask = .{ .transfer_write_bit = true },
+        .src_access_mask = .{ .shader_write = true, .shader_read = true, .transfer_write = true, .transfer_read = true },
+        .dst_access_mask = .{ .transfer_write = true },
     };
     vkd.cmdPipelineBarrier(
         cmd_buf,
-        .{ .compute_shader_bit = true, .transfer_bit = true }, // srcStageMask
-        .{ .transfer_bit = true }, // dstStageMask
+        .{ .compute_shader = true, .transfer = true }, // srcStageMask
+        .{ .transfer = true }, // dstStageMask
         .{},
         &.{barrier},
         null,
@@ -67,13 +67,13 @@ fn cmdBarrierBeforeTransferWrite(vkd: vk.DeviceWrapper, cmd_buf: vk.CommandBuffe
 fn cmdBarrierAfterTransferWrite(vkd: vk.DeviceWrapper, cmd_buf: vk.CommandBuffer) void {
     // Ensure transfer writes are visible to subsequent shader/transfer reads.
     const barrier = vk.MemoryBarrier{
-        .src_access_mask = .{ .transfer_write_bit = true },
-        .dst_access_mask = .{ .shader_read_bit = true, .transfer_read_bit = true },
+        .src_access_mask = .{ .transfer_write = true },
+        .dst_access_mask = .{ .shader_read = true, .transfer_read = true },
     };
     vkd.cmdPipelineBarrier(
         cmd_buf,
-        .{ .transfer_bit = true }, // srcStageMask
-        .{ .compute_shader_bit = true, .transfer_bit = true }, // dstStageMask
+        .{ .transfer = true }, // srcStageMask
+        .{ .compute_shader = true, .transfer = true }, // dstStageMask
         .{},
         &.{barrier},
         null,
@@ -123,7 +123,7 @@ const SyncStagingCache = struct {
             .thread_id = @intCast(std.Thread.getCurrentId()),
         };
 
-        std.Io.Threaded.mutexLock(&self.mutex);
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
 
         if (self.map.get(key)) |existing| {
@@ -207,7 +207,7 @@ const SyncTransferCache = struct {
             .thread_id = @intCast(std.Thread.getCurrentId()),
         };
 
-        std.Io.Threaded.mutexLock(&self.mutex);
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
 
         if (self.map.getPtr(key)) |existing| {
@@ -431,7 +431,7 @@ const PipelinedWriteCache = struct {
             .thread_id = @intCast(std.Thread.getCurrentId()),
         };
 
-        std.Io.Threaded.mutexLock(&self.mutex);
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
 
         if (self.map.getPtr(key)) |existing| {
@@ -676,7 +676,7 @@ const PipelinedCopyCache = struct {
             .thread_id = @intCast(std.Thread.getCurrentId()),
         };
 
-        std.Io.Threaded.mutexLock(&self.mutex);
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
 
         if (self.map.getPtr(key)) |existing| {
@@ -870,16 +870,16 @@ pub const BufferUsageFlags = vk.BufferUsageFlags;
 // Ported from vendor usage in ggml_vk_create_buffer (line 2333)
 pub const BufferUsagePresets = struct {
     pub const StorageTransfer = BufferUsageFlags{
-        .storage_buffer_bit = true,
-        .transfer_src_bit = true,
-        .transfer_dst_bit = true,
+        .storage_buffer = true,
+        .transfer_src = true,
+        .transfer_dst = true,
     };
 
     pub const StorageTransferBDA = BufferUsageFlags{
-        .storage_buffer_bit = true,
-        .transfer_src_bit = true,
-        .transfer_dst_bit = true,
-        .shader_device_address_bit = true,
+        .storage_buffer = true,
+        .transfer_src = true,
+        .transfer_dst = true,
+        .shader_device_address = true,
     };
 };
 
@@ -942,15 +942,15 @@ pub fn createBuffer(
 
     // Determine usage flags based on device capabilities
     var usage_flags: vk.BufferUsageFlags = .{
-        .storage_buffer_bit = true,
-        .transfer_src_bit = true,
-        .transfer_dst_bit = true,
+        .storage_buffer = true,
+        .transfer_src = true,
+        .transfer_dst = true,
     };
     var mem_alloc_flags: vk.MemoryAllocateFlags = .{};
 
     if (dev.buffer_device_address) {
-        usage_flags.shader_device_address_bit = true;
-        mem_alloc_flags.device_address_bit = true;
+        usage_flags.shader_device_address = true;
+        mem_alloc_flags.device_address = true;
     }
 
     // Create buffer object
@@ -1026,7 +1026,7 @@ pub fn createBuffer(
                 vkd.unmapMemory(dev.device, device_memory);
             };
 
-            if (flags.host_visible_bit) {
+            if (flags.host_visible) {
                 const ptr = vkd.mapMemory(dev.device, device_memory, 0, vk.WHOLE_SIZE, .{}) catch null;
                 if (ptr) |p| {
                     mapped_ptr = @ptrCast(p);
@@ -1085,7 +1085,7 @@ fn findMemoryTypeIndices(
     mem_req: *const vk.MemoryRequirements,
     required_flags: memory.MemoryPropertyFlags,
 ) [32]?u32 {
-    var result: [32]?u32 = [_]?u32{null} ** 32;
+    var result: [32]?u32 = @as([32]?u32, @splat(null));
     var count: usize = 0;
 
     for (0..mem_props.memory_type_count) |i| {
@@ -1095,12 +1095,12 @@ fn findMemoryTypeIndices(
         const mem_type = mem_props.memory_types[i];
 
         // Check if memory type has required properties
-        const has_device_local = !required_flags.device_local_bit or
-            (mem_type.property_flags.device_local_bit);
-        const has_host_visible = !required_flags.host_visible_bit or
-            (mem_type.property_flags.host_visible_bit);
-        const has_host_coherent = !required_flags.host_coherent_bit or
-            (mem_type.property_flags.host_coherent_bit);
+        const has_device_local = !required_flags.device_local or
+            (mem_type.property_flags.device_local);
+        const has_host_visible = !required_flags.host_visible or
+            (mem_type.property_flags.host_visible);
+        const has_host_coherent = !required_flags.host_coherent or
+            (mem_type.property_flags.host_coherent);
 
         if (has_device_local and has_host_visible and has_host_coherent) {
             result[count] = @intCast(i);
@@ -1485,7 +1485,7 @@ pub fn bufferRead(
 
     // Begin command buffer
     const begin_info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
     vkd.resetCommandBuffer(cmd_buf, .{}) catch return error.VulkanError;
@@ -1545,7 +1545,7 @@ pub fn bufferWrite(
 
     // DEBUG: Trace large buffer uploads
     if (env.getString("GGML_TRACE_Q6K_UPLOAD") != null) {
-        if (size > 10_000_000) {  // > 10MB
+        if (size > 10_000_000) { // > 10MB
             std.debug.print("LARGE_UPLOAD: buffer={} offset={} size={} MB={d:.1}\n", .{
                 buf.buffer, offset, size, @as(f64, @floatFromInt(size)) / (1024.0 * 1024.0),
             });
@@ -1598,7 +1598,7 @@ pub fn bufferWriteWithSubmitInfo(
 
     // Begin command buffer
     const begin_info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
     vkd.resetCommandBuffer(cmd_buf, .{}) catch return error.VulkanError;
@@ -1641,7 +1641,7 @@ pub fn bufferWriteWithSubmitInfo(
     // DEBUG: Trace buffer writes
     if (env.getString("GGML_TRACE_BUF_WRITE") != null) {
         std.debug.print("[BUF_WRITE] Completed write: buf={x} offset={d} size={d}\n", .{
-            @intFromEnum(buf.buffer), offset, size,
+            @backingInt(buf.buffer), offset, size,
         });
     }
 
@@ -1721,7 +1721,7 @@ pub fn bufferWriteManySync(regions: []const BufferWriteRegion) !BufferWriteManyR
     const cmd_buf = res.cmd_buf;
 
     const begin_info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
 
@@ -1882,7 +1882,7 @@ pub fn bufferWriteManySyncPipelined(regions: []const BufferWriteRegion) !BufferW
     const res = try cache.getOrCreate(dev, @min(max_batch_bytes, std.math.maxInt(u64)), lane_count);
 
     const begin_info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
 
@@ -2035,7 +2035,7 @@ pub fn bufferCopyHostStagedSync(
         const cmd_buf = res.cmd_buf;
 
         const begin_info = vk.CommandBufferBeginInfo{
-            .flags = .{ .one_time_submit_bit = true },
+            .flags = .{ .one_time_submit = true },
             .p_inheritance_info = null,
         };
         vkd.resetCommandBuffer(cmd_buf, .{}) catch return error.VulkanError;
@@ -2081,7 +2081,7 @@ pub fn bufferCopyHostStagedSync(
         const cmd_buf = res.cmd_buf;
 
         const begin_info = vk.CommandBufferBeginInfo{
-            .flags = .{ .one_time_submit_bit = true },
+            .flags = .{ .one_time_submit = true },
             .p_inheritance_info = null,
         };
         vkd.resetCommandBuffer(cmd_buf, .{}) catch return error.VulkanError;
@@ -2140,7 +2140,7 @@ pub fn bufferCopyHostStagedSync(
     const dst_cmd = dst_res.cmd_buf;
 
     const begin_info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
 
@@ -2255,7 +2255,7 @@ pub fn bufferCopyHostStagedManySyncPipelined(
     if (staging_cap == 0) return error.InvalidSize;
 
     const begin_info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
 
@@ -2425,7 +2425,7 @@ pub fn bufferCopyHostStagedManySync(
     const dst_cmd = dst_res.cmd_buf;
 
     const begin_info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
 
@@ -2570,7 +2570,7 @@ pub fn bufferMemset(
 
     // Begin command buffer
     const begin_info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
     vkd.resetCommandBuffer(cmd_buf, .{}) catch return error.VulkanError;
@@ -2626,7 +2626,7 @@ pub fn bufferMemsetMany(
     const cmd_buf = res.cmd_buf;
 
     const begin_info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
     vkd.resetCommandBuffer(cmd_buf, .{}) catch return error.VulkanError;
@@ -2691,7 +2691,7 @@ pub fn bufferCopy(
 
     // Begin command buffer
     const begin_info = vk.CommandBufferBeginInfo{
-        .flags = .{ .one_time_submit_bit = true },
+        .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
     vkd.resetCommandBuffer(cmd_buf, .{}) catch return error.VulkanError;
@@ -2745,13 +2745,13 @@ test "VkBuffer methods" {
 
 test "BufferUsageFlags" {
     const storage = BufferUsagePresets.StorageTransfer;
-    try std.testing.expect(storage.storage_buffer_bit);
-    try std.testing.expect(storage.transfer_src_bit);
-    try std.testing.expect(storage.transfer_dst_bit);
-    try std.testing.expect(!storage.shader_device_address_bit);
+    try std.testing.expect(storage.storage_buffer);
+    try std.testing.expect(storage.transfer_src);
+    try std.testing.expect(storage.transfer_dst);
+    try std.testing.expect(!storage.shader_device_address);
 
     const bda = BufferUsagePresets.StorageTransferBDA;
-    try std.testing.expect(bda.shader_device_address_bit);
+    try std.testing.expect(bda.shader_device_address);
 }
 
 test "VkSubbuffer" {

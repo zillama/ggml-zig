@@ -858,7 +858,7 @@ pub fn cmdPushTypedConstants(
     cmdPushConstants(
         command_buffer,
         pipeline_layout,
-        .{ .compute_bit = true },
+        .{ .compute = true },
         0,
         size,
         @ptrCast(ptr),
