@@ -50,7 +50,6 @@ pub const utils = @import("vulkan/utils.zig");
 // Backend Registration
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-backend-impl.h: struct ggml_backend_reg_i
 const LocalBackendRegIface = struct {
     get_name: fn (reg: *LocalBackendReg) []const u8,
     get_device_count: fn (reg: *LocalBackendReg) usize,
@@ -58,14 +57,12 @@ const LocalBackendRegIface = struct {
     get_proc_address: ?fn (reg: *LocalBackendReg, name: [*c]const u8) ?*anyopaque,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-backend-impl.h: struct ggml_backend_reg
 const LocalBackendReg = struct {
     api_version: i32,
     iface: LocalBackendRegIface,
     context: ?*anyopaque,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: static ggml_backend_reg reg
 const VK_REG = LocalBackendReg{
     .api_version = constants.API_VERSION,
     .iface = LocalBackendRegIface{
@@ -77,19 +74,16 @@ const VK_REG = LocalBackendReg{
     .context = null,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_reg_get_name
 fn ggml_backend_vk_reg_get_name(reg: *LocalBackendReg) []const u8 {
     _ = reg;
     return constants.VK_NAME;
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_reg_get_device_count
 fn ggml_backend_vk_reg_get_device_count(reg: *LocalBackendReg) usize {
     _ = reg;
     return device.getDeviceCount();
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_reg_get_device
 fn ggml_backend_vk_reg_get_device(reg: *LocalBackendReg, device_idx: usize) ?*anyopaque {
     _ = reg;
     if (device.getDevice(device_idx)) |dev| {
@@ -102,12 +96,10 @@ pub fn backend_name() []const u8 {
     return constants.VK_NAME;
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_reg
 pub fn ggml_backend_vk_reg() *const LocalBackendReg {
     return &VK_REG;
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: registration logic
 pub fn register(allocator: std.mem.Allocator) !void {
     _ = allocator;
     const reg_ptr = @constCast(ggml_backend_vk_reg());

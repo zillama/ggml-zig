@@ -19,6 +19,8 @@ comptime {
     _ = @import("backends/vulkan/device/device_init.zig");
     _ = @import("backends/vulkan/device/queue.zig");
     _ = @import("backends/vulkan/memory/buffer_type.zig");
+    _ = @import("backends/vulkan/memory/buffer.zig");
+    _ = @import("backends/vulkan/memory/buffer_context.zig");
     _ = @import("backends/vulkan/memory/memory.zig");
     _ = @import("backends/vulkan/memory/transfer.zig");
     _ = @import("backends/vulkan/pipeline/autotune_mul_mat.zig");

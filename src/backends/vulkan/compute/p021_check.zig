@@ -10,7 +10,6 @@ const graph = @import("./graph.zig");
 // Diff: keep the vendor's stride/shape checks, but evaluate them on the tensor itself (no view/chain peeking)
 
 pub fn isPermuted0213(t: anytype) bool {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_mul_mat_q_f16`
     // Selection for `ggml_vk_mul_mat_vec_p021_f16_f32`: 0213-permutation detection via stride checks:
     //   nb0 <= nb2 <= nb1 <= nb3
     //
@@ -25,7 +24,6 @@ pub fn isPermuted0213(t: anytype) bool {
 }
 
 pub fn isPermuted(t: anytype) bool {
-    // Ported from vendor/llama.cpp/ggml/src/ggml.c: `ggml_is_permuted`
     // Note: this is a coarse check (any non-monotonic stride ordering).
     const nb0 = t.strides[0];
     const nb1 = t.strides[1];
@@ -35,8 +33,6 @@ pub fn isPermuted(t: anytype) bool {
 }
 
 pub fn shouldUseP021(s0: anytype, s1: anytype) bool {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
-    // `ggml_vk_mul_mat_q_f16` -> dispatch to `ggml_vk_mul_mat_vec_p021_f16_f32`.
     const ne02 = s0.dims[2];
     const ne03 = s0.dims[3];
 

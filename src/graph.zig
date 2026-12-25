@@ -59,7 +59,10 @@ pub fn Graph(comptime T: type) type {
                 if (pos >= self.use_counts.len) {
                     return GGML_Error.GraphCapacityExceeded;
                 }
-                self.visited_hash_set.put(node, pos) catch return GGML_Error.HashSetFull;
+                self.visited_hash_set.put(node, pos) catch |err| {
+                    std.log.warn("ggml graph visited_hash_set.put failed (pos={d}, capacity={d}): {s}", .{ pos, self.use_counts.len, @errorName(err) });
+                    return GGML_Error.HashSetFull;
+                };
                 self.use_counts[pos] = 0;
             }
 

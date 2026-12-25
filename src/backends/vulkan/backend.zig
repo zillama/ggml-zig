@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 // Backend interface functions (lines 13500-14300)
 //
 // This file implements the GGML backend interface for Vulkan, providing:
@@ -16,6 +15,7 @@ const vk = vk_mod.vk;
 const instance = @import("device/instance.zig");
 const device_mod = @import("device/device.zig");
 const device_init = @import("device/device_init.zig");
+const queue_mod = @import("device/queue.zig");
 const instance_mod = @import("device/instance.zig");
 const buffer = @import("memory/buffer.zig");
 const buffer_type = @import("memory/buffer_type.zig");
@@ -44,6 +44,33 @@ const ggml_tensor = tensor_mod.Tensor(
     ggml_types.GGML_MAX_NAME,
 );
 
+/// Wait for `fence` with a finite timeout.
+///
+/// vulkan-zig's `waitForFences` wrapper returns a `Result` enum and does NOT
+/// raise on VK_TIMEOUT. Ignoring the returned Result silently treats a hung
+/// GPU as completed work, after which we reuse the still-in-flight fence and
+/// report the subsequent submission as the failure site.
+fn waitFenceWithTimeout(
+    vkd: anytype,
+    device: vk.Device,
+    fence: vk.Fence,
+    timeout_ns: u64,
+    sync_log: bool,
+    tag: []const u8,
+) BackendError!void {
+    const result = vkd.waitForFences(device, &.{fence}, vk.Bool32.true, timeout_ns) catch |err| {
+        std.log.err("vk waitForFences({s}) failed: {any}", .{ tag, err });
+        return BackendError.SyncFailed;
+    };
+    if (result == .timeout) {
+        std.log.err("vk waitForFences({s}) timed out after {d} ms", .{ tag, timeout_ns / 1_000_000 });
+        return BackendError.SyncFailed;
+    }
+    if (sync_log) {
+        std.debug.print("vk waitForFences({s}): done\n", .{tag});
+    }
+}
+
 fn opFromOpaque(op_ptr: *anyopaque) ?struct { op: GgmlOp, ne1: i64, ne2: i64 } {
     // Vendor API passes a `ggml_tensor *` here. Avoid pointer-tagging (non-portable).
     const addr = @intFromPtr(op_ptr);
@@ -56,7 +83,6 @@ fn opFromOpaque(op_ptr: *anyopaque) ?struct { op: GgmlOp, ne1: i64, ne2: i64 } {
 }
 
 /// Backend device type classification
-/// Ported from vendor/llama.cpp/ggml/include/ggml-backend.h: `enum ggml_backend_dev_type`
 pub const BackendDevType = enum(u32) {
     cpu = 0,
     gpu = 1,
@@ -65,7 +91,6 @@ pub const BackendDevType = enum(u32) {
 };
 
 /// Backend capabilities
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: line 13675
 pub const BackendCaps = struct {
     async_ops: bool = false,
     host_buffer: bool = true,
@@ -74,7 +99,6 @@ pub const BackendCaps = struct {
 };
 
 /// Backend device properties
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_dev_props`
 pub const BackendDevProps = struct {
     name: []const u8,
     description: []const u8,
@@ -86,7 +110,6 @@ pub const BackendDevProps = struct {
 };
 
 /// Vulkan backend device context
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct ggml_backend_vk_device_context` (line 13619)
 pub const VkDeviceContext = struct {
     device_idx: usize,
     name: [256]u8,
@@ -112,7 +135,6 @@ pub const VkDeviceContext = struct {
 };
 
 /// Vulkan backend context
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct ggml_backend_vk_context` (line 1046)
 const GraphPerfStats = struct {
     optimize_graph_ns: u64 = 0,
     fusion_detect_ns: u64 = 0,
@@ -225,6 +247,7 @@ pub const VkBackendContext = struct {
     fence: vk.Fence = .null_handle,
     fence_pending: bool = false,
     almost_ready_fence: vk.Fence = .null_handle,
+    pending_exec_fence: vk.Fence = .null_handle,
     semaphore_idx: u32 = 0,
     event_idx: u32 = 0,
 
@@ -243,6 +266,14 @@ pub const VkBackendContext = struct {
     graph_perf_stats: GraphPerfStats = .{},
     graph_scratch: ?*GraphScratch = null,
 
+    // Used only when Vulkan cannot prove that submitted work has finished.
+    // `pending_free_next` is a non-owning intrusive-list link. The list retains
+    // this context and its original allocator until registry shutdown can retry
+    // the drain and free it; that allocator must remain valid through shutdown.
+    pending_free_allocator: std.mem.Allocator = undefined,
+    pending_free_next: ?*VkBackendContext = null,
+    pending_free_queued: bool = false,
+
     pub fn getName(self: *const VkBackendContext) []const u8 {
         return self.name[0..self.name_len];
     }
@@ -255,7 +286,6 @@ pub const VkBackendContext = struct {
 };
 
 /// Backend interface function pointers
-/// Ported from vendor/llama.cpp/ggml/include/ggml-backend.h: `struct ggml_backend_i`
 pub const BackendInterface = struct {
     get_name: ?*const fn (*VkBackendContext) []const u8 = null,
     free: ?*const fn (*VkBackendContext) void = null,
@@ -270,7 +300,6 @@ pub const BackendInterface = struct {
 };
 
 /// Device interface function pointers
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct ggml_backend_device_i` (line 14190)
 pub const DeviceInterface = struct {
     get_name: ?*const fn (*VkDeviceContext) []const u8 = null,
     get_description: ?*const fn (*VkDeviceContext) []const u8 = null,
@@ -296,6 +325,41 @@ pub const BackendError = error{
     UnsupportedOp,
     VulkanError,
 };
+
+fn mapMultiDeviceFailure(err: buffer_context.MultiDeviceError) BackendError {
+    return switch (err) {
+        error.DeviceLost, error.TransferFailed => blk: {
+            std.log.warn("vk multi-device failure mapped to VulkanError: {s}", .{@errorName(err)});
+            break :blk BackendError.VulkanError;
+        },
+        error.OutOfMemory => BackendError.OutOfMemory,
+        else => blk: {
+            std.log.warn("vk multi-device failure mapped to GraphComputeFailed: {s}", .{@errorName(err)});
+            break :blk BackendError.GraphComputeFailed;
+        },
+    };
+}
+
+fn mapGraphComputeFailure(err: graph.GraphComputeError) BackendError {
+    return switch (err) {
+        error.SyncFailed => BackendError.SyncFailed,
+        error.OutOfMemory => BackendError.OutOfMemory,
+        else => blk: {
+            std.log.warn("vk graph compute failure mapped to GraphComputeFailed: {s}", .{@errorName(err)});
+            break :blk BackendError.GraphComputeFailed;
+        },
+    };
+}
+
+fn logAndMapVulkanError(stage: []const u8, device_idx: usize, err: anyerror) BackendError {
+    std.log.err("vk {s} failed (device={d}): {s}", .{ stage, device_idx, @errorName(err) });
+    return if (err == error.OutOfMemory) BackendError.OutOfMemory else BackendError.VulkanError;
+}
+
+fn logAndMapSyncError(stage: []const u8, device_idx: usize, err: anyerror) BackendError {
+    std.log.err("vk {s} sync failed (device={d}): {s}", .{ stage, device_idx, @errorName(err) });
+    return BackendError.SyncFailed;
+}
 
 /// GGML Backend API version
 pub const BACKEND_API_VERSION: u32 = 1;
@@ -528,7 +592,7 @@ fn logGraphTraceSummary(
 fn finishSynchronizeCleanup(ctx: *VkBackendContext, dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper) BackendError!void {
     const cleanup_timer = startPerfTimer(ctx.trace_graph_perf);
     buffer_context.flushDeferredDestroys(dev.idx);
-    context_mod.queue_command_pools_cleanup(dev, vkd) catch return BackendError.SyncFailed;
+    context_mod.queue_command_pools_cleanup(dev, vkd) catch |err| return logAndMapSyncError("finishSynchronizeCleanup.pool_cleanup", ctx.device_idx, err);
     if (ctx.trace_graph_perf) {
         if (cleanup_timer) |t| {
             ctx.graph_perf_stats.cleanup_ns += t.read();
@@ -641,12 +705,15 @@ fn buildTensorUseCountMap(
     var i: usize = 0;
     while (i < n_nodes) : (i += 1) {
         const node = cgraph.graph.nodes[i];
-        if (node.op == .NONE or node.op == .VIEW or node.op == .RESHAPE) continue;
+        if (hasZeroExtent(node)) continue;
 
         for (node.src) |maybe_src| {
             const src_t = maybe_src orelse continue;
-            if (src_t.buffer == null) continue;
 
+            // Count every graph source edge. A source can have a Vulkan allocation
+            // without carrying a GGML buffer marker, and fusion safety depends on
+            // its full graph use count rather than that marker. Structural view
+            // edges count too because they keep the underlying value live.
             const gop = try counts.getOrPut(src_t);
             if (!gop.found_existing) gop.value_ptr.* = 0;
             gop.value_ptr.* += 1;
@@ -1020,11 +1087,14 @@ fn fusedWriteMaskForAdditionalOps(additional_ops: i32) u32 {
 // ============================================================================
 
 /// Initialize Vulkan backend for a specific device
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_init` (line 13501)
 pub fn backendVkInit(allocator: std.mem.Allocator, dev_num: usize) BackendError!*VkBackendContext {
     // Ensure instance is initialized
     if (!instance_mod.isInitialized()) {
-        instance_mod.instanceInit(allocator) catch return BackendError.NotInitialized;
+        instance_mod.instanceInit(allocator) catch |err| {
+            std.log.err("vk backend init: instanceInit failed (device={d}): {s}", .{ dev_num, @errorName(err) });
+            if (err == error.OutOfMemory) return BackendError.OutOfMemory;
+            return BackendError.NotInitialized;
+        };
     }
 
     // Validate device number
@@ -1052,6 +1122,7 @@ pub fn backendVkInit(allocator: std.mem.Allocator, dev_num: usize) BackendError!
     // Get or create device reference
     const dev = device_init.getDevice(allocator, dev_num) catch |err| {
         std.log.err("Failed to initialize device {}: {}", .{ dev_num, err });
+        if (err == error.DeviceLost) return BackendError.VulkanError;
         return BackendError.DeviceNotFound;
     };
     ctx.device = dev;
@@ -1073,7 +1144,7 @@ pub fn backendVkInit(allocator: std.mem.Allocator, dev_num: usize) BackendError!
             std.log.warn("Failed to initialize vendored shaders for device {d}: {}", .{ dev_num, err });
         };
         dev.pipeline_registry = pipeline_registry.PipelineRegistry.init(dev.allocator, dev);
-        dev.pipeline_registry.loadShaders() catch return BackendError.VulkanError;
+        dev.pipeline_registry.loadShaders() catch |err| return logAndMapVulkanError("init.loadShaders", dev_num, err);
         dev.pipeline_registry_initialized = true;
     }
 
@@ -1088,9 +1159,12 @@ pub fn backendVkInit(allocator: std.mem.Allocator, dev_num: usize) BackendError!
     // vkQueueWaitIdle (which can hang indefinitely on some drivers when a dispatch wedges).
     if (ctx.device) |d| {
         if (d.vkd) |vkd| {
-            ctx.fence = vkd.createFence(d.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch return BackendError.VulkanError;
-            ctx.almost_ready_fence = vkd.createFence(d.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch return BackendError.VulkanError;
+            ctx.fence = vkd.createFence(d.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch |err| return logAndMapVulkanError("init.createFence", dev_num, err);
+            ctx.almost_ready_fence = vkd.createFence(d.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch |err| return logAndMapVulkanError("init.createAlmostReadyFence", dev_num, err);
             ctx.fence_pending = false;
+            if (env.getBoolValue("GGML_VK_SYNC_LOG", false)) {
+                std.debug.print("vk fences created: ctx=0x{x} almost_ready=0x{x}\n", .{ @backingInt(ctx.fence), @backingInt(ctx.almost_ready_fence) });
+            }
         }
     }
 
@@ -1100,15 +1174,17 @@ pub fn backendVkInit(allocator: std.mem.Allocator, dev_num: usize) BackendError!
     // mat-vec kernels (manifesting as nonsensical logits / bad text output). We run a
     // tiny probe once per device and fall back to the base (non-subgroup) shader when
     // a mismatch is detected.
-    applyMatVecQ6KGuard(ctx, allocator);
+    applyMatVecQ6KGuard(ctx, allocator) catch |err| return logAndMapVulkanError("init.applyMatVecQ6KGuard", dev_num, err);
 
     // Optional correctness probes (self-tests).
     // These run a tiny GPU computation and compare against a CPU reference.
     // If the result is wrong, we warn and (best-effort) disable the feature for this run.
     if (env.getBool(env.Vars.FEATURE_SELF_TEST)) {
         const strict = env.getBool(env.Vars.FEATURE_SELF_TEST_STRICT);
-        if (!runFeatureSelfTests(ctx, allocator)) {
+        const self_tests_ok = runFeatureSelfTests(ctx, allocator) catch |err| return logAndMapVulkanError("init.runFeatureSelfTests", dev_num, err);
+        if (!self_tests_ok) {
             if (strict) {
+                std.log.err("vk backend init: strict feature self-test failed (device={d})", .{dev_num});
                 return BackendError.VulkanError;
             }
         }
@@ -1117,12 +1193,15 @@ pub fn backendVkInit(allocator: std.mem.Allocator, dev_num: usize) BackendError!
     // Optional runtime autotuning (best-effort; never fails init).
     // Run this *after* correctness probes so any failing self-test can disable
     // problematic features before we benchmark.
-    autotune_mul_mat.autotuneMulMatThresholdsF32(dev, allocator);
+    autotune_mul_mat.autotuneMulMatThresholdsF32(dev, allocator) catch |err| {
+        if (err == error.DeviceLost) return logAndMapVulkanError("init.autotuneMulMatThresholdsF32", dev_num, err);
+        std.log.debug("vk backend init: autotuneMulMatThresholdsF32 skipped (device={d}): {s}", .{ dev_num, @errorName(err) });
+    };
 
     return ctx;
 }
 
-fn applyMatVecQ6KGuard(ctx: *VkBackendContext, allocator: std.mem.Allocator) void {
+fn applyMatVecQ6KGuard(ctx: *VkBackendContext, allocator: std.mem.Allocator) error{FatalBackend}!void {
     const dev = ctx.device orelse return;
     if (dev.matvec_q6k_self_tested) return;
     if (env.getString("GGML_DISABLE_Q6K_MATVEC_GUARD") != null) return;
@@ -1135,13 +1214,16 @@ fn applyMatVecQ6KGuard(ctx: *VkBackendContext, allocator: std.mem.Allocator) voi
         break :blk null;
     };
 
-    buffer_context.initGlobalContext(allocator, dev) catch return;
+    buffer_context.initGlobalContext(allocator, dev) catch |err| {
+        std.log.warn("vk q6_k matvec guard skipped: initGlobalContext failed (device={d}): {s}", .{ dev.idx, @errorName(err) });
+        return;
+    };
     if (!buffer_context.setActiveDevice(dev.idx)) return;
     defer if (prev_active_device_idx) |idx| {
         _ = buffer_context.setActiveDevice(idx);
     };
 
-    if (selfTestMulMatVecQ6_K(ctx, allocator)) return;
+    if (try selfTestMulMatVecQ6_K(ctx, allocator)) return;
 
     if (!dev.force_matvec_base) {
         dev.force_matvec_base = true;
@@ -1149,7 +1231,7 @@ fn applyMatVecQ6KGuard(ctx: *VkBackendContext, allocator: std.mem.Allocator) voi
             dev.pipeline_registry.clearMulMatVecDynamic();
         }
 
-        if (selfTestMulMatVecQ6_K(ctx, allocator)) {
+        if (try selfTestMulMatVecQ6_K(ctx, allocator)) {
             std.log.warn(
                 "vk: q6_k matvec mismatch detected; forcing base mul_mat_vec shaders for this run (override with GGML_DISABLE_Q6K_MATVEC_GUARD=1)",
                 .{},
@@ -1164,21 +1246,28 @@ fn applyMatVecQ6KGuard(ctx: *VkBackendContext, allocator: std.mem.Allocator) voi
     );
 }
 
-fn runFeatureSelfTests(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool {
+fn runFeatureSelfTests(ctx: *VkBackendContext, allocator: std.mem.Allocator) error{FatalBackend}!bool {
     // These probes aim to catch "feature advertised but wrong" and broader
     // shader/driver correctness issues that manifest as nonsensical inference.
     var ok = true;
-    ok = selfTestMulMatVecQ4_0(ctx, allocator) and ok;
-    ok = selfTestMulMatVecQ6_K(ctx, allocator) and ok;
-    ok = selfTestRmsNormF32(ctx, allocator) and ok;
-    ok = selfTestSoftmaxF32(ctx, allocator) and ok;
+    ok = try selfTestMulMatVecQ4_0(ctx, allocator) and ok;
+    ok = try selfTestMulMatVecQ6_K(ctx, allocator) and ok;
+    ok = try selfTestRmsNormF32(ctx, allocator) and ok;
+    ok = try selfTestSoftmaxF32(ctx, allocator) and ok;
     return ok;
 }
 
-fn selfTestMulMatVecQ4_0(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool {
+fn isFatalSelfTestError(err: anyerror) bool {
+    return err == error.DeviceLost or err == error.TransferFailed or err == BackendError.VulkanError or err == BackendError.SyncFailed;
+}
+
+fn selfTestMulMatVecQ4_0(ctx: *VkBackendContext, allocator: std.mem.Allocator) error{FatalBackend}!bool {
     const dev = ctx.device orelse return false;
 
-    buffer_context.initGlobalContext(allocator, dev) catch return true;
+    buffer_context.initGlobalContext(allocator, dev) catch |err| {
+        std.log.warn("vk feature self-test 'q4_0_matvec' skipped (initGlobalContext): {s}", .{@errorName(err)});
+        return true;
+    };
     const prev_active_device_idx: ?usize = blk: {
         if (buffer_context.getGlobalContext()) |prev_ctx| break :blk prev_ctx.device.idx;
         break :blk null;
@@ -1199,7 +1288,10 @@ fn selfTestMulMatVecQ4_0(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
 
     const ggml_mod = @import("../../ggml.zig");
 
-    const ggml_ctx = ggml_mod.ggml_init(allocator, .{ .mem_size = 8 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return true;
+    const ggml_ctx = ggml_mod.ggml_init(allocator, .{ .mem_size = 8 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch |err| {
+        std.log.warn("vk feature self-test 'q4_0_matvec' skipped (ggml_init): {s}", .{@errorName(err)});
+        return true;
+    };
     defer ggml_mod.ggml_free(ggml_ctx);
 
     // Q4_0 block requires K multiple of 32.
@@ -1231,19 +1323,24 @@ fn selfTestMulMatVecQ4_0(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
     const row_bytes: usize = ggml_mod.ggml_type.row_size(.Q4_0, @intCast(K));
     if (row_bytes != 144) return true; // unexpected layout; skip probe
 
-    const host_w = aa.alloc(u8, row_bytes * M) catch return true;
-    const host_w_f32 = aa.alloc(f32, K * M) catch return true;
-    const host_x = aa.alloc(f32, K) catch return true;
+    const host_w = aa.alloc(u8, row_bytes * M) catch |err| {
+        std.log.warn("vk feature self-test 'q4_0_matvec' skipped (alloc host_w): {s}", .{@errorName(err)});
+        return true;
+    };
+    const host_w_f32 = aa.alloc(f32, K * M) catch |err| {
+        std.log.warn("vk feature self-test 'q4_0_matvec' skipped (alloc host_w_f32): {s}", .{@errorName(err)});
+        return true;
+    };
+    const host_x = aa.alloc(f32, K) catch |err| {
+        std.log.warn("vk feature self-test 'q4_0_matvec' skipped (alloc host_x): {s}", .{@errorName(err)});
+        return true;
+    };
 
     for (0..K) |k| {
         host_x[k] = @as(f32, @floatFromInt(k)) * 0.001;
     }
 
-    // Ported from vendor/llama.cpp/ggml/src/ggml-common.h: `block_q4_0`
-    const BlockQ40 = extern struct {
-        d: f16,
-        qs: [16]u8,
-    };
+    const BlockQ40 = @import("../../types.zig").BlockQ4_0;
 
     for (0..M) |m| {
         const row = host_w[m * row_bytes ..][0..row_bytes];
@@ -1276,24 +1373,55 @@ fn selfTestMulMatVecQ4_0(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
     w_f32.data = @ptrCast(host_w_f32.ptr);
     x.data = @ptrCast(host_x.ptr);
 
-    _ = buf_ctx.allocateAndUpload(w_q) catch return true;
-    _ = buf_ctx.allocateAndUpload(w_f32) catch return true;
-    _ = buf_ctx.allocateAndUpload(x) catch return true;
-    _ = buf_ctx.allocateForTensor(y_q) catch return true;
-    _ = buf_ctx.allocateForTensor(y_f) catch return true;
-    _ = buf_ctx.allocateForTensor(y_sum) catch return true;
+    _ = buf_ctx.allocateAndUpload(w_q) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return true;
+    };
+    _ = buf_ctx.allocateAndUpload(w_f32) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return true;
+    };
+    _ = buf_ctx.allocateAndUpload(x) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return true;
+    };
+    _ = buf_ctx.allocateForTensor(y_q) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return true;
+    };
+    _ = buf_ctx.allocateForTensor(y_f) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return true;
+    };
+    _ = buf_ctx.allocateForTensor(y_sum) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return true;
+    };
 
-    var cgraph = ggml_mod.ggml_cgraph.init(aa, 32) catch return true;
+    var cgraph = ggml_mod.ggml_cgraph.init(aa, 32) catch |err| {
+        std.log.warn("vk feature self-test 'q4_0_matvec' skipped (cgraph.init): {s}", .{@errorName(err)});
+        return true;
+    };
     defer cgraph.deinit(aa);
-    cgraph.build_forward_expand(y_sum) catch return true;
+    cgraph.build_forward_expand(y_sum) catch |err| {
+        std.log.warn("vk feature self-test 'q4_0_matvec' skipped (build_forward_expand): {s}", .{@errorName(err)});
+        return true;
+    };
 
-    backendGraphCompute(ctx, @ptrCast(&cgraph)) catch {
+    backendGraphCompute(ctx, @ptrCast(&cgraph)) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
         std.log.warn("vk feature self-test: q4_0 matvec dispatch failed; leaving integer dot product enabled", .{});
         return true;
     };
 
-    const got_q = readTensorF32AllocAny(aa, y_q, buf_ctx) catch return true;
-    const got_f = readTensorF32AllocAny(aa, y_f, buf_ctx) catch return true;
+    const got_q = readTensorF32AllocAny(aa, y_q, buf_ctx) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return true;
+    };
+    const got_f = readTensorF32AllocAny(aa, y_f, buf_ctx) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return true;
+    };
 
     var max_abs_q: f32 = 0;
     var max_abs_f: f32 = 0;
@@ -1349,10 +1477,13 @@ fn selfTestMulMatVecQ4_0(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
     return true;
 }
 
-fn selfTestMulMatVecQ6_K(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool {
+fn selfTestMulMatVecQ6_K(ctx: *VkBackendContext, allocator: std.mem.Allocator) error{FatalBackend}!bool {
     const dev = ctx.device orelse return false;
 
-    buffer_context.initGlobalContext(allocator, dev) catch return true;
+    buffer_context.initGlobalContext(allocator, dev) catch |err| {
+        std.log.warn("vk feature self-test 'q6_k_matvec' skipped (initGlobalContext): {s}", .{@errorName(err)});
+        return true;
+    };
     const prev_active_device_idx: ?usize = blk: {
         if (buffer_context.getGlobalContext()) |prev_ctx| break :blk prev_ctx.device.idx;
         break :blk null;
@@ -1370,7 +1501,10 @@ fn selfTestMulMatVecQ6_K(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
 
     const ggml_mod = @import("../../ggml.zig");
 
-    const ggml_ctx = ggml_mod.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return true;
+    const ggml_ctx = ggml_mod.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch |err| {
+        std.log.warn("vk feature self-test 'q6_k_matvec' skipped (ggml_init): {s}", .{@errorName(err)});
+        return true;
+    };
     defer ggml_mod.ggml_free(ggml_ctx);
 
     const K: usize = 256;
@@ -1387,20 +1521,20 @@ fn selfTestMulMatVecQ6_K(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
     const row_bytes: usize = ggml_mod.ggml_type.row_size(.Q6_K, @intCast(K));
     if (row_bytes != 210) return true; // unexpected layout; skip probe
 
-    const host_w = aa.alloc(u8, row_bytes * M) catch return true;
-    const host_x = aa.alloc(f32, K) catch return true;
+    const host_w = aa.alloc(u8, row_bytes * M) catch |err| {
+        std.log.warn("vk feature self-test 'q6_k_matvec' skipped (alloc host_w): {s}", .{@errorName(err)});
+        return true;
+    };
+    const host_x = aa.alloc(f32, K) catch |err| {
+        std.log.warn("vk feature self-test 'q6_k_matvec' skipped (alloc host_x): {s}", .{@errorName(err)});
+        return true;
+    };
 
     for (0..K) |k| {
         host_x[k] = @as(f32, @floatFromInt(k)) * 0.001;
     }
 
-    // Ported from vendor/llama.cpp/ggml/src/ggml-common.h: `block_q6_K`
-    const BlockQ6K = extern struct {
-        ql: [128]u8,
-        qh: [64]u8,
-        scales: [16]i8,
-        d: f16,
-    };
+    const BlockQ6K = @import("../../types.zig").BlockQ6_K;
 
     for (0..M) |m| {
         const row = host_w[m * row_bytes ..][0..row_bytes];
@@ -1438,20 +1572,39 @@ fn selfTestMulMatVecQ6_K(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
     w.data = @ptrCast(host_w.ptr);
     x.data = @ptrCast(host_x.ptr);
 
-    _ = buf_ctx.allocateAndUpload(w) catch return true;
-    _ = buf_ctx.allocateAndUpload(x) catch return true;
-    _ = buf_ctx.allocateForTensor(y) catch return true;
+    _ = buf_ctx.allocateAndUpload(w) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return true;
+    };
+    _ = buf_ctx.allocateAndUpload(x) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return true;
+    };
+    _ = buf_ctx.allocateForTensor(y) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return true;
+    };
 
-    var cgraph = ggml_mod.ggml_cgraph.init(aa, 32) catch return true;
+    var cgraph = ggml_mod.ggml_cgraph.init(aa, 32) catch |err| {
+        std.log.warn("vk feature self-test 'q6_k_matvec' skipped (cgraph.init): {s}", .{@errorName(err)});
+        return true;
+    };
     defer cgraph.deinit(aa);
-    cgraph.build_forward_expand(y) catch return true;
+    cgraph.build_forward_expand(y) catch |err| {
+        std.log.warn("vk feature self-test 'q6_k_matvec' skipped (build_forward_expand): {s}", .{@errorName(err)});
+        return true;
+    };
 
-    backendGraphCompute(ctx, @ptrCast(&cgraph)) catch {
+    backendGraphCompute(ctx, @ptrCast(&cgraph)) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
         std.log.warn("vk feature self-test: q6_k matvec dispatch failed", .{});
         return false;
     };
 
-    const got = readTensorF32AllocAny(aa, y, buf_ctx) catch return true;
+    const got = readTensorF32AllocAny(aa, y, buf_ctx) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return true;
+    };
 
     var max_abs: f32 = 0;
     for (0..M) |m| {
@@ -1474,10 +1627,13 @@ fn selfTestMulMatVecQ6_K(ctx: *VkBackendContext, allocator: std.mem.Allocator) b
     return true;
 }
 
-fn selfTestRmsNormF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool {
+fn selfTestRmsNormF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) error{FatalBackend}!bool {
     const dev = ctx.device orelse return false;
 
-    buffer_context.initGlobalContext(allocator, dev) catch return true;
+    buffer_context.initGlobalContext(allocator, dev) catch |err| {
+        std.log.warn("vk feature self-test 'rms_norm' skipped (initGlobalContext): {s}", .{@errorName(err)});
+        return true;
+    };
     const prev_active_device_idx: ?usize = blk: {
         if (buffer_context.getGlobalContext()) |prev_ctx| break :blk prev_ctx.device.idx;
         break :blk null;
@@ -1495,7 +1651,10 @@ fn selfTestRmsNormF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
 
     const ggml_mod = @import("../../ggml.zig");
 
-    const ggml_ctx = ggml_mod.ggml_init(allocator, .{ .mem_size = 2 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return true;
+    const ggml_ctx = ggml_mod.ggml_init(allocator, .{ .mem_size = 2 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch |err| {
+        std.log.warn("vk feature self-test 'rms_norm' skipped (ggml_init): {s}", .{@errorName(err)});
+        return true;
+    };
     defer ggml_mod.ggml_free(ggml_ctx);
 
     const N: usize = 256;
@@ -1507,25 +1666,46 @@ fn selfTestRmsNormF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
     defer buf_ctx.freeTensorBuffer(y);
     defer buf_ctx.freeTensorBuffer(x);
 
-    const host_x = aa.alloc(f32, N) catch return true;
+    const host_x = aa.alloc(f32, N) catch |err| {
+        std.log.warn("vk feature self-test 'rms_norm' skipped (alloc host_x): {s}", .{@errorName(err)});
+        return true;
+    };
     for (0..N) |i| {
         host_x[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 128)) * 0.01;
     }
     x.data = @ptrCast(host_x.ptr);
 
-    _ = buf_ctx.allocateAndUpload(x) catch return true;
-    _ = buf_ctx.allocateForTensor(y) catch return true;
+    _ = buf_ctx.allocateAndUpload(x) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        std.log.warn("vk feature self-test 'rms_norm' skipped (allocateAndUpload x): {s}", .{@errorName(err)});
+        return true;
+    };
+    _ = buf_ctx.allocateForTensor(y) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        std.log.warn("vk feature self-test 'rms_norm' skipped (allocateForTensor y): {s}", .{@errorName(err)});
+        return true;
+    };
 
-    var cgraph = ggml_mod.ggml_cgraph.init(aa, 32) catch return true;
+    var cgraph = ggml_mod.ggml_cgraph.init(aa, 32) catch |err| {
+        std.log.warn("vk feature self-test 'rms_norm' skipped (cgraph.init): {s}", .{@errorName(err)});
+        return true;
+    };
     defer cgraph.deinit(aa);
-    cgraph.build_forward_expand(y) catch return true;
+    cgraph.build_forward_expand(y) catch |err| {
+        std.log.warn("vk feature self-test 'rms_norm' skipped (build_forward_expand): {s}", .{@errorName(err)});
+        return true;
+    };
 
-    backendGraphCompute(ctx, @ptrCast(&cgraph)) catch {
+    backendGraphCompute(ctx, @ptrCast(&cgraph)) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
         std.log.warn("vk feature self-test: rms_norm dispatch failed", .{});
         return false;
     };
 
-    const got = readTensorF32AllocAny(aa, y, buf_ctx) catch return false;
+    const got = readTensorF32AllocAny(aa, y, buf_ctx) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return false;
+    };
 
     var mean_sq: f32 = 0;
     for (host_x) |v| mean_sq += v * v;
@@ -1549,10 +1729,13 @@ fn selfTestRmsNormF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
     return true;
 }
 
-fn selfTestSoftmaxF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool {
+fn selfTestSoftmaxF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) error{FatalBackend}!bool {
     const dev = ctx.device orelse return false;
 
-    buffer_context.initGlobalContext(allocator, dev) catch return true;
+    buffer_context.initGlobalContext(allocator, dev) catch |err| {
+        std.log.warn("vk feature self-test 'softmax' skipped (initGlobalContext): {s}", .{@errorName(err)});
+        return true;
+    };
     const prev_active_device_idx: ?usize = blk: {
         if (buffer_context.getGlobalContext()) |prev_ctx| break :blk prev_ctx.device.idx;
         break :blk null;
@@ -1570,7 +1753,10 @@ fn selfTestSoftmaxF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
 
     const ggml_mod = @import("../../ggml.zig");
 
-    const ggml_ctx = ggml_mod.ggml_init(allocator, .{ .mem_size = 2 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return true;
+    const ggml_ctx = ggml_mod.ggml_init(allocator, .{ .mem_size = 2 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch |err| {
+        std.log.warn("vk feature self-test 'softmax' skipped (ggml_init): {s}", .{@errorName(err)});
+        return true;
+    };
     defer ggml_mod.ggml_free(ggml_ctx);
 
     const N: usize = 128;
@@ -1581,26 +1767,47 @@ fn selfTestSoftmaxF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
     defer buf_ctx.freeTensorBuffer(y);
     defer buf_ctx.freeTensorBuffer(x);
 
-    const host_x = aa.alloc(f32, N) catch return true;
+    const host_x = aa.alloc(f32, N) catch |err| {
+        std.log.warn("vk feature self-test 'softmax' skipped (alloc host_x): {s}", .{@errorName(err)});
+        return true;
+    };
     for (0..N) |i| {
         // A shaped pattern with both positive and negative values.
         host_x[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 64)) * 0.07;
     }
     x.data = @ptrCast(host_x.ptr);
 
-    _ = buf_ctx.allocateAndUpload(x) catch return true;
-    _ = buf_ctx.allocateForTensor(y) catch return true;
+    _ = buf_ctx.allocateAndUpload(x) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        std.log.warn("vk feature self-test 'softmax' skipped (allocateAndUpload x): {s}", .{@errorName(err)});
+        return true;
+    };
+    _ = buf_ctx.allocateForTensor(y) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        std.log.warn("vk feature self-test 'softmax' skipped (allocateForTensor y): {s}", .{@errorName(err)});
+        return true;
+    };
 
-    var cgraph = ggml_mod.ggml_cgraph.init(aa, 32) catch return true;
+    var cgraph = ggml_mod.ggml_cgraph.init(aa, 32) catch |err| {
+        std.log.warn("vk feature self-test 'softmax' skipped (cgraph.init): {s}", .{@errorName(err)});
+        return true;
+    };
     defer cgraph.deinit(aa);
-    cgraph.build_forward_expand(y) catch return true;
+    cgraph.build_forward_expand(y) catch |err| {
+        std.log.warn("vk feature self-test 'softmax' skipped (build_forward_expand): {s}", .{@errorName(err)});
+        return true;
+    };
 
-    backendGraphCompute(ctx, @ptrCast(&cgraph)) catch {
+    backendGraphCompute(ctx, @ptrCast(&cgraph)) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
         std.log.warn("vk feature self-test: softmax dispatch failed", .{});
         return false;
     };
 
-    const got = readTensorF32AllocAny(aa, y, buf_ctx) catch return false;
+    const got = readTensorF32AllocAny(aa, y, buf_ctx) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return false;
+    };
 
     // CPU reference softmax.
     var max_v: f32 = host_x[0];
@@ -1638,15 +1845,22 @@ fn selfTestSoftmaxF32(ctx: *VkBackendContext, allocator: std.mem.Allocator) bool
         host_x[i] = if (i == 0) 0.0 else -std.math.inf(f32);
     }
     x.data = @ptrCast(host_x.ptr);
-    _ = buf_ctx.allocateAndUpload(x) catch return true;
+    _ = buf_ctx.allocateAndUpload(x) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return true;
+    };
 
     // Re-run the same graph.
-    backendGraphCompute(ctx, @ptrCast(&cgraph)) catch {
+    backendGraphCompute(ctx, @ptrCast(&cgraph)) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
         std.log.warn("vk feature self-test: softmax edge dispatch failed", .{});
         return false;
     };
 
-    const got_edge = readTensorF32AllocAny(aa, y, buf_ctx) catch return false;
+    const got_edge = readTensorF32AllocAny(aa, y, buf_ctx) catch |err| {
+        if (isFatalSelfTestError(err)) return error.FatalBackend;
+        return false;
+    };
 
     var max_abs_edge: f32 = 0;
     for (0..N) |i| {
@@ -1675,21 +1889,18 @@ fn readTensorF32Alloc(
     const data_size = num_elements * @sizeOf(f32);
 
     const result = try allocator.alloc(f32, num_elements);
+    errdefer allocator.free(result);
     if (buf.device) |dev| {
         const vkd = dev.vkd orelse return error.NoDeviceWrapper;
         if (dev.compute_queue.queue != .null_handle) {
-            vkd.queueWaitIdle(dev.compute_queue.queue) catch return error.VulkanError;
+            try queue_mod.waitIdleSerialized(vkd, dev.compute_queue.queue);
         }
         if (!dev.single_queue and dev.transfer_queue.queue != .null_handle) {
-            vkd.queueWaitIdle(dev.transfer_queue.queue) catch return error.VulkanError;
+            try queue_mod.waitIdleSerialized(vkd, dev.transfer_queue.queue);
         }
     }
-    const mapped = buf.getMappedSlice() orelse return error.MapFailed;
-    const base_off: usize = @intCast(buf_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs)));
-    if (mapped.len < base_off + data_size) return error.MapFailed;
-
-    const src_bytes = mapped[base_off .. base_off + data_size];
-    @memcpy(std.mem.sliceAsBytes(result), src_bytes);
+    const base_off: u64 = buf_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs));
+    try buffer.bufferRead(buf, base_off, @ptrCast(result.ptr), @intCast(data_size));
     return result;
 }
 
@@ -1712,17 +1923,13 @@ fn readTensorF32AllocAny(
         if (buf.device) |dev| {
             const vkd = dev.vkd orelse return error.NoDeviceWrapper;
             if (dev.compute_queue.queue != .null_handle) {
-                vkd.queueWaitIdle(dev.compute_queue.queue) catch return error.VulkanError;
+                try queue_mod.waitIdleSerialized(vkd, dev.compute_queue.queue);
             }
             if (!dev.single_queue and dev.transfer_queue.queue != .null_handle) {
-                vkd.queueWaitIdle(dev.transfer_queue.queue) catch return error.VulkanError;
+                try queue_mod.waitIdleSerialized(vkd, dev.transfer_queue.queue);
             }
         }
-        const mapped = buf.getMappedSlice() orelse return error.MapFailed;
-        const base_off_usize: usize = @intCast(base_off);
-        if (mapped.len < base_off_usize + data_size) return error.MapFailed;
-        const src_bytes = mapped[base_off_usize .. base_off_usize + data_size];
-        @memcpy(std.mem.sliceAsBytes(result), src_bytes);
+        try buffer.bufferRead(buf, base_off, @ptrCast(result.ptr), @intCast(data_size));
         return result;
     }
 
@@ -1731,7 +1938,6 @@ fn readTensorF32AllocAny(
 }
 
 /// Check if a backend is Vulkan
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_is_vk` (line 13521)
 pub fn isVkBackend(ctx: *const VkBackendContext) bool {
     // Check by name prefix
     const name = ctx.getName();
@@ -1739,8 +1945,72 @@ pub fn isVkBackend(ctx: *const VkBackendContext) bool {
         std.mem.eql(u8, name[0..VK_NAME_PREFIX.len], VK_NAME_PREFIX);
 }
 
+/// Check local and global state before reusing or freeing a backend context.
+fn hasUnresolvedBackendWork(ctx: *const VkBackendContext, has_global_pending_work: bool) bool {
+    const local_work_pending = ctx.fence_pending or ctx.pending_exec_fence != .null_handle or blk: {
+        const compute_ctx = ctx.compute_ctx orelse break :blk false;
+        break :blk compute_ctx.almost_ready_fence_pending;
+    };
+    return local_work_pending or has_global_pending_work;
+}
+
+fn multiDeviceNodesPerSubmit(n_nodes: usize, configured: ?usize) usize {
+    if (configured) |value| return @max(value, 1);
+    // Keep large MoE prefill command buffers smaller. The previous 4096-node
+    // default yielded nearly 5k-node graph ranges once skipped nodes were
+    // included, which made long device-loss waits hard to isolate and recover.
+    return if (n_nodes > 8192) 1024 else 4096;
+}
+
+fn batchReachedAfterNextNode(submitted_nodes: usize, nodes_per_submit: usize) bool {
+    const target = @max(nodes_per_submit, 1);
+    return submitted_nodes >= target - 1;
+}
+
+fn drainBackendBeforeFree(ctx: *VkBackendContext) bool {
+    const global_work_pending = buffer_context.hasPendingDeviceWork(ctx.device_idx);
+    if (!hasUnresolvedBackendWork(ctx, global_work_pending)) return true;
+    // Publish the pending state before waiting so concurrent graph teardown also
+    // defers buffers until this drain proves completion.
+    buffer_context.markDeviceWorkPending(ctx.device_idx);
+
+    const dev = ctx.device orelse device_mod.getDevice(ctx.device_idx) orelse {
+        std.log.err("vk backend free: retaining device {} backend context because its device handle is unavailable", .{ctx.device_idx});
+        return false;
+    };
+    ctx.device = dev;
+
+    const vkd = dev.vkd orelse {
+        std.log.err("vk backend free: retaining device {} backend context because its Vulkan dispatch is unavailable", .{ctx.device_idx});
+        return false;
+    };
+
+    const pending_gen = buffer_context.pendingDeviceWorkGen(ctx.device_idx);
+    queue_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| {
+        if (err != error.DeviceLost) {
+            buffer_context.markDeviceWorkPending(ctx.device_idx);
+            std.log.err(
+                "vk backend free: retaining device {} backend context after drain error={s}",
+                .{ ctx.device_idx, @errorName(err) },
+            );
+            return false;
+        }
+    };
+    ctx.fence_pending = false;
+    if (ctx.compute_ctx) |compute_ctx| compute_ctx.almost_ready_fence_pending = false;
+    if (buffer_context.clearDeviceWorkPendingIfUnchanged(ctx.device_idx, pending_gen)) {
+        buffer_context.flushDeferredDestroys(ctx.device_idx);
+    }
+    return true;
+}
+
 /// Free Vulkan backend
 pub fn backendVkFree(allocator: std.mem.Allocator, ctx: *VkBackendContext) void {
+    if (!drainBackendBeforeFree(ctx)) {
+        retainPendingBackendFree(allocator, ctx);
+        return;
+    }
+
     // Cleanup reusable fence
     if (ctx.fence != .null_handle) {
         if (ctx.device) |dev| {
@@ -1763,6 +2033,17 @@ pub fn backendVkFree(allocator: std.mem.Allocator, ctx: *VkBackendContext) void 
             }
         }
         ctx.almost_ready_fence = .null_handle;
+    }
+
+    if (ctx.pending_exec_fence != .null_handle) {
+        if (ctx.device) |dev| {
+            if (dev.vkd) |vkd| {
+                if (dev.device != .null_handle) {
+                    vkd.destroyFence(dev.device, ctx.pending_exec_fence, null);
+                }
+            }
+        }
+        ctx.pending_exec_fence = .null_handle;
     }
 
     // Cleanup compute context
@@ -1788,7 +2069,6 @@ pub fn backendVkFree(allocator: std.mem.Allocator, ctx: *VkBackendContext) void 
 // ============================================================================
 
 /// Get the number of available Vulkan devices
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_get_device_count` (line 13525)
 pub fn getDeviceCount() usize {
     if (!instance.isInitialized()) {
         return 0;
@@ -1797,7 +2077,6 @@ pub fn getDeviceCount() usize {
 }
 
 /// Get device description string
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_get_device_description` (line 13529)
 pub fn getDeviceDescription(dev_idx: usize, description: []u8) usize {
     if (!instance.isInitialized() or dev_idx >= getDeviceCount()) {
         return 0;
@@ -1813,7 +2092,6 @@ pub fn getDeviceDescription(dev_idx: usize, description: []u8) usize {
 }
 
 /// Get device memory info
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_get_device_memory` (line 13535)
 pub fn getDeviceMemory(dev_idx: usize, free: *u64, total: *u64) void {
     free.* = 0;
     total.* = 0;
@@ -1912,7 +2190,6 @@ pub fn getDeviceMemory(dev_idx: usize, free: *u64, total: *u64) void {
 }
 
 /// Get device type (discrete/integrated)
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_get_device_type` (line 13571)
 pub fn getDeviceType(dev_idx: usize) BackendDevType {
     if (!instance.isInitialized() or dev_idx >= getDeviceCount()) {
         return .cpu;
@@ -1935,25 +2212,21 @@ pub fn getDeviceType(dev_idx: usize) BackendDevType {
 // ============================================================================
 
 /// Get device name
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_device_get_name` (line 13627)
 fn deviceGetName(ctx: *VkDeviceContext) []const u8 {
     return ctx.getName();
 }
 
 /// Get device description
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_device_get_description` (line 13632)
 fn deviceGetDescription(ctx: *VkDeviceContext) []const u8 {
     return ctx.getDescription();
 }
 
 /// Get device memory
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_device_get_memory` (line 13637)
 fn deviceGetMemory(ctx: *VkDeviceContext, free: *u64, total: *u64) void {
     getDeviceMemory(ctx.device_idx, free, total);
 }
 
 /// Get device type
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_device_get_type` (line 13652)
 fn deviceGetType(ctx: *VkDeviceContext) BackendDevType {
     if (ctx.is_integrated_gpu) {
         return .igpu;
@@ -1962,7 +2235,6 @@ fn deviceGetType(ctx: *VkDeviceContext) BackendDevType {
 }
 
 /// Get device properties
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_device_get_props` (line 13658)
 fn deviceGetProps(ctx: *VkDeviceContext) BackendDevProps {
     var free: u64 = 0;
     var total: u64 = 0;
@@ -1985,19 +2257,16 @@ fn deviceGetProps(ctx: *VkDeviceContext) BackendDevProps {
 }
 
 /// Initialize backend from device
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_device_init` (line 13679)
 fn deviceInitBackend(ctx: *VkDeviceContext, _: ?[]const u8, allocator: std.mem.Allocator) BackendError!*VkBackendContext {
     return backendVkInit(allocator, ctx.device_idx);
 }
 
 /// Get buffer type for device
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_device_get_buffer_type` (line 13684)
 fn deviceGetBufferType(ctx: *VkDeviceContext) ?*buffer_type.VkBufferTypeContext {
     return buffer_type.ggml_backend_vk_buffer_type(ctx.device_idx);
 }
 
 /// Get host buffer type for device
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_device_get_host_buffer_type` (line 13689)
 fn deviceGetHostBufferType(_: *VkDeviceContext) ?*buffer_type.VkBufferTypeContext {
     return buffer_type.ggml_backend_vk_host_buffer_type();
 }
@@ -2009,7 +2278,6 @@ fn deviceSupportsOpFn(ctx: *VkDeviceContext, op_ptr: *anyopaque) bool {
 }
 
 /// Check if device supports a buffer type
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_device_supports_buft` (line 13693)
 fn deviceSupportsBuft(ctx: *VkDeviceContext, buft: ?*buffer_type.VkBufferTypeContext) bool {
     _ = ctx;
     const buft_ctx = buft orelse return false;
@@ -2028,7 +2296,6 @@ fn deviceSupportsBuft(ctx: *VkDeviceContext, buft: ?*buffer_type.VkBufferTypeCon
 }
 
 /// Check if offloading operation to GPU is beneficial
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_device_offload_op` (line 14181)
 fn deviceOffloadOp(ctx: *VkDeviceContext, op_ptr: *anyopaque) bool {
     _ = ctx;
     const info = opFromOpaque(op_ptr) orelse return true;
@@ -2055,7 +2322,6 @@ pub const vk_device_interface: DeviceInterface = .{
 // ============================================================================
 
 /// Unary operation types for support checking
-/// Ported from vendor/llama.cpp/ggml/include/ggml.h: `enum ggml_unary_op`
 pub const UnaryOp = enum(u32) {
     abs = 0,
     sgn = 1,
@@ -2090,7 +2356,6 @@ pub const GluOp = enum(u32) {
 };
 
 /// GGML operation types (subset for op support)
-/// Ported from vendor/llama.cpp/ggml/include/ggml.h: `enum ggml_op`
 pub const GgmlOp = enum(u32) {
     none = 0,
     dup = 1,
@@ -2180,7 +2445,6 @@ pub const GgmlOp = enum(u32) {
 };
 
 /// Check if device supports an operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_device_supports_op` (line 13683)
 /// Note: Full implementation would check tensor type compatibility per operation.
 /// Currently returns support based on operation type only.
 pub fn deviceSupportsOp(dev_idx: usize, op: GgmlOp) bool {
@@ -2262,7 +2526,6 @@ pub fn deviceSupportsOp(dev_idx: usize, op: GgmlOp) bool {
 }
 
 /// Check if offloading an operation to GPU is beneficial
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_device_offload_op` (line 14181)
 pub fn shouldOffloadOp(op: GgmlOp, ne1: i64, ne2: i64) bool {
     const min_batch_size: i64 = 32;
 
@@ -2285,7 +2548,6 @@ pub fn shouldOffloadOp(op: GgmlOp, ne1: i64, ne2: i64) bool {
 // ============================================================================
 
 /// Backend registry structure
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: line 14255
 pub const BackendRegistry = struct {
     api_version: u32 = BACKEND_API_VERSION,
     initialized: bool = false,
@@ -2311,13 +2573,11 @@ pub const BackendRegistry = struct {
     }
 
     /// Get registry name
-    /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_reg_get_name` (line 14213)
     pub fn getName(_: *const BackendRegistry) []const u8 {
         return VK_NAME_PREFIX;
     }
 
     /// Get device count
-    /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_reg_get_device_count` (line 14218)
     pub fn getDeviceCount(self: *const BackendRegistry) usize {
         if (!self.initialized) {
             return 0;
@@ -2326,7 +2586,6 @@ pub const BackendRegistry = struct {
     }
 
     /// Get device by index
-    /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_reg_get_device` (line 14223)
     pub fn getDevice(self: *BackendRegistry, idx: usize) ?*VkDeviceContext {
         if (idx >= self.devices.items.len) {
             return null;
@@ -2387,16 +2646,81 @@ pub const BackendRegistry = struct {
 /// Global registry instance (lazy initialized)
 var global_registry: ?*BackendRegistry = null;
 var registry_mutex: std.Io.Mutex = .init;
+var pending_backend_frees: ?*VkBackendContext = null;
+var pending_backend_frees_mutex: std.Io.Mutex = .init;
+
+fn retainPendingBackendFree(allocator: std.mem.Allocator, ctx: *VkBackendContext) void {
+    std.Io.Threaded.mutexLockUncancelable(&pending_backend_frees_mutex);
+    defer std.Io.Threaded.mutexUnlock(&pending_backend_frees_mutex);
+
+    if (ctx.pending_free_queued) return;
+    ctx.pending_free_allocator = allocator;
+    ctx.pending_free_next = pending_backend_frees;
+    ctx.pending_free_queued = true;
+    pending_backend_frees = ctx;
+}
+
+fn hasPendingBackendFrees() bool {
+    std.Io.Threaded.mutexLockUncancelable(&pending_backend_frees_mutex);
+    defer std.Io.Threaded.mutexUnlock(&pending_backend_frees_mutex);
+    return pending_backend_frees != null;
+}
+
+fn takePendingBackendFrees() ?*VkBackendContext {
+    std.Io.Threaded.mutexLockUncancelable(&pending_backend_frees_mutex);
+    defer std.Io.Threaded.mutexUnlock(&pending_backend_frees_mutex);
+
+    const pending = pending_backend_frees;
+    pending_backend_frees = null;
+    return pending;
+}
+
+fn retryPendingBackendFrees() void {
+    var pending = takePendingBackendFrees();
+    while (pending) |ctx| {
+        pending = ctx.pending_free_next;
+        ctx.pending_free_next = null;
+        ctx.pending_free_queued = false;
+        backendVkFree(ctx.pending_free_allocator, ctx);
+    }
+}
 
 var multi_device_log_mutex: std.Io.Mutex = .init;
 var multi_device_logged: bool = false;
 
+fn hasZeroExtent(node: *const ggml_root.ggml_tensor_struct) bool {
+    return node.dims[0] == 0 or node.dims[1] == 0 or node.dims[2] == 0 or node.dims[3] == 0;
+}
+
+// Structural views are not dispatched themselves, but their backing allocations
+// still need to be present when a consuming node runs on another device.
+fn shouldPrepareGraphInput(node: *const ggml_root.ggml_tensor_struct, has_vulkan_owner: bool) bool {
+    return !hasZeroExtent(node) and (node.buffer != null or node.data != null or has_vulkan_owner);
+}
+
+fn shouldScheduleGraphNode(node: *const ggml_root.ggml_tensor_struct, has_vulkan_owner: bool) bool {
+    return !isEmptyGraphNode(node) and (node.buffer != null or has_vulkan_owner);
+}
+
+fn nodeNeedsOwnerAwareScheduling(
+    node: *const ggml_root.ggml_tensor_struct,
+    owner_idx: ?usize,
+    root_device_idx: usize,
+) bool {
+    if (!shouldScheduleGraphNode(node, owner_idx != null)) return false;
+    const owner = owner_idx orelse return false;
+    return owner != root_device_idx or node.buffer == null;
+}
+
 fn isEmptyGraphNode(node: *const ggml_root.ggml_tensor_struct) bool {
-    return node.op == .NONE or node.op == .RESHAPE or node.op == .TRANSPOSE or node.op == .VIEW or node.op == .PERMUTE;
+    return hasZeroExtent(node) or
+        node.op == .NONE or node.op == .RESHAPE or node.op == .TRANSPOSE or node.op == .VIEW or node.op == .PERMUTE;
 }
 
 fn viewBaseTensor(node: *const ggml_root.ggml_tensor_struct) *const ggml_root.ggml_tensor_struct {
-    return if (node.view_src) |view_src| view_src else node;
+    var base = node;
+    while (base.view_src) |view_src| base = view_src;
+    return base;
 }
 
 fn isSrcOfNode(dst: *const ggml_root.ggml_tensor_struct, src: *const ggml_root.ggml_tensor_struct) bool {
@@ -2652,7 +2976,6 @@ fn optimizeGraphOrder(
 }
 
 /// Get or create the global Vulkan backend registry
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_reg` (line 14255)
 pub fn getRegistry(allocator: std.mem.Allocator) !*BackendRegistry {
     std.Io.Threaded.mutexLockUncancelable(&registry_mutex);
     defer std.Io.Threaded.mutexUnlock(&registry_mutex);
@@ -2672,10 +2995,32 @@ pub fn deinitRegistry() void {
     std.Io.Threaded.mutexLockUncancelable(&registry_mutex);
     defer std.Io.Threaded.mutexUnlock(&registry_mutex);
 
+    // Backend contexts can be created directly without first constructing the
+    // registry, so their deferred frees must be retried independently of it.
+    // Transfer caches, global tensor buffers, and device records can all still
+    // contain resources a failed graph references.
+    var cleanup_attempt: usize = 0;
+    while (cleanup_attempt < 2) : (cleanup_attempt += 1) {
+        if (!buffer_context.drainAllPendingDeviceWork()) {
+            std.log.err("vk shutdown: retaining backend resources because device work could not be drained", .{});
+            return;
+        }
+        retryPendingBackendFrees();
+        if (!hasPendingBackendFrees()) break;
+    }
+    if (hasPendingBackendFrees() or !buffer_context.drainAllPendingDeviceWork()) {
+        std.log.err("vk shutdown: retaining backend resources because cleanup remains in flight", .{});
+        return;
+    }
+
     if (global_registry) |reg| {
-        buffer.deinitGlobalPipelinedWriteCache();
-        buffer.deinitGlobalPipelinedCopyCache();
-        buffer.deinitGlobalSyncTransferCache();
+        const write_cache_safe = buffer.deinitGlobalPipelinedWriteCache();
+        const copy_cache_safe = buffer.deinitGlobalPipelinedCopyCache();
+        const transfer_cache_safe = buffer.deinitGlobalSyncTransferCache();
+        if (!write_cache_safe or !copy_cache_safe or !transfer_cache_safe) {
+            std.log.err("vk shutdown: retaining backend registry because transfer resources could not be safely drained", .{});
+            return;
+        }
         buffer.deinitGlobalSyncStagingCache();
         buffer_context.deinitGlobalContext(reg.allocator);
         reg.deinit();
@@ -2687,15 +3032,96 @@ pub fn deinitRegistry() void {
 // Backend Synchronization
 // ============================================================================
 
+fn debugReportNanInputs(cgraph: *const ggml_root.ggml_cgraph) void {
+    const n_leafs: usize = @intCast(cgraph.graph.n_leafs);
+    for (cgraph.graph.leafs[0..n_leafs]) |leaf| {
+        if ((leaf.flags & @backingInt(ggml_types.ggml_tensor_flag.INPUT)) == 0) continue;
+        if (leaf.type_ != .F32) continue;
+        const raw = leaf.data orelse continue;
+        const n: usize = @intCast(leaf.nelements());
+        if (n == 0) continue;
+        const vals: [*]const f32 = @ptrCast(@alignCast(raw));
+        var nan_count: usize = 0;
+        var inf_count: usize = 0;
+        var minv: f32 = std.math.inf(f32);
+        var maxv: f32 = -std.math.inf(f32);
+        for (0..n) |i| {
+            const v = vals[i];
+            if (std.math.isNan(v)) {
+                nan_count += 1;
+            } else if (v == std.math.inf(f32)) {
+                // Ignore expected -inf mask values; only +inf signals overflow.
+                inf_count += 1;
+            } else if (!std.math.isFinite(v)) {
+                // -inf mask entries are expected in attention/mask tensors.
+            } else {
+                if (v < minv) minv = v;
+                if (v > maxv) maxv = v;
+            }
+        }
+        if (nan_count != 0 or inf_count != 0) {
+            std.debug.print(
+                "[NAN][input] dims=[{d},{d},{d},{d}] nan={d} inf={d} min={d:.6} max={d:.6} first=[{d:.6},{d:.6},{d:.6},{d:.6}]\n",
+                .{ leaf.dims[0], leaf.dims[1], leaf.dims[2], leaf.dims[3], nan_count, inf_count, minv, maxv, vals[0], vals[@min(n - 1, 1)], vals[@min(n - 1, 2)], vals[@min(n - 1, 3)] },
+            );
+        }
+    }
+}
+
+fn debugCheckNodeNan(t: *ggml_root.ggml_tensor_struct, node_idx: usize, n_nodes: usize) bool {
+    if (t.type_ != .F32) return false;
+    const buf_ctx = buffer_context.getGlobalContext() orelse return false;
+    const buf = buf_ctx.getTensorBuffer(t) orelse return false;
+    const offset = buf_ctx.getTensorOffset(t) + @as(u64, @intCast(t.view_offs));
+    const n: usize = @intCast(t.nelements());
+    if (n == 0 or n > 32 * 1024 * 1024) return false;
+    const alloc = std.heap.page_allocator;
+    const vals = alloc.alloc(f32, n) catch return false;
+    defer alloc.free(vals);
+    buffer.bufferRead(buf, offset, @ptrCast(vals.ptr), n * @sizeOf(f32)) catch return false;
+    var nan_count: usize = 0;
+    var inf_count: usize = 0;
+    var minv: f32 = std.math.inf(f32);
+    var maxv: f32 = -std.math.inf(f32);
+    for (vals) |v| {
+        if (std.math.isNan(v)) {
+            nan_count += 1;
+        } else if (v == std.math.inf(f32)) {
+            // Ignore expected -inf mask values; only +inf signals overflow.
+            inf_count += 1;
+        } else if (!std.math.isFinite(v)) {
+            // -inf mask entries are expected in attention/mask tensors.
+        } else {
+            if (v < minv) minv = v;
+            if (v > maxv) maxv = v;
+        }
+    }
+    if (nan_count == 0 and inf_count == 0) return false;
+    std.debug.print(
+        "[NAN][node] {d}/{d} op={s} dims=[{d},{d},{d},{d}] nan={d} inf={d} min={d:.6} max={d:.6} first=[{d:.6},{d:.6},{d:.6},{d:.6}]\n",
+        .{ node_idx, n_nodes, @tagName(t.op), t.dims[0], t.dims[1], t.dims[2], t.dims[3], nan_count, inf_count, minv, maxv, vals[0], vals[@min(n - 1, 1)], vals[@min(n - 1, 2)], vals[@min(n - 1, 3)] },
+    );
+    for (t.src, 0..) |maybe_src, si| {
+        const s = maybe_src orelse continue;
+        std.debug.print(
+            "  [NAN][src{d}] op={s} dims=[{d},{d},{d},{d}] type={any}\n",
+            .{ si, @tagName(s.op), s.dims[0], s.dims[1], s.dims[2], s.dims[3], s.type_ },
+        );
+    }
+    return true;
+}
+
 /// Compute a GGML computation graph on the Vulkan backend
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_graph_compute` (line 13025-13240)
 pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) BackendError!void {
     const ggml_mod = @import("../../ggml.zig");
 
     const trace_ops = env.getBoolValue("GGML_VK_TRACE_OPS", false);
     const trace_every: usize = env.getUsizeValue("GGML_VK_TRACE_EVERY", 1);
     // Debugging aid: force submit + queueWaitIdle frequently to pinpoint which node triggers DeviceLost.
-    const sync_per_submit = env.getBoolValue("GGML_VK_SYNC_PER_SUBMIT", false);
+    const trace_nan = env.getBoolValue("GGML_VK_TRACE_NAN", false);
+    const trace_nan_max_node: usize = env.getUsizeValue("GGML_VK_TRACE_NAN_MAX_NODE", 2000);
+    var nan_trace_done = false;
+    const sync_per_submit = env.getBoolValue("GGML_VK_SYNC_PER_SUBMIT", false) or trace_nan;
     const sync_log = env.getBoolValue("GGML_VK_SYNC_LOG", false);
     const fence_wait_timeout_ns: u64 = env.getU64("GGML_VK_FENCE_WAIT_TIMEOUT_MS", 10_000) * 1_000_000;
     // This backend synchronizes before returning, so the old almost-ready split
@@ -2725,6 +3151,16 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
 
     // Cast opaque pointer to ggml_cgraph
     const cgraph: *ggml_mod.ggml_cgraph = @ptrCast(@alignCast(cgraph_ptr));
+    if (trace_nan and !nan_trace_done) {
+        debugReportNanInputs(cgraph);
+    }
+    if (hasUnresolvedBackendWork(ctx, buffer_context.hasAnyPendingDeviceWork())) {
+        std.log.err(
+            "vk graph: refusing new graph while device work is unresolved (device_idx={})",
+            .{ctx.device_idx},
+        );
+        return BackendError.SyncFailed;
+    }
     const dev = ctx.device orelse return BackendError.NotInitialized;
     const graph_scratch = ctx.graph_scratch orelse return BackendError.NotInitialized;
     const enable_graph_optimize = env.getBoolValue(env.Vars.ENABLE_GRAPH_OPTIMIZE, false) and !dev.disable_graph_optimize;
@@ -2740,42 +3176,40 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
         }
     }
 
-    // Detect whether the graph's tensors are distributed across multiple Vulkan devices.
-    // If so, use a conservative multi-device scheduler that migrates cross-device inputs.
+    // Detect whether the graph needs owner-aware scheduling. This covers tensors on
+    // another device and Vulkan-owned nodes whose GGML buffer marker was lost.
     {
         const n_nodes_probe: usize = @as(usize, @intCast(cgraph.graph.n_nodes));
-        var saw_other_device = false;
+        var needs_owner_scheduling = false;
         var i_probe: usize = 0;
         while (i_probe < n_nodes_probe) : (i_probe += 1) {
             const t = cgraph.graph.nodes[i_probe];
-            if (t.op == .NONE or t.op == .VIEW or t.op == .RESHAPE) continue;
-            if (t.buffer == null) continue;
+            const t_owner = buffer_context.getTensorDeviceIdx(t);
+            if (!shouldScheduleGraphNode(t, t_owner != null)) continue;
 
             // Probe the node tensor itself.
-            if (buffer_context.getTensorDeviceIdx(t)) |dev_idx| {
-                if (dev_idx != ctx.device_idx) {
-                    saw_other_device = true;
-                    break;
-                }
+            if (nodeNeedsOwnerAwareScheduling(t, t_owner, ctx.device_idx)) {
+                needs_owner_scheduling = true;
+                break;
             }
 
             // Probe its inputs, since cross-device graphs often have outputs allocated
             // on the root device but inputs allocated elsewhere.
             for (t.src) |src_opt| {
                 const src_t = src_opt orelse continue;
-                if (src_t.buffer == null) continue;
+                if (hasZeroExtent(src_t)) continue;
                 if (buffer_context.getTensorDeviceIdx(src_t)) |src_dev_idx| {
                     if (src_dev_idx != ctx.device_idx) {
-                        saw_other_device = true;
+                        needs_owner_scheduling = true;
                         break;
                     }
                 }
             }
 
-            if (saw_other_device) break;
+            if (needs_owner_scheduling) break;
         }
 
-        if (saw_other_device) {
+        if (needs_owner_scheduling) {
             // One-time note so users can confirm multi-device scheduling is engaged.
             // Detailed per-device submit/migration counters are available via:
             // `GGML_VK_MULTI_DEVICE_STATS_EVERY_GRAPH=1`.
@@ -2785,7 +3219,7 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
             std.Io.Threaded.mutexUnlock(&multi_device_log_mutex);
             if (should_log) {
                 std.log.warn(
-                    "vk multi-device: graph spans multiple devices (root_device_idx={}); enable GGML_VK_MULTI_DEVICE_STATS_EVERY_GRAPH=1 for per-device stats",
+                    "vk multi-device: graph requires owner-aware scheduling (root_device_idx={}); enable GGML_VK_MULTI_DEVICE_STATS_EVERY_GRAPH=1 for per-device stats",
                     .{ctx.device_idx},
                 );
             }
@@ -2803,12 +3237,12 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
 
     // Ensure the global BufferContext is aligned with the backend's device before
     // any op implementations query `buffer_context.getGlobalContext()`.
-    buffer_context.initGlobalContext(compute_ctx.allocator, dev) catch return BackendError.OutOfMemory;
+    buffer_context.initGlobalContext(compute_ctx.allocator, dev) catch |err| return logAndMapVulkanError("graph.initGlobalContext", ctx.device_idx, err);
     _ = buffer_context.setActiveDevice(ctx.device_idx);
 
     // Flush any deferred zero fills from model load (KV cache/intermediates).
     if (buffer_context.getGlobalContext()) |buf_ctx| {
-        buf_ctx.flushDeferredZeros() catch return BackendError.SyncFailed;
+        buf_ctx.flushDeferredZeros() catch |err| return logAndMapSyncError("graph.flushDeferredZeros", ctx.device_idx, err);
     }
 
     // Reset descriptor allocator usage for this graph.
@@ -2817,7 +3251,26 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
     }
 
     // Begin a new submission for recording.
-    context_mod.ctx_begin(vkctx, dev.device, vkd) catch return BackendError.VulkanError;
+    context_mod.ctx_begin(vkctx, dev.device, vkd) catch |err| return logAndMapVulkanError("graph.ctx_begin", ctx.device_idx, err);
+
+    // A graph-dispatch error must not leave a command buffer recording when the
+    // caller retries with a smaller prefill chunk or a single token. Discard
+    // unsubmitted work, then drain earlier submissions before returning.
+    var graph_completed = false;
+    var sync_failed = false;
+    defer {
+        if (!graph_completed) {
+            context_mod.ctx_end(vkctx, vkd) catch |err| {
+                std.log.err("failed to end Vulkan command buffer after graph error: {}", .{err});
+            };
+            context_mod.discardPending(vkctx);
+            if (!sync_failed) {
+                backendSynchronize(ctx) catch |err| {
+                    std.log.err("failed to synchronize Vulkan work after graph error: {}", .{err});
+                };
+            }
+        }
+    }
 
     // CRITICAL: Insert a memory barrier to ensure all prior transfer queue writes
     // (e.g., token uploads via bufferWrite) are visible to compute shaders.
@@ -2974,6 +3427,7 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
     while (i < n_nodes) : (i += 1) {
         const node_idx = i;
         const node = cgraph.graph.nodes[node_idx];
+        if (isEmptyGraphNode(node)) continue;
 
         const node_mul_mat_bytes = trackedMulMatBytes(node);
         mul_mat_bytes += node_mul_mat_bytes;
@@ -3034,7 +3488,9 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
         const last_fused_node_idx = node_idx + @as(usize, @intCast(@max(compute_ctx.num_additional_fused_ops, 0)));
         const is_end = (last_fused_node_idx + 1 >= n_nodes);
         const almost_ready = enable_almost_ready_split and (n_nodes - node_idx) < n_nodes / 5;
-        const reached_batch = (submitted_nodes >= nodes_per_submit);
+        // Include the node about to be dispatched. Checking only the already
+        // submitted count delays a threshold of 1 until the second node.
+        const reached_batch = batchReachedAfterNextNode(submitted_nodes, nodes_per_submit);
         const reached_mul_mat_budget = mul_mat_bytes_per_submit != 0 and mul_mat_bytes >= mul_mat_bytes_per_submit;
         const submit_due_to_almost_ready = almost_ready and !compute_ctx.almost_ready_fence_pending;
         const should_submit = reached_batch or reached_mul_mat_budget or is_end or submit_due_to_almost_ready;
@@ -3046,7 +3502,7 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
             is_end, // last_node
             almost_ready, should_submit) catch |err| {
             std.debug.print("Graph build failed at node {}: {}\n", .{ i, err });
-            return BackendError.GraphComputeFailed;
+            return mapGraphComputeFailure(err);
         };
         if (ctx.trace_graph_perf) {
             if (build_timer) |t| {
@@ -3089,81 +3545,106 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
         if (sync_per_submit and enqueued) {
             // Debug mode: submit and synchronize immediately after a single node's commands
             // are recorded, so the last printed node identifies the failing dispatch.
-            context_mod.ctx_end(vkctx, vkd) catch return BackendError.VulkanError;
+            context_mod.ctx_end(vkctx, vkd) catch |err| return logAndMapVulkanError("graph.sync_per_submit.ctx_end", ctx.device_idx, err);
             executeStagingInputsWithPerf(ctx, vkctx);
             if (submit_with_fence and ctx.fence != .null_handle) {
                 if (ctx.fence_pending) {
-                    _ = vkd.waitForFences(dev.device, &.{ctx.fence}, vk.Bool32.true, fence_wait_timeout_ns) catch |err| {
-                        if (sync_log) std.debug.print("vk fence wait before reuse: {any}\n", .{err});
-                        return BackendError.SyncFailed;
+                    waitFenceWithTimeout(vkd, dev.device, ctx.fence, fence_wait_timeout_ns, sync_log, "before reuse") catch |err| {
+                        sync_failed = true;
+                        return err;
                     };
                     ctx.fence_pending = false;
                 }
-                vkd.resetFences(dev.device, &.{ctx.fence}) catch return BackendError.VulkanError;
+                if (sync_log) {
+                    std.debug.print("vk reset sync_per_submit ctx.fence=0x{x} pending={} node={d}\n", .{ @backingInt(ctx.fence), ctx.fence_pending, node_idx });
+                }
+                vkd.resetFences(dev.device, &.{ctx.fence}) catch |err| return logAndMapVulkanError("graph.sync_per_submit.resetFences", ctx.device_idx, err);
                 const submit_timer = startPerfTimer(ctx.trace_graph_perf);
-                context_mod.submit(vkctx, ctx.fence, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+                context_mod.submit(vkctx, ctx.fence, vkd, dev.compute_queue.queue) catch |err| {
+                    if (err == error.DeviceLost) ctx.fence_pending = true;
+                    return logAndMapVulkanError("graph.sync_per_submit.submit_fenced", ctx.device_idx, err);
+                };
                 recordGraphSubmit(ctx, .fence, submit_timer);
                 ctx.fence_pending = true;
             } else {
                 const submit_timer = startPerfTimer(ctx.trace_graph_perf);
-                context_mod.submit(vkctx, .null_handle, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+                context_mod.submit(vkctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return logAndMapVulkanError("graph.sync_per_submit.submit_unfenced", ctx.device_idx, err);
                 recordGraphSubmit(ctx, .unfenced, submit_timer);
             }
 
             if (sync_log) {
                 std.debug.print("vk sync_per_submit: waiting after node {d}/{d}...\n", .{ node_idx, n_nodes });
             }
-            try backendSynchronize(ctx);
+            backendSynchronize(ctx) catch |err| {
+                sync_failed = true;
+                return err;
+            };
+
+            if (trace_nan and !nan_trace_done and node_idx < trace_nan_max_node) {
+                if (debugCheckNodeNan(node, node_idx, n_nodes)) {
+                    nan_trace_done = true;
+                    return BackendError.VulkanError;
+                }
+            }
 
             has_work = false;
             submitted_nodes = 0;
 
             if (!is_end) {
-                context_mod.ctx_begin(vkctx, dev.device, vkd) catch return BackendError.VulkanError;
+                context_mod.ctx_begin(vkctx, dev.device, vkd) catch |err| return logAndMapVulkanError("graph.sync_per_submit.ctx_begin", ctx.device_idx, err);
             }
         }
 
         // Submit at boundaries if any work recorded.
         if (!sync_per_submit and should_submit and has_work) {
-            context_mod.ctx_end(vkctx, vkd) catch return BackendError.VulkanError;
+            context_mod.ctx_end(vkctx, vkd) catch |err| return logAndMapVulkanError("graph.batch.ctx_end", ctx.device_idx, err);
             executeStagingInputsWithPerf(ctx, vkctx);
             // Always fence the final graph submit so backendSynchronize can drain
             // all work recorded after any earlier almost-ready split.
             if (is_end and ctx.fence != .null_handle) {
                 if (ctx.fence_pending) {
-                    _ = vkd.waitForFences(dev.device, &.{ctx.fence}, vk.Bool32.true, fence_wait_timeout_ns) catch |err| {
-                        if (sync_log) std.debug.print("vk fence wait before reuse: {any}\n", .{err});
-                        return BackendError.SyncFailed;
+                    waitFenceWithTimeout(vkd, dev.device, ctx.fence, fence_wait_timeout_ns, sync_log, "before reuse") catch |err| {
+                        sync_failed = true;
+                        return err;
                     };
                     ctx.fence_pending = false;
                 }
-                vkd.resetFences(dev.device, &.{ctx.fence}) catch return BackendError.VulkanError;
+                vkd.resetFences(dev.device, &.{ctx.fence}) catch |err| return logAndMapVulkanError("graph.batch.resetFences_end", ctx.device_idx, err);
                 const submit_timer = startPerfTimer(ctx.trace_graph_perf);
-                context_mod.submit(vkctx, ctx.fence, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+                context_mod.submit(vkctx, ctx.fence, vkd, dev.compute_queue.queue) catch |err| {
+                    if (err == error.DeviceLost) ctx.fence_pending = true;
+                    return logAndMapVulkanError("graph.batch.submit_end", ctx.device_idx, err);
+                };
                 recordGraphSubmit(ctx, .fence, submit_timer);
                 ctx.fence_pending = true;
             } else if (submit_due_to_almost_ready and ctx.almost_ready_fence != .null_handle) {
-                vkd.resetFences(dev.device, &.{ctx.almost_ready_fence}) catch return BackendError.VulkanError;
+                vkd.resetFences(dev.device, &.{ctx.almost_ready_fence}) catch |err| return logAndMapVulkanError("graph.batch.resetFences_almost_ready", ctx.device_idx, err);
                 const submit_timer = startPerfTimer(ctx.trace_graph_perf);
-                context_mod.submit(vkctx, ctx.almost_ready_fence, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+                context_mod.submit(vkctx, ctx.almost_ready_fence, vkd, dev.compute_queue.queue) catch |err| {
+                    if (err == error.DeviceLost) compute_ctx.almost_ready_fence_pending = true;
+                    return logAndMapVulkanError("graph.batch.submit_almost_ready", ctx.device_idx, err);
+                };
                 recordGraphSubmit(ctx, .almost_ready, submit_timer);
                 compute_ctx.almost_ready_fence_pending = true;
             } else if (submit_with_fence and ctx.fence != .null_handle) {
                 if (ctx.fence_pending) {
-                    _ = vkd.waitForFences(dev.device, &.{ctx.fence}, vk.Bool32.true, fence_wait_timeout_ns) catch |err| {
-                        if (sync_log) std.debug.print("vk fence wait before reuse: {any}\n", .{err});
-                        return BackendError.SyncFailed;
+                    waitFenceWithTimeout(vkd, dev.device, ctx.fence, fence_wait_timeout_ns, sync_log, "before reuse") catch |err| {
+                        sync_failed = true;
+                        return err;
                     };
                     ctx.fence_pending = false;
                 }
-                vkd.resetFences(dev.device, &.{ctx.fence}) catch return BackendError.VulkanError;
+                vkd.resetFences(dev.device, &.{ctx.fence}) catch |err| return logAndMapVulkanError("graph.batch.resetFences", ctx.device_idx, err);
                 const submit_timer = startPerfTimer(ctx.trace_graph_perf);
-                context_mod.submit(vkctx, ctx.fence, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+                context_mod.submit(vkctx, ctx.fence, vkd, dev.compute_queue.queue) catch |err| {
+                    if (err == error.DeviceLost) ctx.fence_pending = true;
+                    return logAndMapVulkanError("graph.batch.submit_fenced", ctx.device_idx, err);
+                };
                 recordGraphSubmit(ctx, .fence, submit_timer);
                 ctx.fence_pending = true;
             } else {
                 const submit_timer = startPerfTimer(ctx.trace_graph_perf);
-                context_mod.submit(vkctx, .null_handle, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+                context_mod.submit(vkctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return logAndMapVulkanError("graph.batch.submit_unfenced", ctx.device_idx, err);
                 recordGraphSubmit(ctx, .unfenced, submit_timer);
             }
 
@@ -3183,7 +3664,7 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
             submit_count += 1;
 
             if (!is_end) {
-                context_mod.ctx_begin(vkctx, dev.device, vkd) catch return BackendError.VulkanError;
+                context_mod.ctx_begin(vkctx, dev.device, vkd) catch |err| return logAndMapVulkanError("graph.batch.ctx_begin", ctx.device_idx, err);
             }
         }
 
@@ -3195,25 +3676,31 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
 
     // End and submit any remaining recorded work (or a no-op buffer) so we don't leave
     // unsubmitted command buffers in the context.
-    context_mod.ctx_end(vkctx, vkd) catch return BackendError.VulkanError;
+    context_mod.ctx_end(vkctx, vkd) catch |err| return logAndMapVulkanError("graph.final.ctx_end", ctx.device_idx, err);
     if (vkctx.submission_count != 0) {
         executeStagingInputsWithPerf(ctx, vkctx);
         if (ctx.fence != .null_handle) {
             if (ctx.fence_pending) {
-                _ = vkd.waitForFences(dev.device, &.{ctx.fence}, vk.Bool32.true, fence_wait_timeout_ns) catch |err| {
-                    if (sync_log) std.debug.print("vk fence wait before reuse: {any}\n", .{err});
-                    return BackendError.SyncFailed;
+                waitFenceWithTimeout(vkd, dev.device, ctx.fence, fence_wait_timeout_ns, sync_log, "before reuse") catch |err| {
+                    sync_failed = true;
+                    return err;
                 };
                 ctx.fence_pending = false;
             }
-            vkd.resetFences(dev.device, &.{ctx.fence}) catch return BackendError.VulkanError;
+            if (sync_log) {
+                std.debug.print("vk reset post-loop ctx.fence=0x{x} pending={}\n", .{ @backingInt(ctx.fence), ctx.fence_pending });
+            }
+            vkd.resetFences(dev.device, &.{ctx.fence}) catch |err| return logAndMapVulkanError("graph.final.resetFences", ctx.device_idx, err);
             const submit_timer = startPerfTimer(ctx.trace_graph_perf);
-            context_mod.submit(vkctx, ctx.fence, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+            context_mod.submit(vkctx, ctx.fence, vkd, dev.compute_queue.queue) catch |err| {
+                if (err == error.DeviceLost) ctx.fence_pending = true;
+                return logAndMapVulkanError("graph.final.submit_fenced", ctx.device_idx, err);
+            };
             recordGraphSubmit(ctx, .fence, submit_timer);
             ctx.fence_pending = true;
         } else {
             const submit_timer = startPerfTimer(ctx.trace_graph_perf);
-            context_mod.submit(vkctx, .null_handle, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+            context_mod.submit(vkctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return logAndMapVulkanError("graph.final.submit_unfenced", ctx.device_idx, err);
             recordGraphSubmit(ctx, .unfenced, submit_timer);
         }
     }
@@ -3221,7 +3708,11 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
     // This backend still presents synchronous graph-compute semantics to callers:
     // device caps report async_ops=false, the wrapper synchronize path is a stub,
     // and deferred scratch-buffer destruction relies on backendSynchronize.
-    try backendSynchronize(ctx);
+    backendSynchronize(ctx) catch |err| {
+        sync_failed = true;
+        return err;
+    };
+    graph_completed = true;
     ctx.last_total_mul_mat_bytes = total_mul_mat_bytes;
     if (total_timer) |t| {
         logGraphTraceSummary(ctx, t.read(), n_nodes, false, total_mul_mat_bytes, build_ops, compute_ctx.build_phase_stats);
@@ -3243,8 +3734,8 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
             for (0..n_nodes) |node_idx| {
                 const t = cgraph.graph.nodes[node_idx];
 
-                // Skip VIEW/RESHAPE ops
-                if (t.op == .VIEW or t.op == .RESHAPE or t.op == .NONE) continue;
+                // Skip empty tensors and structural view ops.
+                if (isEmptyGraphNode(t)) continue;
 
                 const should_trace = switch (t.op) {
                     .GET_ROWS => node_idx < 5, // First GET_ROWS only
@@ -3313,9 +3804,18 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
     // Track contexts we created so we can free them.
     var owned = std.ArrayList(*VkBackendContext).empty;
+    var keep_backend_alive: [instance.GGML_VK_MAX_DEVICES]bool = @splat(false);
     defer {
         for (owned.items) |bctx| {
-            // Free any auxiliary device contexts created for this multi-device run.
+            if (bctx.device_idx < keep_backend_alive.len and keep_backend_alive[bctx.device_idx]) {
+                // A failed fence drain means this context may still own in-flight
+                // command buffers. backendVkFree retries a device-wide drain and
+                // preserves the context if the device remains unresolved.
+                std.log.err(
+                    "vk multi-device: retaining device {} backend context because its queue is still pending",
+                    .{bctx.device_idx},
+                );
+            }
             backendVkFree(sched_alloc, bctx);
         }
     }
@@ -3347,9 +3847,17 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         }
     }.call;
 
+    const Tensor = @import("../../ggml.zig").ggml_tensor_struct;
+    const SubmittedNodeRange = struct {
+        first: usize,
+        last: usize,
+    };
+
     const DeviceExecState = struct {
         fence: vk.Fence,
         fence_pending: bool = false,
+        pending_node_range: ?SubmittedNodeRange = null,
+        pending_last_tensor: ?*Tensor = null,
     };
 
     var exec_state = std.AutoHashMap(usize, DeviceExecState).init(arena_alloc);
@@ -3357,7 +3865,14 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         var it = exec_state.iterator();
         while (it.next()) |entry| {
             const dev_idx = entry.key_ptr.*;
-            const fence = entry.value_ptr.fence;
+            const state = entry.value_ptr;
+            if (state.fence_pending) {
+                // An error-path wait may have failed (for example, device lost).
+                // Keep the fence alive rather than destroy it while work is pending.
+                std.log.err("vk multi-device: retaining pending device {} fence during teardown", .{dev_idx});
+                continue;
+            }
+            const fence = state.fence;
             if (fence == .null_handle) continue;
             const dev_ctx = per_device.get(dev_idx) orelse continue;
             const dev = dev_ctx.device orelse continue;
@@ -3367,7 +3882,6 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             }
         }
     }
-
     const ensureDeviceFence = struct {
         fn call(states: *std.AutoHashMap(usize, DeviceExecState), backend_ctx: *VkBackendContext) BackendError!*DeviceExecState {
             const dev = backend_ctx.device orelse return BackendError.NotInitialized;
@@ -3375,7 +3889,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
             const gop = states.getOrPut(backend_ctx.device_idx) catch return BackendError.OutOfMemory;
             if (!gop.found_existing) {
-                const fence = vkd.createFence(dev.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch return BackendError.VulkanError;
+                const fence = vkd.createFence(dev.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch |err| return logAndMapVulkanError("multi_device.createFence", backend_ctx.device_idx, err);
                 gop.value_ptr.* = .{ .fence = fence, .fence_pending = false };
             }
             return gop.value_ptr;
@@ -3383,31 +3897,80 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
     }.call;
 
     const waitFenceIfPending = struct {
+        fn logFailure(
+            state: *const DeviceExecState,
+            backend_ctx: *VkBackendContext,
+            timeout_ns: u64,
+            err: anyerror,
+        ) void {
+            if (state.pending_node_range) |node_range| {
+                std.log.err(
+                    "vk multi-device: fence wait failed (device_idx={} nodes=[{}..{}] timeout_ns={}): {}",
+                    .{ backend_ctx.device_idx, node_range.first, node_range.last, timeout_ns, err },
+                );
+                if (state.pending_last_tensor) |last| {
+                    const name_len = std.mem.indexOfScalar(u8, last.name[0..], 0) orelse last.name.len;
+                    std.log.err(
+                        "vk multi-device: failed submission ended at node={} op={s} tensor='{s}' type={s} dims={any}",
+                        .{ node_range.last, @tagName(last.op), last.name[0..name_len], @tagName(last.type_), last.dims },
+                    );
+                    for (last.src, 0..) |src_opt, src_idx| {
+                        const src = src_opt orelse continue;
+                        const src_name_len = std.mem.indexOfScalar(u8, src.name[0..], 0) orelse src.name.len;
+                        std.log.err(
+                            "vk multi-device: failed submission source={} tensor='{s}' type={s} dims={any} strides={any} view_offs={}",
+                            .{ src_idx, src.name[0..src_name_len], @tagName(src.type_), src.dims, src.strides, src.view_offs },
+                        );
+                    }
+                }
+            } else {
+                std.log.err(
+                    "vk multi-device: fence wait failed (device_idx={} nodes=unknown timeout_ns={}): {}",
+                    .{ backend_ctx.device_idx, timeout_ns, err },
+                );
+            }
+        }
+
         fn call(state: *DeviceExecState, backend_ctx: *VkBackendContext, timeout_ns: u64) BackendError!void {
             if (!state.fence_pending) return;
             const dev = backend_ctx.device orelse return BackendError.NotInitialized;
             const vkd = dev.vkd orelse return BackendError.NotInitialized;
-            _ = vkd.waitForFences(dev.device, &.{state.fence}, vk.Bool32.true, timeout_ns) catch |err| {
+            const result = vkd.waitForFences(dev.device, &.{state.fence}, vk.Bool32.true, timeout_ns) catch |err| {
                 if (err == error.Timeout) {
-                    std.log.err(
-                        "vk multi-device: fence wait timeout (device_idx={} timeout_ns={})",
-                        .{ backend_ctx.device_idx, timeout_ns },
-                    );
+                    logFailure(state, backend_ctx, timeout_ns, err);
                     return BackendError.SyncFailed;
                 }
-                std.log.err(
-                    "vk multi-device: fence wait failed (device_idx={} timeout_ns={}): {}",
-                    .{ backend_ctx.device_idx, timeout_ns, err },
-                );
+                logFailure(state, backend_ctx, timeout_ns, err);
+                if (err == error.DeviceLost) {
+                    // Vulkan treats VK_ERROR_DEVICE_LOST as successful for the
+                    // purpose of deciding whether submitted work still uses its
+                    // command buffers and resources. Keep the graph failure fatal,
+                    // but allow normal teardown instead of retaining dead handles.
+                    state.fence_pending = false;
+                    state.pending_node_range = null;
+                    state.pending_last_tensor = null;
+                }
                 return BackendError.VulkanError;
             };
+            if (result == .timeout) {
+                logFailure(state, backend_ctx, timeout_ns, error.Timeout);
+                return BackendError.SyncFailed;
+            }
             state.fence_pending = false;
+            state.pending_node_range = null;
+            state.pending_last_tensor = null;
             buffer_context.flushDeferredDestroys(dev.idx);
         }
     }.call;
 
     const submitWithFence = struct {
-        fn call(state: *DeviceExecState, backend_ctx: *VkBackendContext, timeout_ns: u64) BackendError!void {
+        fn call(
+            state: *DeviceExecState,
+            backend_ctx: *VkBackendContext,
+            timeout_ns: u64,
+            node_range: SubmittedNodeRange,
+            last_tensor: *Tensor,
+        ) BackendError!void {
             const dev = backend_ctx.device orelse return BackendError.NotInitialized;
             const vkd = dev.vkd orelse return BackendError.NotInitialized;
             const compute_ctx = backend_ctx.compute_ctx orelse return BackendError.NotInitialized;
@@ -3415,10 +3978,15 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
             // Reuse the fence only after prior submission completes.
             try waitFenceIfPending(state, backend_ctx, timeout_ns);
-            vkd.resetFences(dev.device, &.{state.fence}) catch return BackendError.VulkanError;
+            vkd.resetFences(dev.device, &.{state.fence}) catch |err| return logAndMapVulkanError("multi_device.resetFences", backend_ctx.device_idx, err);
 
             context_mod.execute_staging_inputs(vkctx);
-            context_mod.submit(vkctx, state.fence, vkd, dev.compute_queue.queue) catch return BackendError.VulkanError;
+            state.pending_node_range = node_range;
+            state.pending_last_tensor = last_tensor;
+            context_mod.submit(vkctx, state.fence, vkd, dev.compute_queue.queue) catch |err| {
+                if (err == error.DeviceLost) state.fence_pending = true;
+                return logAndMapVulkanError("multi_device.submit", backend_ctx.device_idx, err);
+            };
             state.fence_pending = true;
 
             // Best-effort stats for multi-device scheduling.
@@ -3429,9 +3997,134 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
     var current_device: ?usize = null;
     var current_backend: ?*VkBackendContext = null;
     var submitted_nodes: usize = 0;
+    var pending_node_first: ?usize = null;
+    var pending_node_last: ?usize = null;
     var has_work: bool = false;
+    var graph_completed = false;
+    defer {
+        if (!graph_completed) {
+            // The active segment may contain commands recorded after its last
+            // submission. End and discard those commands before the caller retries
+            // the graph with a smaller prefill batch.
+            if (current_backend) |active_backend| {
+                if (active_backend.device) |active_dev| {
+                    if (active_dev.vkd) |active_vkd| {
+                        if (active_backend.compute_ctx) |active_compute| {
+                            if (active_compute.compute_ctx) |active_vkctx| {
+                                context_mod.ctx_end(active_vkctx, active_vkd) catch |err| {
+                                    std.log.err("vk multi-device: failed to end command buffer after graph error: {}", .{err});
+                                };
+                                context_mod.discardPending(active_vkctx);
+                            }
+                            active_compute.num_additional_fused_ops = 0;
+                            active_compute.fused_ops_write_mask = 0;
+                        }
+                    }
+                }
+            }
 
-    // Node batching for submission (vendor uses 100 nodes or based on matmul bytes).
+            var state_it = exec_state.iterator();
+            while (state_it.next()) |entry| {
+                if (!entry.value_ptr.fence_pending) continue;
+                const dev_idx = entry.key_ptr.*;
+                const dev_backend = per_device.get(dev_idx) orelse {
+                    buffer_context.markDeviceWorkPending(dev_idx);
+                    if (dev_idx < keep_backend_alive.len) keep_backend_alive[dev_idx] = true;
+                    std.log.err(
+                        "vk multi-device: cannot drain device {} after graph error; retaining pending resources",
+                        .{dev_idx},
+                    );
+                    continue;
+                };
+                // A user-configured finite execution timeout is useful for surfacing
+                // slow graphs, but it cannot justify freeing resources still in use.
+                // Drain without a timeout before returning; a lost Vulkan device is
+                // required to make this wait return in finite time as well.
+                waitFenceIfPending(entry.value_ptr, dev_backend, std.math.maxInt(u64)) catch |err| {
+                    // DeviceLost clears fence_pending in waitFenceIfPending because
+                    // Vulkan permits destruction of resources after the device is
+                    // lost. For other wait errors, try a device-wide drain before
+                    // retaining the backend context and its in-flight resources.
+                    if (!entry.value_ptr.fence_pending) continue;
+
+                    const dev = dev_backend.device orelse {
+                        buffer_context.markDeviceWorkPending(dev_idx);
+                        if (dev_idx < keep_backend_alive.len) keep_backend_alive[dev_idx] = true;
+                        std.log.err(
+                            "vk multi-device: cannot drain device {} after fence wait error={}; retaining pending resources",
+                            .{ dev_idx, err },
+                        );
+                        continue;
+                    };
+                    const vkd = dev.vkd orelse {
+                        buffer_context.markDeviceWorkPending(dev_idx);
+                        if (dev_idx < keep_backend_alive.len) keep_backend_alive[dev_idx] = true;
+                        std.log.err(
+                            "vk multi-device: cannot drain device {} after fence wait error={}; retaining pending resources",
+                            .{ dev_idx, err },
+                        );
+                        continue;
+                    };
+
+                    const pending_gen = buffer_context.pendingDeviceWorkGen(dev_idx);
+                    queue_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |idle_err| {
+                        if (idle_err == error.DeviceLost) {
+                            // A lost device makes pending resources safe to release.
+                            entry.value_ptr.fence_pending = false;
+                            entry.value_ptr.pending_node_range = null;
+                            entry.value_ptr.pending_last_tensor = null;
+                            _ = buffer_context.clearDeviceWorkPendingIfUnchanged(dev_idx, pending_gen);
+                            continue;
+                        }
+                        buffer_context.markDeviceWorkPending(dev_idx);
+                        if (dev_idx < keep_backend_alive.len) keep_backend_alive[dev_idx] = true;
+                        std.log.err(
+                            "vk multi-device: failed to drain device {} after fence wait error={} and device-idle error={}; retaining pending resources",
+                            .{ dev_idx, err, idle_err },
+                        );
+                        continue;
+                    };
+
+                    entry.value_ptr.fence_pending = false;
+                    entry.value_ptr.pending_node_range = null;
+                    entry.value_ptr.pending_last_tensor = null;
+                    if (buffer_context.clearDeviceWorkPendingIfUnchanged(dev_idx, pending_gen)) {
+                        buffer_context.flushDeferredDestroys(dev_idx);
+                    }
+                    std.log.warn(
+                        "vk multi-device: drained device {} after fence wait error={}",
+                        .{ dev_idx, err },
+                    );
+                };
+            }
+
+            // A fence left pending after both the fence wait and device-wide
+            // drain failed must outlive this graph's temporary exec_state map.
+            // Transfer it to the retained backend context so its eventual
+            // backend free can destroy it after a successful shutdown drain.
+            var pending_it = exec_state.iterator();
+            while (pending_it.next()) |entry| {
+                const state = entry.value_ptr;
+                if (!state.fence_pending) continue;
+                const dev_backend = per_device.get(entry.key_ptr.*) orelse continue;
+                if (dev_backend.pending_exec_fence != .null_handle) {
+                    std.log.err(
+                        "vk multi-device: device {} already retains a pending graph fence; keeping the additional fence alive",
+                        .{entry.key_ptr.*},
+                    );
+                    continue;
+                }
+                dev_backend.pending_exec_fence = state.fence;
+                state.fence = .null_handle;
+                state.fence_pending = false;
+            }
+
+            _ = buffer_context.setActiveDevice(root_ctx.device_idx);
+        }
+    }
+
+    // Node batching for submission. Smaller batches keep large MoE prefill command
+    // buffers bounded; callers can still override the threshold for profiling.
     //
     // In multi-device mode we currently reuse a single fence per device, so each submit
     // induces a fence wait before the next submit on that device. A small submit batch
@@ -3440,18 +4133,16 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
     //
     // Default behavior:
     // - If `GGML_VK_NODES_PER_SUBMIT` is set: honor it.
-    // - Otherwise: use a large batch so typical graphs submit once per device segment.
-    const nodes_per_submit: usize = blk: {
-        if (env.getString("GGML_VK_NODES_PER_SUBMIT") != null) {
-            break :blk @max(@as(usize, 1), env.getUsizeValue("GGML_VK_NODES_PER_SUBMIT", 100));
-        }
-        break :blk 4096;
-    };
+    // - Otherwise: use 1024 for very large graphs, 4096 for smaller graphs.
+    const configured_nodes_per_submit: ?usize = if (env.getString("GGML_VK_NODES_PER_SUBMIT") != null)
+        env.getUsizeValue("GGML_VK_NODES_PER_SUBMIT", 100)
+    else
+        null;
+    const nodes_per_submit = multiDeviceNodesPerSubmit(n_nodes, configured_nodes_per_submit);
     const log_device_switch = env.getString("GGML_VK_LOG_DEVICE_SWITCH") != null;
     var segment_count: u64 = 0;
     var switch_count: u64 = 0;
 
-    const Tensor = @import("../../ggml.zig").ggml_tensor_struct;
     // We have fused multi-add variants for 2..8 chained ADD nodes.
     // `ctx.num_additional_fused_ops` stores the number of extra ADD nodes after the first,
     // so the maximum supported value here is 7 (8 ADD nodes total).
@@ -3615,8 +4306,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
     var i: usize = 0;
     while (i < n_nodes) : (i += 1) {
         const t = cgraph.graph.nodes[i];
-        if (t.op == .NONE or t.op == .VIEW or t.op == .RESHAPE) continue;
-        if (t.buffer == null) continue;
+        if (!shouldScheduleGraphNode(t, buffer_context.getTensorDeviceIdx(t) != null)) continue;
 
         // Device choice for the node's execution.
         //
@@ -3641,7 +4331,6 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
                 for (node.src) |src_opt| {
                     const src_t = src_opt orelse continue;
-                    if (src_t.buffer == null) continue;
                     const src_dev_idx = buffer_context.getTensorDeviceIdx(src_t) orelse continue;
 
                     const bytes: u64 = @as(u64, @intCast(src_t.nbytes()));
@@ -3678,7 +4367,6 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                         // 1) Prefer weights (best proxy for the layer boundary and placement).
                         for (n.src) |src_opt| {
                             const src_t = src_opt orelse continue;
-                            if (src_t.buffer == null) continue;
                             const src_name = tensorNameSlice(src_t);
                             if (!std.mem.endsWith(u8, src_name, ".weight")) continue;
                             if (buffer_context.predictDeviceForTensorByName(inner_alloc, src_t)) |idx| return idx;
@@ -3690,7 +4378,6 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                         // 3) Finally, try any source name.
                         for (n.src) |src_opt| {
                             const src_t = src_opt orelse continue;
-                            if (src_t.buffer == null) continue;
                             if (buffer_context.predictDeviceForTensorByName(inner_alloc, src_t)) |idx| return idx;
                         }
 
@@ -3715,7 +4402,6 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                     if (buffer_context.getTensorDeviceIdx(@constCast(node))) |idx| return idx;
                     for (node.src) |src_opt| {
                         const src_t = src_opt orelse continue;
-                        if (src_t.buffer == null) continue;
                         if (buffer_context.getTensorDeviceIdx(src_t)) |src_idx| return src_idx;
                     }
                 }
@@ -3756,10 +4442,14 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                     const prev_compute = prev_backend.compute_ctx orelse return BackendError.NotInitialized;
                     const prev_vkctx = prev_compute.compute_ctx orelse return BackendError.NotInitialized;
 
-                    context_mod.ctx_end(prev_vkctx, prev_vkd) catch return BackendError.VulkanError;
+                    context_mod.ctx_end(prev_vkctx, prev_vkd) catch |err| return logAndMapVulkanError("multi_device.switch.ctx_end", prev_backend.device_idx, err);
                     if (prev_vkctx.submission_count != 0) {
                         const prev_state = try ensureDeviceFence(&exec_state, prev_backend);
-                        try submitWithFence(prev_state, prev_backend, fence_wait_timeout_ns);
+                        const node_range = SubmittedNodeRange{
+                            .first = pending_node_first orelse i,
+                            .last = pending_node_last orelse i,
+                        };
+                        try submitWithFence(prev_state, prev_backend, fence_wait_timeout_ns, node_range, cgraph.graph.nodes[node_range.last]);
                     }
                 }
             }
@@ -3768,12 +4458,14 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             current_backend = backend_ctx;
             has_work = false;
             submitted_nodes = 0;
+            pending_node_first = null;
+            pending_node_last = null;
 
             // Ensure the global BufferContext exists for this device before selecting it
             // as active. Registry init seeds device 0; multi-device scheduling can
             // create additional device backends lazily.
             const init_dev = backend_ctx.device orelse return BackendError.NotInitialized;
-            buffer_context.initGlobalContext(sched_alloc, init_dev) catch return BackendError.OutOfMemory;
+            buffer_context.initGlobalContext(sched_alloc, init_dev) catch |err| return logAndMapVulkanError("multi_device.initGlobalContext", node_device_idx, err);
 
             if (!buffer_context.setActiveDevice(node_device_idx)) {
                 return BackendError.DeviceNotFound;
@@ -3781,7 +4473,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
             // Flush any deferred zero fills queued on this device during model load.
             if (buffer_context.getGlobalContext()) |buf_ctx| {
-                buf_ctx.flushDeferredZeros() catch return BackendError.SyncFailed;
+                buf_ctx.flushDeferredZeros() catch |err| return logAndMapSyncError("multi_device.flushDeferredZeros", node_device_idx, err);
             }
 
             const dev = backend_ctx.device orelse return BackendError.NotInitialized;
@@ -3789,11 +4481,19 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             const compute_ctx = backend_ctx.compute_ctx orelse return BackendError.NotInitialized;
             const vkctx = compute_ctx.compute_ctx orelse return BackendError.NotInitialized;
 
+            // A previous segment on this device may still be using descriptor sets
+            // from this allocator. The allocator reset only rewinds its host-side
+            // cursor, so updating those sets before the segment's fence signals
+            // violates Vulkan's descriptor-set in-use rules.
+            if (exec_state.getPtr(node_device_idx)) |state| {
+                try waitFenceIfPending(state, backend_ctx, fence_wait_timeout_ns);
+            }
+
             if (dev.descriptor_pool_initialized) {
                 dev.descriptor_pool.reset();
             }
 
-            context_mod.ctx_begin(vkctx, dev.device, vkd) catch return BackendError.VulkanError;
+            context_mod.ctx_begin(vkctx, dev.device, vkd) catch |err| return logAndMapVulkanError("multi_device.switch.ctx_begin", node_device_idx, err);
             compute_ctx.reset(n_nodes) catch return BackendError.OutOfMemory;
         }
 
@@ -3819,13 +4519,33 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         // Ensure destination buffers exist on the active device for this fused group.
         // Without this, `getBufferInfo()` can return `.null_handle` and the graph
         // builder/dispatch path can fail with InvalidTensor.
-        buffer_context.ensureTensorAllocatedOnDevice(compute_ctx.allocator, t, current_device.?) catch return BackendError.GraphComputeFailed;
+        buffer_context.ensureTensorAllocatedOnDevice(compute_ctx.allocator, t, current_device.?) catch |err| {
+            const name_len = std.mem.indexOfScalar(u8, t.name[0..], 0) orelse t.name.len;
+            const src0 = t.src[0];
+            const src0_type = if (src0) |src| @tagName(src.type_) else "none";
+            const src0_dims = if (src0) |src| src.dims else .{ 0, 0, 0, 0 };
+            std.log.err(
+                "vk multi-device: output preparation failed node={} device={} op={s} tensor='{s}' type={s} dims={any} bytes={} src0_type={s} src0_dims={any} error={s}",
+                .{ i, current_device.?, @tagName(t.op), t.name[0..name_len], @tagName(t.type_), t.dims, t.nbytes(), src0_type, src0_dims, @errorName(err) },
+            );
+            return mapMultiDeviceFailure(err);
+        };
         if (fused_extra > 0) {
             var extra_idx: usize = 0;
             while (extra_idx < fused_extra and (i + 1 + extra_idx) < n_nodes) : (extra_idx += 1) {
                 const extra_t = cgraph.graph.nodes[i + 1 + extra_idx];
-                if (extra_t.buffer == null) continue;
-                buffer_context.ensureTensorAllocatedOnDevice(compute_ctx.allocator, extra_t, current_device.?) catch return BackendError.GraphComputeFailed;
+                if (hasZeroExtent(extra_t)) continue;
+                buffer_context.ensureTensorAllocatedOnDevice(compute_ctx.allocator, extra_t, current_device.?) catch |err| {
+                    const name_len = std.mem.indexOfScalar(u8, extra_t.name[0..], 0) orelse extra_t.name.len;
+                    const src0 = extra_t.src[0];
+                    const src0_type = if (src0) |src| @tagName(src.type_) else "none";
+                    const src0_dims = if (src0) |src| src.dims else .{ 0, 0, 0, 0 };
+                    std.log.err(
+                        "vk multi-device: fused output preparation failed node={} device={} op={s} tensor='{s}' type={s} dims={any} bytes={} src0_type={s} src0_dims={any} error={s}",
+                        .{ i + 1 + extra_idx, current_device.?, @tagName(extra_t.op), extra_t.name[0..name_len], @tagName(extra_t.type_), extra_t.dims, extra_t.nbytes(), src0_type, src0_dims, @errorName(err) },
+                    );
+                    return mapMultiDeviceFailure(err);
+                };
             }
         }
 
@@ -3838,19 +4558,23 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         var fuse_node_idx: usize = 0;
         while (fuse_node_idx <= fused_extra and (i + fuse_node_idx) < n_nodes) : (fuse_node_idx += 1) {
             const node_t = cgraph.graph.nodes[i + fuse_node_idx];
-            if (node_t.buffer == null) continue;
+            if (!shouldScheduleGraphNode(node_t, buffer_context.getTensorDeviceIdx(node_t) != null)) continue;
 
             for (node_t.src) |src_opt| {
                 const src_t = src_opt orelse continue;
-                // Some graph inputs are still CPU-backed (`buffer == null`) but have a
-                // host pointer (`data != null`) and must be uploaded before use.
-                if (src_t.buffer == null and src_t.data == null) continue;
+                if (hasZeroExtent(src_t)) continue;
+                const src_dev_idx = buffer_context.getTensorDeviceIdx(src_t);
+                // Structural views are not dispatched as graph nodes, but their
+                // backing allocation still must be present on the active device.
+                // Also include device-only temporaries with no GGML buffer marker
+                // or host pointer when BufferContext already owns their allocation.
+                if (!shouldPrepareGraphInput(src_t, src_dev_idx != null)) continue;
 
-                if (buffer_context.getTensorDeviceIdx(src_t)) |src_dev_idx| {
-                    if (src_dev_idx != current_device.?) {
+                if (src_dev_idx) |src_dev| {
+                    if (src_dev != current_device.?) {
                         // If we're about to read data produced on another device, ensure its
                         // most recent submission has completed before host-staged migration.
-                        if (per_device.get(src_dev_idx)) |producer_backend| {
+                        if (per_device.get(src_dev)) |producer_backend| {
                             const producer_state = try ensureDeviceFence(&exec_state, producer_backend);
                             try waitFenceIfPending(producer_state, producer_backend, fence_wait_timeout_ns);
                         }
@@ -3870,7 +4594,30 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
         // Batch host->device uploads for this fused group (weights, small constants).
         // Tensors without host pointers are migrated individually (device->host->device).
-        buffer_context.ensureTensorsOnDeviceBatch(compute_ctx.allocator, to_ensure.items, current_device.?) catch return BackendError.GraphComputeFailed;
+        buffer_context.ensureTensorsOnDeviceBatch(compute_ctx.allocator, to_ensure.items, current_device.?) catch |err| {
+            if (exec_state.get(current_device.?)) |state| {
+                if (state.fence_pending) {
+                    if (state.pending_node_range) |pending_range| {
+                        std.log.err(
+                            "vk multi-device: input transfer failed while prior submission is pending device={} nodes=[{}..{}]",
+                            .{ current_device.?, pending_range.first, pending_range.last },
+                        );
+                    }
+                }
+            }
+            std.log.err(
+                "vk multi-device: input preparation failed at node={} device={} op={s} inputs={} error={s}",
+                .{ i, current_device.?, @tagName(t.op), to_ensure.items.len, @errorName(err) },
+            );
+            for (to_ensure.items, 0..) |input, input_idx| {
+                const input_name_len = std.mem.indexOfScalar(u8, input.name[0..], 0) orelse input.name.len;
+                std.log.err(
+                    "vk multi-device: failed input {} tensor='{s}' type={s} dims={any} bytes={} owner={any} buffer_marker={} host_ptr={}",
+                    .{ input_idx, input.name[0..input_name_len], @tagName(input.type_), input.dims, input.nbytes(), buffer_context.getTensorDeviceIdx(input), input.buffer != null, input.data != null },
+                );
+            }
+            return mapMultiDeviceFailure(err);
+        };
 
         // CRITICAL: Insert a memory barrier after tensor uploads to ensure all transfer
         // queue writes are visible to compute shaders. This is needed because
@@ -3893,7 +4640,10 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         }
 
         const is_end = (i + 1 >= n_nodes);
-        const reached_batch = (submitted_nodes >= nodes_per_submit);
+        // This node is about to be appended to the current submission. Include it
+        // in the threshold so GGML_VK_NODES_PER_SUBMIT=1 submits each dispatched
+        // node by itself instead of batching the current node with the previous one.
+        const reached_batch = batchReachedAfterNextNode(submitted_nodes, nodes_per_submit);
 
         const enqueued = graph.buildGraph(
             compute_ctx,
@@ -3905,8 +4655,12 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             false,
             reached_batch or is_end,
         ) catch |err| {
-            std.debug.print("Multi-device graph build failed at node {}: {}\n", .{ i, err });
-            return BackendError.GraphComputeFailed;
+            const name_len = std.mem.indexOfScalar(u8, t.name[0..], 0) orelse t.name.len;
+            std.log.err(
+                "vk multi-device: dispatch failed node={} device={} op={s} tensor='{s}' type={s} dims={any} error={s}",
+                .{ i, current_device.?, @tagName(t.op), t.name[0..name_len], @tagName(t.type_), t.dims, @errorName(err) },
+            );
+            return mapGraphComputeFailure(err);
         };
 
         if (enqueued) {
@@ -3922,24 +4676,38 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                 if ((write_mask & 1) != 0) {
                     const out_idx = i + write_rel_idx;
                     const out_t = if (out_idx < n_nodes) cgraph.graph.nodes[out_idx] else t;
-                    buffer_context.setTensorOwner(out_t, current_device.?);
+                    buffer_context.setTensorOwner(out_t, current_device.?) catch |err| {
+                        std.log.err(
+                            "vk multi-device: failed to record tensor owner node={} device={} error={s}",
+                            .{ out_idx, current_device.?, @errorName(err) },
+                        );
+                        return mapMultiDeviceFailure(err);
+                    };
                 }
                 write_mask >>= 1;
             }
             submitted_nodes += 1;
             has_work = true;
+            if (pending_node_first == null) pending_node_first = i;
+            pending_node_last = i + fused_extra;
         }
 
         if ((reached_batch or is_end) and has_work) {
-            context_mod.ctx_end(vkctx, vkd) catch return BackendError.VulkanError;
+            context_mod.ctx_end(vkctx, vkd) catch |err| return logAndMapVulkanError("multi_device.batch.ctx_end", active_backend.device_idx, err);
             const st = try ensureDeviceFence(&exec_state, active_backend);
-            try submitWithFence(st, active_backend, fence_wait_timeout_ns);
+            const node_range = SubmittedNodeRange{
+                .first = pending_node_first orelse i,
+                .last = pending_node_last orelse i,
+            };
+            try submitWithFence(st, active_backend, fence_wait_timeout_ns, node_range, cgraph.graph.nodes[node_range.last]);
 
             has_work = false;
             submitted_nodes = 0;
+            pending_node_first = null;
+            pending_node_last = null;
 
             if (!is_end) {
-                context_mod.ctx_begin(vkctx, dev.device, vkd) catch return BackendError.VulkanError;
+                context_mod.ctx_begin(vkctx, dev.device, vkd) catch |err| return logAndMapVulkanError("multi_device.batch.ctx_begin", active_backend.device_idx, err);
             }
         }
 
@@ -3969,7 +4737,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             const bctx = entry.value_ptr.*;
             const dev = bctx.device orelse continue;
             const vkd = dev.vkd orelse continue;
-            context_mod.queue_command_pools_cleanup(dev, vkd) catch return BackendError.SyncFailed;
+            context_mod.queue_command_pools_cleanup(dev, vkd) catch |err| return logAndMapSyncError("multi_device.pool_cleanup", bctx.device_idx, err);
         }
     }
 
@@ -3985,14 +4753,17 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
     // Restore the root device as active to keep legacy callers stable.
     _ = buffer_context.setActiveDevice(root_ctx.device_idx);
+    graph_completed = true;
 }
 
 /// Synchronize backend - wait for all pending operations
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_synchronize` (line 13461)
 pub fn backendSynchronize(ctx: *VkBackendContext) BackendError!void {
     const dev = ctx.device orelse return BackendError.NotInitialized;
 
     const vkd = dev.vkd orelse return BackendError.NotInitialized;
+
+    var synchronize_completed = false;
+    defer if (!synchronize_completed) buffer_context.markDeviceWorkPending(ctx.device_idx);
 
     const sync_timer = startPerfTimer(ctx.trace_graph_perf);
     defer if (ctx.trace_graph_perf) {
@@ -4015,13 +4786,20 @@ pub fn backendSynchronize(ctx: *VkBackendContext) BackendError!void {
             if (sync_log) {
                 std.debug.print("vk waitForFences(almost_ready): begin\n", .{});
             }
-            _ = vkd.waitForFences(dev.device, &.{ctx.almost_ready_fence}, vk.Bool32.true, std.math.maxInt(u64)) catch |err| {
+            const almost_ready_result = vkd.waitForFences(dev.device, &.{ctx.almost_ready_fence}, vk.Bool32.true, std.math.maxInt(u64)) catch |err| {
+                if (err == error.DeviceLost) compute_ctx.almost_ready_fence_pending = false;
                 if (sync_log) {
                     std.debug.print("vk waitForFences(almost_ready): failed {any}\n", .{err});
                 }
                 return BackendError.SyncFailed;
             };
-            vkd.resetFences(dev.device, &.{ctx.almost_ready_fence}) catch return BackendError.VulkanError;
+            if (almost_ready_result == .timeout) {
+                if (sync_log) {
+                    std.debug.print("vk waitForFences(almost_ready): timed out\n", .{});
+                }
+                return BackendError.SyncFailed;
+            }
+            vkd.resetFences(dev.device, &.{ctx.almost_ready_fence}) catch |err| return logAndMapVulkanError("sync.resetFences_almost_ready", ctx.device_idx, err);
             compute_ctx.almost_ready_fence_pending = false;
             waited_almost_ready_fence = true;
             if (ctx.trace_graph_perf) {
@@ -4043,12 +4821,15 @@ pub fn backendSynchronize(ctx: *VkBackendContext) BackendError!void {
         if (sync_log) {
             std.debug.print("vk waitForFences: begin timeout_ms={d}\n", .{fence_wait_timeout_ns / 1_000_000});
         }
-        _ = vkd.waitForFences(dev.device, &.{ctx.fence}, vk.Bool32.true, fence_wait_timeout_ns) catch |err| {
-            if (sync_log) {
-                std.debug.print("vk waitForFences: failed {any}\n", .{err});
-            }
+        const wait_result = vkd.waitForFences(dev.device, &.{ctx.fence}, vk.Bool32.true, fence_wait_timeout_ns) catch |err| {
+            if (err == error.DeviceLost) ctx.fence_pending = false;
+            std.log.err("vk waitForFences failed: {any}", .{err});
             return BackendError.SyncFailed;
         };
+        if (wait_result == .timeout) {
+            std.log.err("vk waitForFences timed out after {d} ms", .{fence_wait_timeout_ns / 1_000_000});
+            return BackendError.SyncFailed;
+        }
         ctx.fence_pending = false;
         waited_main_fence = true;
         if (ctx.trace_graph_perf) {
@@ -4072,6 +4853,7 @@ pub fn backendSynchronize(ctx: *VkBackendContext) BackendError!void {
             }
         }
         try finishSynchronizeCleanup(ctx, dev, vkd);
+        synchronize_completed = true;
         return;
     }
 
@@ -4088,7 +4870,7 @@ pub fn backendSynchronize(ctx: *VkBackendContext) BackendError!void {
         if (sync_log) {
             std.debug.print("vk queueWaitIdle(compute): begin\n", .{});
         }
-        vkd.queueWaitIdle(dev.compute_queue.queue) catch return BackendError.SyncFailed;
+        queue_mod.waitIdleSerialized(vkd, dev.compute_queue.queue) catch |err| return logAndMapSyncError("sync.waitIdle_compute", ctx.device_idx, err);
         if (ctx.trace_graph_perf) {
             if (compute_wait_timer) |t| {
                 ctx.graph_perf_stats.wait_queue_compute_ns += t.read();
@@ -4102,7 +4884,7 @@ pub fn backendSynchronize(ctx: *VkBackendContext) BackendError!void {
             if (sync_log) {
                 std.debug.print("vk queueWaitIdle(transfer): begin\n", .{});
             }
-            vkd.queueWaitIdle(dev.transfer_queue.queue) catch return BackendError.SyncFailed;
+            queue_mod.waitIdleSerialized(vkd, dev.transfer_queue.queue) catch |err| return logAndMapSyncError("sync.waitIdle_transfer", ctx.device_idx, err);
             if (ctx.trace_graph_perf) {
                 if (transfer_wait_timer) |t| {
                     ctx.graph_perf_stats.wait_queue_transfer_ns += t.read();
@@ -4122,6 +4904,7 @@ pub fn backendSynchronize(ctx: *VkBackendContext) BackendError!void {
             }
         }
         try finishSynchronizeCleanup(ctx, dev, vkd);
+        synchronize_completed = true;
         return;
     }
 
@@ -4158,6 +4941,93 @@ test "VkDeviceContext name handling" {
     ctx.name_len = name.len;
 
     try std.testing.expectEqualStrings("Vulkan0", ctx.getName());
+}
+
+test "backend: device-owned structural views are prepared as graph inputs" {
+    var view: ggml_tensor = std.mem.zeroes(ggml_tensor);
+    view.op = .VIEW;
+    view.dims = .{ 15, 8192, 1, 1 };
+
+    try std.testing.expect(isEmptyGraphNode(&view));
+    try std.testing.expect(!shouldScheduleGraphNode(&view, true));
+    try std.testing.expect(!shouldPrepareGraphInput(&view, false));
+    try std.testing.expect(shouldPrepareGraphInput(&view, true));
+
+    view.dims[2] = 0;
+    try std.testing.expect(!shouldPrepareGraphInput(&view, true));
+}
+
+test "backend: graph nodes with owner records run without a GGML buffer marker" {
+    var node: ggml_tensor = std.mem.zeroes(ggml_tensor);
+    node.op = .ADD;
+    node.dims = .{ 16, 8, 1, 1 };
+
+    try std.testing.expect(!shouldScheduleGraphNode(&node, false));
+    try std.testing.expect(shouldScheduleGraphNode(&node, true));
+    try std.testing.expect(nodeNeedsOwnerAwareScheduling(&node, 0, 0));
+    try std.testing.expect(nodeNeedsOwnerAwareScheduling(&node, 1, 0));
+    try std.testing.expect(!nodeNeedsOwnerAwareScheduling(&node, null, 0));
+}
+
+test "backend: migration transfer failures stop prefill retry" {
+    try std.testing.expect(mapMultiDeviceFailure(error.TransferFailed) == BackendError.VulkanError);
+    try std.testing.expect(mapMultiDeviceFailure(error.DeviceLost) == BackendError.VulkanError);
+    try std.testing.expect(mapMultiDeviceFailure(error.OutOfMemory) == BackendError.OutOfMemory);
+    try std.testing.expect(mapMultiDeviceFailure(error.AllocationFailed) == BackendError.GraphComputeFailed);
+}
+
+test "backend: graph synchronization failures stop prefill retry" {
+    try std.testing.expect(mapGraphComputeFailure(error.SyncFailed) == BackendError.SyncFailed);
+    try std.testing.expect(mapGraphComputeFailure(error.DispatchFailed) == BackendError.GraphComputeFailed);
+}
+
+test "backend: feature probes propagate fatal Vulkan errors" {
+    try std.testing.expect(isFatalSelfTestError(error.DeviceLost));
+    try std.testing.expect(isFatalSelfTestError(BackendError.VulkanError));
+    try std.testing.expect(isFatalSelfTestError(BackendError.SyncFailed));
+    try std.testing.expect(!isFatalSelfTestError(BackendError.GraphComputeFailed));
+}
+
+test "backend: graph source counts include structural view uses" {
+    var base: ggml_tensor = std.mem.zeroes(ggml_tensor);
+    var view: ggml_tensor = std.mem.zeroes(ggml_tensor);
+    var consumer: ggml_tensor = std.mem.zeroes(ggml_tensor);
+    base.dims = .{ 16, 8, 1, 1 };
+    view.dims = .{ 8, 8, 1, 1 };
+    consumer.dims = .{ 8, 8, 1, 1 };
+    view.op = .VIEW;
+    consumer.op = .ADD;
+    view.src[0] = &base;
+    view.view_src = &base;
+    consumer.src[0] = &view;
+
+    var cgraph = try ggml_root.ggml_cgraph.init(std.testing.allocator, 2);
+    defer cgraph.deinit(std.testing.allocator);
+    cgraph.graph.nodes[0] = &view;
+    cgraph.graph.nodes[1] = &consumer;
+    cgraph.graph.n_nodes = 2;
+
+    var counts = TensorUseCountMap.init(std.testing.allocator);
+    defer counts.deinit();
+    try buildTensorUseCountMap(&counts, &cgraph, 2);
+
+    try std.testing.expectEqual(@as(u32, 1), tensorUserCount(&counts, &base));
+    try std.testing.expectEqual(@as(u32, 1), tensorUserCount(&counts, &view));
+}
+
+test "backend: graph scheduling follows chained view dependencies" {
+    var base: ggml_tensor = std.mem.zeroes(ggml_tensor);
+    var view1: ggml_tensor = std.mem.zeroes(ggml_tensor);
+    var view2: ggml_tensor = std.mem.zeroes(ggml_tensor);
+    base.dims = .{ 16, 8, 1, 1 };
+    view1.dims = .{ 8, 8, 1, 1 };
+    view2.dims = .{ 4, 8, 1, 1 };
+    view1.op = .VIEW;
+    view2.op = .VIEW;
+    view1.view_src = &base;
+    view2.view_src = &view1;
+
+    try std.testing.expect(isSrcOfNode(&view2, &base));
 }
 
 test "backend: device context description and pci bus id helpers" {
@@ -4273,6 +5143,47 @@ test "backend: graph scratch current set flags reset across reuse" {
     try scratch.appendCurrentSet(4);
     try std.testing.expectEqual(@as(usize, 1), scratch.current_set.items.len);
     try std.testing.expect(scratch.currentSetContains(4));
+}
+
+test "backend: pending backend cleanup retains contexts without allocation" {
+    try std.testing.expect(!hasPendingBackendFrees());
+
+    var first = VkBackendContext{};
+    var second = VkBackendContext{};
+    retainPendingBackendFree(std.testing.allocator, &first);
+    retainPendingBackendFree(std.testing.allocator, &second);
+
+    var pending = takePendingBackendFrees();
+    try std.testing.expectEqual(@as(?*VkBackendContext, &second), pending);
+    try std.testing.expectEqual(@as(?*VkBackendContext, &first), second.pending_free_next);
+    try std.testing.expect(first.pending_free_queued);
+    try std.testing.expect(second.pending_free_queued);
+
+    pending = second.pending_free_next;
+    second.pending_free_next = null;
+    second.pending_free_queued = false;
+    try std.testing.expectEqual(@as(?*VkBackendContext, &first), pending);
+    first.pending_free_next = null;
+    first.pending_free_queued = false;
+    try std.testing.expect(!hasPendingBackendFrees());
+}
+
+test "backend: unresolved-work guard sees pending local and global work" {
+    var ctx = VkBackendContext{ .fence_pending = true };
+    try std.testing.expect(hasUnresolvedBackendWork(&ctx, false));
+    ctx.fence_pending = false;
+    try std.testing.expect(!hasUnresolvedBackendWork(&ctx, false));
+    try std.testing.expect(hasUnresolvedBackendWork(&ctx, true));
+}
+
+test "backend: large multi-device graphs use bounded submit batches" {
+    try std.testing.expectEqual(@as(usize, 4096), multiDeviceNodesPerSubmit(8192, null));
+    try std.testing.expectEqual(@as(usize, 1024), multiDeviceNodesPerSubmit(9942, null));
+    try std.testing.expectEqual(@as(usize, 7), multiDeviceNodesPerSubmit(9942, 7));
+    try std.testing.expectEqual(@as(usize, 1), multiDeviceNodesPerSubmit(9942, 0));
+    try std.testing.expect(batchReachedAfterNextNode(0, 1));
+    try std.testing.expect(!batchReachedAfterNextNode(0, 2));
+    try std.testing.expect(batchReachedAfterNextNode(1, 2));
 }
 
 test "BackendDevType values" {

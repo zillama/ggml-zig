@@ -1,5 +1,4 @@
 // Operation Fusion Detection and Validation
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 
 const std = @import("std");
 const ggml = @import("../../../ggml.zig");
@@ -8,10 +7,8 @@ const buffer = @import("../memory/buffer.zig");
 const buffer_context = @import("../memory/buffer_context.zig");
 const push_constants = @import("../pipeline/push_constants.zig");
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `MAX_FUSED_ADDS`
 const MAX_FUSED_ADDS: u32 = 8;
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: GGML_ROPE_TYPE_* constants
 pub const RopeType = enum(i32) {
     normal = 0,
     neox = 2,
@@ -63,7 +60,6 @@ const GgmlTensor = extern struct {
 // =============================================================================
 
 /// Check if two tensors overlap in memory but are not equal
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_tensors_overlap_but_not_equal`
 fn tensorsOverlapButNotEqual(a: *const GgmlTensor, b: *const GgmlTensor) bool {
     // Both must have buffers
     const a_buf = a.buffer orelse return false;
@@ -94,7 +90,6 @@ fn tensorsOverlapButNotEqual(a: *const GgmlTensor, b: *const GgmlTensor) bool {
 }
 
 /// Get tensor offset in buffer
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: buffer offset extraction
 fn getTensorOffset(tensor: *const GgmlTensor) usize {
     if (buffer_context.getGlobalContext()) |ctx| {
         return @intCast(ctx.getTensorOffset(tensor));
@@ -117,7 +112,6 @@ fn getTensorBytes(tensor: *const GgmlTensor) usize {
 }
 
 /// Check if tensor is contiguous
-/// Ported from vendor/llama.cpp/include/ggml.h: `ggml_is_contiguous`
 fn isContiguous(tensor: *const GgmlTensor) bool {
     // Simplified check: nb[0] should be element size, and strides should be compact
     const type_size: usize = 4; // Assume f32 for now
@@ -133,7 +127,6 @@ fn isContiguous(tensor: *const GgmlTensor) bool {
 // =============================================================================
 
 /// Detect and count multi-add fusion opportunities
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_fuse_multi_add`
 pub fn fuseMultiAdd(
     device: *const device_mod.VkDevice,
     cgraph: *const ComputationGraph,
@@ -162,7 +155,6 @@ pub fn fuseMultiAdd(
 }
 
 /// Check if RMS_NORM + MUL + ROPE can be fused
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_can_fuse_rms_norm_mul_rope`
 pub fn canFuseRmsNormMulRope(
     device: *const device_mod.VkDevice,
     cgraph: *const ComputationGraph,
@@ -219,7 +211,6 @@ pub fn canFuseRmsNormMulRope(
 }
 
 /// Check if ROPE + SET_ROWS can be fused
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_can_fuse_rope_set_rows`
 pub fn canFuseRopeSetRows(
     cgraph: *const ComputationGraph,
     node_idx: usize,

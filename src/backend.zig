@@ -106,7 +106,8 @@ pub export fn registerBackendC(name: [*c]const u8, reg: bt.ggml_backend_reg_t) u
 
     const handle: BackendHandle = @as(*anyopaque, @ptrCast(reg));
 
-    _ = registerBackend(nslice, handle) catch {
+    _ = registerBackend(nslice, handle) catch |err| {
+        std.log.warn("registerBackend failed for '{s}': {s}", .{ nslice, @errorName(err) });
         // map any registration error to non-zero return value for C
         return 2;
     };

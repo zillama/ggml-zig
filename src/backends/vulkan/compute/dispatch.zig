@@ -1,6 +1,5 @@
 // Dispatch & Command Recording Module
 //
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 //
 // This module provides command buffer management, pipeline dispatching,
 // and GPU work submission functionality for Vulkan compute operations.
@@ -20,11 +19,9 @@ const vk = vk_mod.vk;
 // ============================================================================
 
 /// Vulkan command buffer handle
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `vk::CommandBuffer`
 pub const VkCommandBuffer = *opaque {};
 
 /// Vulkan command pool handle
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `vk::CommandPool`
 pub const VkCommandPoolHandle = *opaque {};
 
 /// Vulkan fence handle
@@ -44,7 +41,6 @@ pub const DescriptorSetHandle = *opaque {};
 // ============================================================================
 
 /// Command buffer level enum (Primary or Secondary)
-/// Ported from Vulkan spec: `VkCommandBufferLevel`
 pub const CommandBufferLevel = vk.CommandBufferLevel;
 
 /// Command pool create flags - using vulkan-zig
@@ -54,7 +50,6 @@ pub const CommandPoolCreateFlags = vk.CommandPoolCreateFlags;
 pub const CommandBufferUsageFlags = vk.CommandBufferUsageFlags;
 
 /// Command pool structure that manages command buffer allocation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_command_pool` (lines 184-195)
 ///
 /// Refactor: Zig version uses ArrayList and tracks queue reference by index
 /// Reason: Avoids C++ pointer patterns, uses Zig allocator idioms
@@ -99,14 +94,12 @@ pub const VkCommandPool = struct {
     }
 
     /// Reset command pool for reuse
-    /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_command_pool_cleanup` (line 2283)
     pub fn reset(self: *VkCommandPool) void {
         // In real implementation: device.resetCommandPool(pool)
         self.cmd_buffer_idx = 0;
     }
 
     /// Get or allocate a command buffer
-    /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_create_cmd_buffer` (lines 2079-2097)
     ///
     /// Refactor: Returns optional instead of using GGML_ASSERT
     pub fn getCommandBuffer(self: *VkCommandPool) ?VkCommandBuffer {
@@ -143,11 +136,9 @@ pub const VkCommandPool = struct {
 // ============================================================================
 
 /// Semaphore with timeline value
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_semaphore` (lines 852-855)
 pub const VkSemaphore = context.VkSemaphore;
 
 /// Submission structure containing command buffer and synchronization
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_submission` (lines 856-860)
 ///
 /// Refactor: Uses Zig slices instead of std::vector
 pub const VkSubmission = struct {
@@ -179,7 +170,6 @@ pub const VkSubmission = struct {
     }
 
     /// End the command buffer recording
-    /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_end_submission` (lines 5870-5875)
     pub fn end(self: *VkSubmission) void {
         // In real implementation: command_buffer.end()
         self.ended = true;
@@ -192,7 +182,6 @@ pub const VkSubmission = struct {
 };
 
 /// A sequence of submissions (typically for a single context)
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `typedef std::vector<vk_submission> vk_sequence` (line 862)
 pub const VkSequence = std.ArrayList(VkSubmission);
 
 // ============================================================================
@@ -291,7 +280,6 @@ pub const DispatchError = error{
 // ============================================================================
 
 /// Records dispatch operations into a command buffer
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_dispatch_pipeline` (lines 5843-5867)
 ///
 /// Refactor: Separate recording structure instead of standalone function
 /// Reason: Better state management and testing
@@ -327,7 +315,6 @@ pub const DispatchRecorder = struct {
     }
 
     /// Record a pipeline dispatch
-    /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_dispatch_pipeline` (lines 5843-5867)
     pub fn dispatchPipeline(
         self: *DispatchRecorder,
         dispatch: *const PipelineDispatch,
@@ -404,7 +391,6 @@ pub const DispatchRecorder = struct {
 // ============================================================================
 
 /// Manages work submission to a Vulkan queue
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_submit` (lines 2100-2176)
 ///
 /// Refactor: Separate submitter structure for better queue management
 pub const WorkSubmitter = struct {
@@ -447,7 +433,6 @@ pub const WorkSubmitter = struct {
     }
 
     /// Submit all pending work
-    /// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_submit` (lines 2100-2176)
     pub fn submit(self: *WorkSubmitter, fence: VkFence) DispatchError!void {
         // fence is used in actual Vulkan implementation for signaling completion
         _ = fence;
@@ -495,7 +480,6 @@ pub const WorkSubmitter = struct {
 // ============================================================================
 
 /// Begin a new submission with command buffer
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_begin_submission` (lines 5805-5816)
 pub fn beginSubmission(pool: *VkCommandPool, one_time: bool) ?VkSubmission {
     const cmd_buffer = pool.getCommandBuffer() orelse return null;
 
@@ -515,7 +499,6 @@ pub fn beginSubmission(pool: *VkCommandPool, one_time: bool) ?VkSubmission {
 }
 
 /// End a submission and set semaphores
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_end_submission` (lines 5870-5875)
 pub fn endSubmission(
     submission: *VkSubmission,
     wait_semaphores: []VkSemaphore,
@@ -531,7 +514,6 @@ pub fn endSubmission(
 // ============================================================================
 
 /// Align size to alignment boundary
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_align_size` (lines 5893-5896)
 pub inline fn alignSize(width: usize, alignment: usize) usize {
     if (alignment == 0) return width;
     return ((width + alignment - 1) / alignment) * alignment;
@@ -697,7 +679,6 @@ pub const CommandBufferTracker = struct {
 // ============================================================================
 
 /// Frequency for command pool cleanup/reuse
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `cleanup_frequency` (line 2296)
 pub const COMMAND_POOL_CLEANUP_FREQUENCY: u32 = 10;
 
 // ============================================================================
