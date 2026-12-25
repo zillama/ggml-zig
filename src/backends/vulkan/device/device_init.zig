@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 // Device initialization for the Vulkan backend.
 //
 // This module contains the logic to initialize a Vulkan logical device:
@@ -384,13 +383,11 @@ const EnabledFeatureChain = struct {
     feats2: vk.PhysicalDeviceFeatures2,
     vk11: vk.PhysicalDeviceVulkan11Features,
     vk12: vk.PhysicalDeviceVulkan12Features,
-    storage8: vk.PhysicalDevice8BitStorageFeatures,
-    storage16: vk.PhysicalDevice16BitStorageFeatures,
-    f16i8: vk.PhysicalDeviceShaderFloat16Int8FeaturesKHR,
     sg_size_ctrl: vk.PhysicalDeviceSubgroupSizeControlFeaturesEXT,
     pr: vk.PhysicalDevicePipelineRobustnessFeaturesEXT,
     coop: vk.PhysicalDeviceCooperativeMatrixFeaturesKHR,
     idp: vk.PhysicalDeviceShaderIntegerDotProductFeatures,
+    bf16: vk.PhysicalDeviceShaderBfloat16FeaturesKHR,
 };
 
 fn buildEnabledFeaturesChain(
@@ -451,6 +448,15 @@ fn buildEnabledFeaturesChain(
     idp_q.p_next = feats2_q.p_next;
     feats2_q.p_next = &idp_q;
 
+    // SPV_KHR_bfloat16 (bf16 matmul shaders) requires the extension feature
+    // struct in the query/enable chain.
+    var bf16_q: vk.PhysicalDeviceShaderBfloat16FeaturesKHR = std.mem.zeroes(vk.PhysicalDeviceShaderBfloat16FeaturesKHR);
+    bf16_q.s_type = .physical_device_shader_bfloat16_features_khr;
+    if (device.bf16) {
+        bf16_q.p_next = feats2_q.p_next;
+        feats2_q.p_next = &bf16_q;
+    }
+
     if (vki.dispatch.vkGetPhysicalDeviceFeatures2) |f| {
         f(physical_device, &feats2_q);
     } else if (vki.dispatch.vkGetPhysicalDeviceFeatures2KHR) |f| {
@@ -469,6 +475,7 @@ fn buildEnabledFeaturesChain(
     const pr_supported = vkBoolToBool(pr_q.pipeline_robustness);
     const coop_supported = vkBoolToBool(coop_q.cooperative_matrix);
     const idp_supported = vkBoolToBool(idp_q.shader_integer_dot_product);
+    const bf16_type_supported = device.bf16 and vkBoolToBool(bf16_q.shader_b_float_16_type);
 
     // Base features live in feats2.features.
     device.shader_int64 = vkBoolToBool(feats2_q.features.shader_int_64);
@@ -489,6 +496,7 @@ fn buildEnabledFeaturesChain(
     device.pipeline_robustness = device.pipeline_robustness and pr_supported;
     device.coopmat_support = device.coopmat_support and coop_supported;
     device.integer_dot_product = device.integer_dot_product and idp_supported;
+    device.bf16 = bf16_type_supported;
 
     // CRITICAL FIX (Bug #11): Set subgroup_require_full_support from FEATURE, not property
     // Vendor: device->subgroup_require_full_support = subgroup_size_control_features.computeFullSubgroups;
@@ -503,6 +511,7 @@ fn buildEnabledFeaturesChain(
     out_chain.feats2.s_type = .physical_device_features_2;
     out_chain.feats2.p_next = null;
     out_chain.feats2.features.shader_int_64 = boolToVkBool(@TypeOf(out_chain.feats2.features.shader_int_64), device.shader_int64);
+    out_chain.feats2.features.shader_int_16 = boolToVkBool(@TypeOf(out_chain.feats2.features.shader_int_16), vkBoolToBool(feats2_q.features.shader_int_16));
 
     out_chain.vk11 = std.mem.zeroes(vk.PhysicalDeviceVulkan11Features);
     out_chain.vk11.s_type = .physical_device_vulkan_1_1_features;
@@ -524,27 +533,10 @@ fn buildEnabledFeaturesChain(
     out_chain.vk12.buffer_device_address = boolToVkBool(@TypeOf(out_chain.vk12.buffer_device_address), device.buffer_device_address);
     out_chain.vk12.vulkan_memory_model = boolToVkBool(@TypeOf(out_chain.vk12.vulkan_memory_model), device.vulkan_memory_model);
 
-    out_chain.storage8 = std.mem.zeroes(vk.PhysicalDevice8BitStorageFeatures);
-    out_chain.storage8.s_type = .physical_device_8bit_storage_features;
-    out_chain.storage8.p_next = out_chain.feats2.p_next;
-    out_chain.feats2.p_next = &out_chain.storage8;
-    out_chain.storage8.storage_buffer_8_bit_access = boolToVkBool(@TypeOf(out_chain.storage8.storage_buffer_8_bit_access), storage8_supported);
-    out_chain.storage8.uniform_and_storage_buffer_8_bit_access = boolToVkBool(@TypeOf(out_chain.storage8.uniform_and_storage_buffer_8_bit_access), storage8_supported);
-    out_chain.storage8.storage_push_constant_8 = boolToVkBool(@TypeOf(out_chain.storage8.storage_push_constant_8), storage8_supported);
-
-    out_chain.storage16 = std.mem.zeroes(vk.PhysicalDevice16BitStorageFeatures);
-    out_chain.storage16.s_type = .physical_device_16bit_storage_features;
-    out_chain.storage16.p_next = out_chain.feats2.p_next;
-    out_chain.feats2.p_next = &out_chain.storage16;
-    out_chain.storage16.storage_buffer_16_bit_access = boolToVkBool(@TypeOf(out_chain.storage16.storage_buffer_16_bit_access), storage16_supported);
-    out_chain.storage16.uniform_and_storage_buffer_16_bit_access = boolToVkBool(@TypeOf(out_chain.storage16.uniform_and_storage_buffer_16_bit_access), storage16_supported);
-
-    out_chain.f16i8 = std.mem.zeroes(vk.PhysicalDeviceShaderFloat16Int8FeaturesKHR);
-    out_chain.f16i8.s_type = .physical_device_shader_float16_int8_features_khr;
-    out_chain.f16i8.p_next = out_chain.feats2.p_next;
-    out_chain.feats2.p_next = &out_chain.f16i8;
-    out_chain.f16i8.shader_float_16 = boolToVkBool(@TypeOf(out_chain.f16i8.shader_float_16), float16_supported);
-    out_chain.f16i8.shader_int_8 = boolToVkBool(@TypeOf(out_chain.f16i8.shader_int_8), int8_supported);
+    // NOTE: 8-bit/16-bit storage and shaderFloat16/Int8 are enabled through the
+    // core VkPhysicalDeviceVulkan12Features/Vulkan11Features structs above.
+    // Chaining the promoted extension structs here violates
+    // VUID-VkDeviceCreateInfo-pNext-02829/02830.
 
     out_chain.sg_size_ctrl = std.mem.zeroes(vk.PhysicalDeviceSubgroupSizeControlFeaturesEXT);
     out_chain.sg_size_ctrl.s_type = .physical_device_subgroup_size_control_features_ext;
@@ -571,6 +563,16 @@ fn buildEnabledFeaturesChain(
     out_chain.feats2.p_next = &out_chain.idp;
     out_chain.idp.shader_integer_dot_product = boolToVkBool(@TypeOf(out_chain.idp.shader_integer_dot_product), device.integer_dot_product);
 
+    if (device.bf16) {
+        out_chain.bf16 = std.mem.zeroes(vk.PhysicalDeviceShaderBfloat16FeaturesKHR);
+        out_chain.bf16.s_type = .physical_device_shader_bfloat16_features_khr;
+        out_chain.bf16.p_next = out_chain.feats2.p_next;
+        out_chain.feats2.p_next = &out_chain.bf16;
+        out_chain.bf16.shader_b_float_16_type = boolToVkBool(@TypeOf(out_chain.bf16.shader_b_float_16_type), bf16_type_supported);
+        out_chain.bf16.shader_b_float_16_dot_product = boolToVkBool(@TypeOf(out_chain.bf16.shader_b_float_16_dot_product), vkBoolToBool(bf16_q.shader_b_float_16_dot_product));
+        out_chain.bf16.shader_b_float_16_cooperative_matrix = boolToVkBool(@TypeOf(out_chain.bf16.shader_b_float_16_cooperative_matrix), vkBoolToBool(bf16_q.shader_b_float_16_cooperative_matrix));
+    }
+
     return;
 }
 
@@ -586,6 +588,7 @@ pub const DeviceError = error{
     NoComputeOnlyQueueFamily,
     OutOfMemory,
     Vulkan12FeaturesUnavailable,
+    DeviceLost,
 };
 
 /// Check if an extension is in the list
@@ -599,7 +602,6 @@ fn hasExtension(extensions: []const vk.ExtensionProperties, name: []const u8) bo
     return false;
 }
 
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: get_device_architecture (lines 3987-4065)
 fn deviceArchitectureFromIds(vendor_id: u32, device_id: u32) constants.VkDeviceArchitecture {
 
     // AMD architecture detection based on device ID ranges
@@ -651,7 +653,12 @@ fn getDeviceArchitecture(vki: vk_mod.InstanceWrapper, physical_device: vk.Physic
 /// Self-test for integer dot product correctness.
 /// Returns true if integer dot product produces incorrect results and should be disabled.
 /// Creates a minimal compute shader to validate integer dot product works correctly.
-fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
+fn integerDotProbeFailure(err: anyerror) error{DeviceLost}!bool {
+    if (err == error.DeviceLost) return error.DeviceLost;
+    return true;
+}
+
+fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) error{DeviceLost}!bool {
     // Skip self-test if feature isn't supported anyway
     if (!device.integer_dot_product) return false;
 
@@ -697,27 +704,21 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
     shader_int_dot_features.s_type = .physical_device_shader_integer_dot_product_features;
     shader_int_dot_features.shader_integer_dot_product = boolToVkBool(vk.Bool32, true);
 
-    var features13 = std.mem.zeroes(vk.PhysicalDeviceVulkan13Features);
-    features13.s_type = .physical_device_vulkan_1_3_features;
-    features13.p_next = @ptrCast(&shader_int_dot_features);
-
-    const enabled_layer_names = [_][*:0]const u8{};
-
     const device_create_info: vk.DeviceCreateInfo = .{
         .s_type = .device_create_info,
-        .p_next = @ptrCast(&features13),
+        .p_next = @ptrCast(&shader_int_dot_features),
         .flags = .{},
         .queue_create_info_count = 1,
         .p_queue_create_infos = @ptrCast(&queue_create_info),
         .enabled_layer_count = 0,
-        .pp_enabled_layer_names = @ptrCast(&enabled_layer_names),
+        .pp_enabled_layer_names = null,
         .enabled_extension_count = enabled_extensions.len,
         .pp_enabled_extension_names = @ptrCast(&enabled_extensions),
         .p_enabled_features = null,
     };
 
     var test_device: vk.Device = undefined;
-    test_device = vki.createDevice(physical_device, &device_create_info, null) catch return true; // Can't create device, disable to be safe
+    test_device = vki.createDevice(physical_device, &device_create_info, null) catch |err| return integerDotProbeFailure(err); // Can't create device, disable to be safe
 
     // Load device functions
     const vkd = vk_mod.DeviceWrapper.load(test_device, vki.dispatch.vkGetDeviceProcAddr.?);
@@ -740,11 +741,11 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
         .sharing_mode = .exclusive,
     };
 
-    const buffer_a = vkd.createBuffer(test_device, &buffer_create_info_a, null) catch return true;
+    const buffer_a = vkd.createBuffer(test_device, &buffer_create_info_a, null) catch |err| return integerDotProbeFailure(err);
     defer vkd.destroyBuffer(test_device, buffer_a, null);
 
     const buffer_create_info_b = buffer_create_info_a;
-    const buffer_b = vkd.createBuffer(test_device, &buffer_create_info_b, null) catch return true;
+    const buffer_b = vkd.createBuffer(test_device, &buffer_create_info_b, null) catch |err| return integerDotProbeFailure(err);
     defer vkd.destroyBuffer(test_device, buffer_b, null);
 
     const buffer_create_info_result = vk.BufferCreateInfo{
@@ -752,7 +753,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
         .usage = .{ .storage_buffer = true, .transfer_src = true },
         .sharing_mode = .exclusive,
     };
-    const buffer_result = vkd.createBuffer(test_device, &buffer_create_info_result, null) catch return true;
+    const buffer_result = vkd.createBuffer(test_device, &buffer_create_info_result, null) catch |err| return integerDotProbeFailure(err);
     defer vkd.destroyBuffer(test_device, buffer_result, null);
 
     // Get memory requirements and allocate
@@ -788,16 +789,16 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
         .memory_type_index = memory_type_index.?,
     };
 
-    const device_memory = vkd.allocateMemory(test_device, &mem_alloc_info, null) catch return true;
+    const device_memory = vkd.allocateMemory(test_device, &mem_alloc_info, null) catch |err| return integerDotProbeFailure(err);
     defer vkd.freeMemory(test_device, device_memory, null);
 
     // Bind buffers into the shared allocation with each buffer's required alignment.
-    _ = vkd.bindBufferMemory(test_device, buffer_a, device_memory, buffer_a_offset) catch return true;
-    _ = vkd.bindBufferMemory(test_device, buffer_b, device_memory, buffer_b_offset) catch return true;
-    _ = vkd.bindBufferMemory(test_device, buffer_result, device_memory, buffer_result_offset) catch return true;
+    _ = vkd.bindBufferMemory(test_device, buffer_a, device_memory, buffer_a_offset) catch |err| return integerDotProbeFailure(err);
+    _ = vkd.bindBufferMemory(test_device, buffer_b, device_memory, buffer_b_offset) catch |err| return integerDotProbeFailure(err);
+    _ = vkd.bindBufferMemory(test_device, buffer_result, device_memory, buffer_result_offset) catch |err| return integerDotProbeFailure(err);
 
     // Map and write test data
-    const mapped = vkd.mapMemory(test_device, device_memory, 0, total_size, .{}) catch return true;
+    const mapped = vkd.mapMemory(test_device, device_memory, 0, total_size, .{}) catch |err| return integerDotProbeFailure(err);
     defer vkd.unmapMemory(test_device, device_memory);
 
     const mapped_ptr: [*]u8 = @ptrCast(mapped);
@@ -884,7 +885,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
         .p_code = @ptrCast(&shader_code),
     };
 
-    const shader_module = vkd.createShaderModule(test_device, &shader_module_create_info, null) catch return true;
+    const shader_module = vkd.createShaderModule(test_device, &shader_module_create_info, null) catch |err| return integerDotProbeFailure(err);
     defer vkd.destroyShaderModule(test_device, shader_module, null);
 
     // Create descriptor set layout
@@ -899,7 +900,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
         .p_bindings = &bindings,
     };
 
-    const descriptor_set_layout = vkd.createDescriptorSetLayout(test_device, &descriptor_set_layout_create_info, null) catch return true;
+    const descriptor_set_layout = vkd.createDescriptorSetLayout(test_device, &descriptor_set_layout_create_info, null) catch |err| return integerDotProbeFailure(err);
     defer vkd.destroyDescriptorSetLayout(test_device, descriptor_set_layout, null);
 
     // Create pipeline layout
@@ -908,7 +909,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
         .p_set_layouts = @ptrCast(&descriptor_set_layout),
     };
 
-    const pipeline_layout = vkd.createPipelineLayout(test_device, &pipeline_layout_create_info, null) catch return true;
+    const pipeline_layout = vkd.createPipelineLayout(test_device, &pipeline_layout_create_info, null) catch |err| return integerDotProbeFailure(err);
     defer vkd.destroyPipelineLayout(test_device, pipeline_layout, null);
 
     // Create compute pipeline
@@ -926,7 +927,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
     };
 
     var pipelines: [1]vk.Pipeline = undefined;
-    _ = vkd.createComputePipelines(test_device, .null_handle, &.{compute_pipeline_create_info}, null, &pipelines) catch return true;
+    _ = vkd.createComputePipelines(test_device, .null_handle, &.{compute_pipeline_create_info}, null, &pipelines) catch |err| return integerDotProbeFailure(err);
     const pipeline = pipelines[0];
     defer vkd.destroyPipeline(test_device, pipeline, null);
 
@@ -942,7 +943,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
         .p_pool_sizes = @ptrCast(&pool_size),
     };
 
-    const descriptor_pool = vkd.createDescriptorPool(test_device, &descriptor_pool_create_info, null) catch return true;
+    const descriptor_pool = vkd.createDescriptorPool(test_device, &descriptor_pool_create_info, null) catch |err| return integerDotProbeFailure(err);
     defer vkd.destroyDescriptorPool(test_device, descriptor_pool, null);
 
     // Allocate descriptor set
@@ -953,7 +954,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
     };
 
     var descriptor_sets: [1]vk.DescriptorSet = undefined;
-    _ = vkd.allocateDescriptorSets(test_device, &descriptor_set_allocate_info, &descriptor_sets) catch return true;
+    _ = vkd.allocateDescriptorSets(test_device, &descriptor_set_allocate_info, &descriptor_sets) catch |err| return integerDotProbeFailure(err);
     const descriptor_set = descriptor_sets[0];
 
     // Update descriptor set
@@ -986,7 +987,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
         .queue_family_index = compute_family.?,
     };
 
-    const command_pool = vkd.createCommandPool(test_device, &command_pool_create_info, null) catch return true;
+    const command_pool = vkd.createCommandPool(test_device, &command_pool_create_info, null) catch |err| return integerDotProbeFailure(err);
     defer vkd.destroyCommandPool(test_device, command_pool, null);
 
     // Allocate command buffer
@@ -997,7 +998,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
     };
 
     var command_buffers: [1]vk.CommandBuffer = undefined;
-    _ = vkd.allocateCommandBuffers(test_device, &command_buffer_allocate_info, &command_buffers) catch return true;
+    _ = vkd.allocateCommandBuffers(test_device, &command_buffer_allocate_info, &command_buffers) catch |err| return integerDotProbeFailure(err);
     const command_buffer = command_buffers[0];
 
     // Record command buffer
@@ -1005,7 +1006,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
         .flags = .{ .one_time_submit = true },
     };
 
-    _ = vkd.beginCommandBuffer(command_buffer, &begin_info) catch return true;
+    _ = vkd.beginCommandBuffer(command_buffer, &begin_info) catch |err| return integerDotProbeFailure(err);
     vkd.cmdBindPipeline(command_buffer, .compute, pipeline);
     vkd.cmdBindDescriptorSets(command_buffer, .compute, pipeline_layout, 0, &.{descriptor_set}, null);
     vkd.cmdDispatch(command_buffer, 1, 1, 1);
@@ -1024,7 +1025,7 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
         null,
     );
 
-    _ = vkd.endCommandBuffer(command_buffer) catch return true;
+    _ = vkd.endCommandBuffer(command_buffer) catch |err| return integerDotProbeFailure(err);
 
     // Submit and wait
     const submit_info = vk.SubmitInfo{
@@ -1032,8 +1033,8 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
         .p_command_buffers = @ptrCast(&command_buffer),
     };
 
-    _ = vkd.queueSubmit(queue, &.{submit_info}, .null_handle) catch return true;
-    _ = vkd.queueWaitIdle(queue) catch return true;
+    queue_mod.submitSerialized(vkd, queue, &.{submit_info}, .null_handle) catch |err| return integerDotProbeFailure(err);
+    queue_mod.waitIdleSerialized(vkd, queue) catch |err| return integerDotProbeFailure(err);
 
     // Read result
     const result_ptr: *i32 = @ptrCast(@alignCast(mapped_ptr + buffer_result_offset));
@@ -1047,7 +1048,6 @@ fn shouldAutoDisableIntegerDotProduct(device: *const device_mod.VkDevice) bool {
     return has_mismatch;
 }
 
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_get_device (lines 4220-4930)
 /// Initializes or retrieves a VkDevice for the given device index.
 pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_mod.VkDevice {
     // Check if already initialized
@@ -1135,6 +1135,9 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     const fp16_storage = hasExtension(extensions, "VK_KHR_16bit_storage");
     const fp16_compute = hasExtension(extensions, "VK_KHR_shader_float16_int8");
     const pipeline_robustness = hasExtension(extensions, "VK_EXT_pipeline_robustness");
+    const bfloat16_support = hasExtension(extensions, "VK_KHR_shader_bfloat16") and
+        !env.getBool("GGML_VK_DISABLE_BF16");
+    device.bf16 = bfloat16_support;
     device.subgroup_size_control = hasExtension(extensions, "VK_EXT_subgroup_size_control");
     device.coopmat_support = hasExtension(extensions, "VK_KHR_cooperative_matrix") and
         !env.getBool("GGML_VK_DISABLE_COOPMAT");
@@ -1199,7 +1202,11 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     // - GGML_VK_DISABLE_INTEGER_DOT_PRODUCT: always disables
     // - GGML_VK_FORCE_INTEGER_DOT_PRODUCT: overrides auto-disable (skip self-test)
     const force_integer_dot_product = env.getBool(env.Vars.FORCE_INTEGER_DOT_PRODUCT);
-    if (!force_integer_dot_product and device.integer_dot_product and shouldAutoDisableIntegerDotProduct(device)) {
+    const disable_integer_dot_product = if (!force_integer_dot_product and device.integer_dot_product)
+        try shouldAutoDisableIntegerDotProduct(device)
+    else
+        false;
+    if (disable_integer_dot_product) {
         std.log.warn(
             "Disabling VK_KHR_shader_integer_dot_product on {s} (driver_id={s}) due to self-test failure; set {s}=1 to override",
             .{ device.getName(), driverIdName(device.driver_id), env.Vars.FORCE_INTEGER_DOT_PRODUCT },
@@ -1231,7 +1238,10 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
         .{ .graphics = true },
         -1, // no exclude
         1,
-    ) catch return DeviceError.NoQueueFamily;
+    ) catch |err| {
+        std.log.err("vk device {s}: failed to find compute queue family: {s}", .{ device.getName(), @errorName(err) });
+        return DeviceError.NoQueueFamily;
+    };
 
     // Profiling support: allow requiring a compute-only queue family (no graphics bit).
     // Many drivers only expose a graphics+compute queue family; in that case we must fall
@@ -1380,6 +1390,11 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
         enabled_ext_count += 1;
     }
 
+    if (device.bf16) {
+        enabled_extensions[enabled_ext_count] = "VK_KHR_shader_bfloat16";
+        enabled_ext_count += 1;
+    }
+
     // Build enabled feature chain using Features2.
     // This avoids relying on implicit/default feature enablement.
     // NOTE: enabled feature chain is self-referential via pNext pointers, so it
@@ -1388,7 +1403,6 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     try buildEnabledFeaturesChain(device, vki, physical_device, &enabled_feat);
 
     // Create logical device
-    const enabled_layer_names = [_][*:0]const u8{};
     const device_create_info: vk.DeviceCreateInfo = .{
         .s_type = .device_create_info,
         .p_next = &enabled_feat.feats2,
@@ -1396,13 +1410,14 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
         .queue_create_info_count = queue_create_count,
         .p_queue_create_infos = &queue_create_infos,
         .enabled_layer_count = 0,
-        .pp_enabled_layer_names = @ptrCast(&enabled_layer_names),
+        .pp_enabled_layer_names = null,
         .enabled_extension_count = @intCast(enabled_ext_count),
         .pp_enabled_extension_names = @ptrCast(&enabled_extensions),
         .p_enabled_features = null,
     };
 
-    device.device = vki.createDevice(physical_device, &device_create_info, null) catch {
+    device.device = vki.createDevice(physical_device, &device_create_info, null) catch |err| {
+        std.log.err("vk device {s}: createDevice failed: {s}", .{ device.getName(), @errorName(err) });
         return DeviceError.DeviceCreationFailed;
     };
 
@@ -1448,17 +1463,20 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
         .p_next = null,
         .flags = .{},
     };
-    device.fence = vkd.createFence(device.device, &fence_info, null) catch .null_handle;
+    device.fence = vkd.createFence(device.device, &fence_info, null) catch |err| blk: {
+        std.log.warn("vk device {s}: createFence failed, falling back to null fence: {s}", .{ device.getName(), @errorName(err) });
+        break :blk .null_handle;
+    };
 
     // Create command pools required by the core submission path.
-    // Ported from vendor patterns: one pool per queue family, resettable command buffers.
     queue_mod.init_command_pool(&device.compute_queue.cmd_pool, &device.compute_queue, gpa);
     {
         const pool_info = vk.CommandPoolCreateInfo{
             .flags = .{ .reset_command_buffer = true },
             .queue_family_index = compute_queue_family,
         };
-        device.compute_queue.cmd_pool.pool_handle = vkd.createCommandPool(device.device, &pool_info, null) catch {
+        device.compute_queue.cmd_pool.pool_handle = vkd.createCommandPool(device.device, &pool_info, null) catch |err| {
+            std.log.err("vk device {s}: createCommandPool(compute) failed: {s}", .{ device.getName(), @errorName(err) });
             return DeviceError.CommandPoolCreationFailed;
         };
     }
@@ -1471,7 +1489,8 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
             .flags = .{ .reset_command_buffer = true },
             .queue_family_index = transfer_queue_family,
         };
-        device.transfer_queue.cmd_pool.pool_handle = vkd.createCommandPool(device.device, &pool_info, null) catch {
+        device.transfer_queue.cmd_pool.pool_handle = vkd.createCommandPool(device.device, &pool_info, null) catch |err| {
+            std.log.err("vk device {s}: createCommandPool(transfer) failed: {s}", .{ device.getName(), @errorName(err) });
             return DeviceError.CommandPoolCreationFailed;
         };
     }
@@ -1496,7 +1515,8 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
             .p_bindings = &layout_bindings,
         };
 
-        device.dsl = vkd.createDescriptorSetLayout(device.device, &dsl_info, null) catch {
+        device.dsl = vkd.createDescriptorSetLayout(device.device, &dsl_info, null) catch |err| {
+            std.log.err("vk device {s}: createDescriptorSetLayout failed: {s}", .{ device.getName(), @errorName(err) });
             return DeviceError.DescriptorInitFailed;
         };
 
@@ -1505,7 +1525,8 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
             vkd,
             device.device,
             device.dsl,
-        ) catch {
+        ) catch |err| {
+            std.log.err("vk device {s}: DescriptorSetAllocator.initWithLayout failed: {s}", .{ device.getName(), @errorName(err) });
             return DeviceError.DescriptorInitFailed;
         };
         device.descriptor_pool_initialized = true;
@@ -1648,4 +1669,9 @@ test "device_init: helper conversions and driver naming" {
     try std.testing.expectEqualStrings("intel_open_source_mesa", driverIdName(.intel_open_source_mesa));
     try std.testing.expectEqualStrings("unknown", driverIdName(@fromBackingInt(@intCast(0))));
     try std.testing.expectEqualStrings("unknown", driverIdName(@fromBackingInt(@intCast(9999))));
+}
+
+test "device_init: integer dot probe preserves device loss" {
+    try std.testing.expectError(error.DeviceLost, integerDotProbeFailure(error.DeviceLost));
+    try std.testing.expect(try integerDotProbeFailure(error.OutOfDeviceMemory));
 }

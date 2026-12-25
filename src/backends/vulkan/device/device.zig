@@ -9,7 +9,6 @@ const descriptor = @import("../pipeline/descriptor.zig");
 const vendored_shaders = @import("../pipeline/shaders/embedded_vendored.zig");
 const shader = @import("../pipeline/shader.zig");
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: struct vk_device_struct (lines 517-800)
 // Refactor: Full port of vk_device_struct with Zig-native types.
 // TODO: The original struct has ~300 fields including all pipeline variants.
 // This port includes core device properties and capabilities; pipeline arrays use slices.
@@ -31,7 +30,6 @@ pub const VkDevice = struct {
     driver_id: vk.DriverId = @fromBackingInt(@intCast(0)), // vk::DriverId (default=unknown)
 
     // -- Stable identity (for comparisons across runs) --
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: vk_device_struct
     // (queried via vkGetPhysicalDeviceProperties2 pNext chain).
     has_device_uuid: bool = false,
     device_uuid: [16]u8 = @as([16]u8, @splat(0)),
@@ -143,7 +141,6 @@ pub const VkDevice = struct {
     pipeline_executable_properties_support: bool = false,
 
     // -- Mul mat tile size flags (indexed by GGML_TYPE) --
-    // Ported from vendor: bool mul_mat_l[GGML_TYPE_COUNT], etc.
     // These track which quantization types support L/M/S tile sizes for matmul
     mul_mat_l: [ggml.GGML_TYPE_COUNT]bool = std.mem.zeroes([ggml.GGML_TYPE_COUNT]bool),
     mul_mat_m: [ggml.GGML_TYPE_COUNT]bool = std.mem.zeroes([ggml.GGML_TYPE_COUNT]bool),
@@ -356,7 +353,6 @@ fn defaultQueue() queue.VkQueue {
     };
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: queue family discovery & initialization (lines 4450-4520)
 // Discovers queue families from physical device and populates compute/transfer queues.
 // Parameters:
 //   - device: VkDevice to initialize
@@ -423,14 +419,12 @@ pub fn discoverAndInitQueues(
     }
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_queue_command_pools_cleanup
 pub fn cleanupQueueCommandPools(device: *VkDevice) void {
     queue.maybe_cleanup_command_pool(&device.compute_queue.cmd_pool);
     queue.maybe_cleanup_command_pool(&device.transfer_queue.cmd_pool);
 }
 
 /// Global device storage
-/// Ported from: static std::vector<std::shared_ptr<vk_device_struct>> devices in vk_instance_t
 pub const MAX_DEVICES: usize = 16;
 var vk_devices_storage: [MAX_DEVICES]?*VkDevice = @as([MAX_DEVICES]?*VkDevice, @splat(null));
 var vk_devices_count: usize = 0;

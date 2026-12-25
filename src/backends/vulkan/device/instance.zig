@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 // Instance and device initialization for the Vulkan backend.
 //
 // This module handles:
@@ -16,7 +15,6 @@ const env = @import("../env.zig");
 const queue_mod = @import("queue.zig");
 const vendored_shaders = @import("../pipeline/shaders/embedded_vendored.zig");
 
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_instance_t`
 pub const VkInstance = struct {
     /// The Vulkan instance handle
     instance: vk.Instance = .null_handle,
@@ -31,11 +29,9 @@ pub const VkInstance = struct {
     debug_utils_support: bool = false,
 
     // Indices of physical devices to use
-    // Ported from: std::vector<size_t> device_indices
     device_indices: std.ArrayList(usize),
 
     // Whether each device supports VK_EXT_memory_budget
-    // Ported from: std::vector<bool> device_supports_membudget
     device_supports_membudget: std.ArrayList(bool),
 
     /// Physical devices enumerated from the instance
@@ -64,11 +60,9 @@ pub const VkInstance = struct {
 };
 
 /// Global Vulkan instance (singleton pattern matching vendor)
-/// Ported from: static vk_instance_t vk_instance
 var vk_instance: ?VkInstance = null;
 var vk_instance_initialized: bool = false;
 
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `GGML_VK_MAX_DEVICES`
 pub const GGML_VK_MAX_DEVICES: usize = 16;
 
 /// Error set for instance initialization
@@ -99,7 +93,6 @@ fn debugMarkersEnabled() bool {
     return env.getString("GGML_VK_DEBUG_MARKERS") != null;
 }
 
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_instance_init`
 /// Initializes the global Vulkan instance, enumerates physical devices, and selects GPUs.
 pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
     if (vk_instance_initialized) {
@@ -121,7 +114,6 @@ pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
     const vkb = instance.vkb.?;
 
     // Check Vulkan API version - require 1.2+
-    // Ported from: uint32_t api_version = vk::enumerateInstanceVersion();
     var api_version: u32 = 0;
     if (vkb.dispatch.vkEnumerateInstanceVersion) |enumerate_version| {
         const result = enumerate_version(&api_version);
@@ -143,7 +135,8 @@ pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
 
     // Enumerate instance extensions to check what's available
     var extension_count: u32 = 0;
-    _ = vkb.enumerateInstanceExtensionProperties(null, &extension_count, null) catch {
+    _ = vkb.enumerateInstanceExtensionProperties(null, &extension_count, null) catch |err| {
+        std.log.warn("ggml_vulkan: enumerateInstanceExtensionProperties(count) failed: {s}", .{@errorName(err)});
         extension_count = 0;
     };
 
@@ -153,7 +146,12 @@ pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
             return InstanceError.OutOfMemory;
         };
 
-        _ = vkb.enumerateInstanceExtensionProperties(null, &extension_count, extensions.ptr) catch {};
+        _ = vkb.enumerateInstanceExtensionProperties(null, &extension_count, extensions.ptr) catch |err| {
+            std.log.warn("ggml_vulkan: enumerateInstanceExtensionProperties(list) failed: {s}", .{@errorName(err)});
+            allocator.free(extensions);
+            extensions = &.{};
+            extension_count = 0;
+        };
     }
     // Defer the free AFTER the if block so extensions stays valid
     defer if (extension_count > 0) allocator.free(extensions);
@@ -182,8 +180,11 @@ pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
         }
     }
 
+    // Opt-in Khronos validation layer for diagnosing DeviceLost / OOB faults.
+    const use_validation = env.getBoolValue("GGML_VK_VALIDATION", false);
+    const validation_layers = [_][*:0]const u8{"VK_LAYER_KHRONOS_validation"};
+
     // Application info
-    // Ported from: vk::ApplicationInfo app_info{ "ggml-vulkan", 1, nullptr, 0, api_version };
     const app_info = vk.ApplicationInfo{
         .p_application_name = "ggml-vulkan",
         .application_version = 1,
@@ -193,14 +194,13 @@ pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
     };
 
     // Create instance
-    // Ported from: vk_instance.instance = vk::createInstance(instance_create_info);
     const instance_create_info = vk.InstanceCreateInfo{
         // On macOS/MoltenVK, when VK_KHR_portability_enumeration is enabled,
         // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR must be set.
         .flags = if (portability_enumeration_enabled) .{ .enumerate_portability_khr = true } else .{},
         .p_application_info = &app_info,
-        .enabled_layer_count = 0,
-        .pp_enabled_layer_names = @ptrCast(&[_][*:0]const u8{}),
+        .enabled_layer_count = if (use_validation) 1 else 0,
+        .pp_enabled_layer_names = if (use_validation) @ptrCast(&validation_layers) else null,
         .enabled_extension_count = @intCast(ext_count),
         .pp_enabled_extension_names = if (ext_count > 0) @ptrCast(&enabled_extensions) else null,
     };
@@ -214,11 +214,11 @@ pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
     instance.vki = vk_mod.loadInstanceDispatch(instance.instance, vkb);
 
     // Enumerate physical devices
-    // Ported from: std::vector<vk::PhysicalDevice> devices = vk_instance.instance.enumeratePhysicalDevices();
     const vki = instance.vki.?;
 
     var device_count: u32 = 0;
-    _ = vki.enumeratePhysicalDevices(instance.instance, &device_count, null) catch {
+    _ = vki.enumeratePhysicalDevices(instance.instance, &device_count, null) catch |err| {
+        std.log.err("ggml_vulkan: enumeratePhysicalDevices(count) failed: {s}", .{@errorName(err)});
         return InstanceError.DeviceEnumerationFailed;
     };
 
@@ -232,12 +232,12 @@ pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
         return InstanceError.OutOfMemory;
     };
 
-    _ = vki.enumeratePhysicalDevices(instance.instance, &device_count, instance.physical_devices.ptr) catch {
+    _ = vki.enumeratePhysicalDevices(instance.instance, &device_count, instance.physical_devices.ptr) catch |err| {
+        std.log.err("ggml_vulkan: enumeratePhysicalDevices(list) failed: {s}", .{@errorName(err)});
         return InstanceError.DeviceEnumerationFailed;
     };
 
     // Check for GGML_VK_VISIBLE_DEVICES environment variable
-    // Ported from: char * devices_env = getenv("GGML_VK_VISIBLE_DEVICES");
     const visible_devices_value = env.getStringAlloc(allocator, env.Vars.VISIBLE_DEVICES);
     defer if (visible_devices_value) |value| allocator.free(value);
 
@@ -250,7 +250,6 @@ pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
         // On some hybrid/iGPU+dGPU setups and/or binding mismatches, relying on a
         // narrow PhysicalDeviceType match can hide valid devices.
         //
-        // Ported from: device selection logic in ggml_vk_instance_init (relaxed)
         for (instance.physical_devices, 0..) |phys_device, i| {
             const props = vki.getPhysicalDeviceProperties(phys_device);
 
@@ -292,25 +291,35 @@ pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
 
         // Enumerate device extensions
         var dev_ext_count: u32 = 0;
-        _ = vki.enumerateDeviceExtensionProperties(phys_device, null, &dev_ext_count, null) catch {
-            instance.device_supports_membudget.append(allocator, false) catch {};
+        _ = vki.enumerateDeviceExtensionProperties(phys_device, null, &dev_ext_count, null) catch |err| {
+            std.log.warn("ggml_vulkan: device {} enumerateDeviceExtensionProperties(count) failed: {s}", .{ dev_idx, @errorName(err) });
+            instance.device_supports_membudget.append(allocator, false) catch |append_err| {
+                std.log.debug("ggml_vulkan: device {} device_supports_membudget.append failed: {s}", .{ dev_idx, @errorName(append_err) });
+            };
             continue;
         };
 
         var membudget_supported = false;
         if (dev_ext_count > 0) {
-            const dev_extensions = allocator.alloc(vk.ExtensionProperties, dev_ext_count) catch {
-                instance.device_supports_membudget.append(allocator, false) catch {};
+            const dev_extensions = allocator.alloc(vk.ExtensionProperties, dev_ext_count) catch |err| {
+                std.log.warn("ggml_vulkan: device {} extension list alloc failed: {s}", .{ dev_idx, @errorName(err) });
+                instance.device_supports_membudget.append(allocator, false) catch |append_err| {
+                    std.log.debug("ggml_vulkan: device {} device_supports_membudget.append failed: {s}", .{ dev_idx, @errorName(append_err) });
+                };
                 continue;
             };
             defer allocator.free(dev_extensions);
 
-            _ = vki.enumerateDeviceExtensionProperties(phys_device, null, &dev_ext_count, dev_extensions.ptr) catch {};
-
-            membudget_supported = hasExtension(dev_extensions, "VK_EXT_memory_budget");
+            if (vki.enumerateDeviceExtensionProperties(phys_device, null, &dev_ext_count, dev_extensions.ptr)) |_| {
+                membudget_supported = hasExtension(dev_extensions, "VK_EXT_memory_budget");
+            } else |err| {
+                std.log.warn("ggml_vulkan: device {} enumerateDeviceExtensionProperties(list) failed: {s}", .{ dev_idx, @errorName(err) });
+            }
         }
 
-        instance.device_supports_membudget.append(allocator, membudget_supported) catch {};
+        instance.device_supports_membudget.append(allocator, membudget_supported) catch |err| {
+            std.log.debug("ggml_vulkan: device {} device_supports_membudget.append failed: {s}", .{ dev_idx, @errorName(err) });
+        };
 
         // Print device info
         const props = vki.getPhysicalDeviceProperties(phys_device);
@@ -336,7 +345,12 @@ fn parseVisibleDevicesEnv(
         const trimmed = std.mem.trim(u8, part, " \t\n\r");
         if (trimmed.len == 0) continue;
 
-        const idx = std.fmt.parseInt(usize, trimmed, 10) catch continue;
+        const idx = std.fmt.parseInt(usize, trimmed, 10) catch |err| {
+            if (log_invalid_indices) {
+                std.log.warn("ggml_vulkan: Skipping invalid token '{s}' in GGML_VK_VISIBLE_DEVICES: {s}", .{ trimmed, @errorName(err) });
+            }
+            continue;
+        };
         if (idx >= device_count) {
             if (log_invalid_indices) {
                 std.log.err("ggml_vulkan: Invalid device index {} in GGML_VK_VISIBLE_DEVICES.", .{idx});
@@ -384,9 +398,13 @@ pub fn instanceDeinit() void {
         // Global transfer caches retain VkDevice pointers/handles during teardown,
         // so release them before device_mod.deinitAllDevices invalidates device state.
         const buffer = @import("../memory/buffer.zig");
-        buffer.deinitGlobalPipelinedWriteCache();
-        buffer.deinitGlobalPipelinedCopyCache();
-        buffer.deinitGlobalSyncTransferCache();
+        const write_cache_safe = buffer.deinitGlobalPipelinedWriteCache();
+        const copy_cache_safe = buffer.deinitGlobalPipelinedCopyCache();
+        const transfer_cache_safe = buffer.deinitGlobalSyncTransferCache();
+        if (!write_cache_safe or !copy_cache_safe or !transfer_cache_safe) {
+            std.log.err("vk shutdown: retaining Vulkan instance because transfer resources could not be safely drained", .{});
+            return;
+        }
         buffer.deinitGlobalSyncStagingCache();
 
         device_mod.deinitAllDevices(inst.allocator);
