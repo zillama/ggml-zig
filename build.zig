@@ -3,6 +3,8 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const test_filter = b.option([]const u8, "test-filter", "Run tests whose names contain this string");
+    const test_filters: []const []const u8 = if (test_filter) |filter| &.{filter} else &.{};
 
     const vulkan_headers = b.dependency("vulkan_headers", .{});
     const vulkan_bindings = b.dependency("vulkan", .{
@@ -40,6 +42,7 @@ pub fn build(b: *std.Build) void {
 
     const smoke_tests = b.addTest(.{
         .root_module = smoke_test_mod,
+        .filters = test_filters,
     });
     const run_smoke_tests = b.addRunArtifact(smoke_tests);
 
@@ -55,6 +58,7 @@ pub fn build(b: *std.Build) void {
 
     const vulkan_tests = b.addTest(.{
         .root_module = vulkan_tests_mod,
+        .filters = test_filters,
     });
     const run_vulkan_tests = b.addRunArtifact(vulkan_tests);
 
@@ -95,13 +99,18 @@ fn createVendoredShaderManifestModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
+    // Shader additions must update this generator so existing path-dependency
+    // caches re-evaluate the directory. The scan happens while constructing the
+    // build graph, and a new .spv file alone does not invalidate an older manifest.
+    // (bump: rms_norm_f32_subgroup.spv added)
     const vendored_rel_dir = "src/backends/vulkan/pipeline/shaders/vendored";
     const vendored_dir = b.root.joinString(b.allocator, vendored_rel_dir) catch @panic("OOM");
 
     var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();
 
-    var dir = std.Io.Dir.openDirAbsolute(io, vendored_dir, .{ .iterate = true }) catch |err| {
+    // A package dependency can have a relative build root, so open from its root handle.
+    var dir = b.root.openDir(io, vendored_rel_dir, .{ .iterate = true }) catch |err| {
         std.debug.panic("failed to open vendored shader directory '{s}': {}", .{ vendored_dir, err });
     };
     defer dir.close(io);

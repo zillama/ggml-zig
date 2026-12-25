@@ -1,11 +1,11 @@
 // Operations & Pipeline Selection Module
 //
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 //
 // This module provides GGML operation enumeration and pipeline selection
 // for mapping tensor operations to appropriate Vulkan compute pipelines.
 
 const std = @import("std");
+const ggml_types = @import("../../../types.zig");
 const pipeline = @import("../pipeline/pipeline.zig");
 const push_constants = @import("../pipeline/push_constants.zig");
 
@@ -14,7 +14,6 @@ const push_constants = @import("../pipeline/push_constants.zig");
 // ============================================================================
 
 /// GGML operation types supported by the Vulkan backend
-/// Ported from vendor/llama.cpp/include/ggml.h: `enum ggml_op`
 pub const GgmlOp = enum(u32) {
     none = 0,
     abs = 50,
@@ -147,7 +146,6 @@ pub const GgmlOp = enum(u32) {
 };
 
 /// Unary operation types
-/// Ported from vendor/llama.cpp/ggml/include/ggml.h: `enum ggml_unary_op` (lines 581-603)
 pub const GgmlUnaryOp = enum(u32) {
     abs,
     sgn,
@@ -186,7 +184,6 @@ pub const GgmlUnaryOp = enum(u32) {
 };
 
 /// GLU operation types
-/// Ported from vendor/llama.cpp/include/ggml.h: `enum ggml_glu_op`
 pub const GgmlGluOp = enum(u32) {
     geglu,
     reglu,
@@ -204,7 +201,6 @@ pub const GgmlGluOp = enum(u32) {
 };
 
 /// Scale mode for upscale operations
-/// Ported from vendor/llama.cpp/include/ggml.h: `enum ggml_scale_mode`
 pub const GgmlScaleMode = enum(u32) {
     nearest = 0,
     bilinear = 1,
@@ -212,7 +208,6 @@ pub const GgmlScaleMode = enum(u32) {
 };
 
 /// ROPE mode flags
-/// Ported from vendor/llama.cpp/include/ggml.h: GGML_ROPE_TYPE_*
 pub const RopeType = struct {
     pub const NEOX: u32 = 0x1;
     pub const MROPE: u32 = 0x10;
@@ -239,26 +234,20 @@ pub const RopeType = struct {
 // ============================================================================
 
 /// GGML tensor data types
-/// Ported from vendor/llama.cpp/include/ggml.h: `enum ggml_type`
 pub const GgmlType = enum(u32) {
-    pub fn blockSize(self: GgmlType) u32 {
+    /// Map to `types.ggml_type`, returning null for removed repacked variants and `count`.
+    pub fn toGgmlType(self: GgmlType) ?ggml_types.ggml_type {
         return switch (self) {
-            .q4_0 => 32,
-            .q4_1 => 32,
-            .q5_0 => 32,
-            .q5_1 => 32,
-            .q8_0 => 32,
-            .q8_1 => 32,
-            .q2_k => 256,
-            .q3_k => 256,
-            .q4_k => 32,
-            .q5_k => 256,
-            .q6_k => 256,
-            .iq2_xxs => 256,
-            .iq2_xs => 256,
-            .iq3_xxs => 256,
-            else => 1,
+            .q4_0_4_4, .q4_0_4_8, .q4_0_8_8, .count => null,
+            else => @fromBackingInt(@intCast(@backingInt(self))),
         };
+    }
+
+    // Delegates to `types.ggml_type.blck_size` so Vulkan and core stay in sync;
+    // returns 0 for removed repacked variants and `count`, matching vendor `type_traits`.
+    pub fn blockSize(self: GgmlType) u32 {
+        const t = self.toGgmlType() orelse return 0;
+        return @intCast(t.blck_size());
     }
     f32 = 0,
     f16 = 1,
@@ -296,8 +285,14 @@ pub const GgmlType = enum(u32) {
     q4_0_8_8 = 33,
     tq1_0 = 34,
     tq2_0 = 35,
+    mxfp4 = 39,
+    nvfp4 = 40,
+    q1_0 = 41,
+    q2_0 = 42,
+    f8_e4m3 = 43,
+    ptq1_0 = 143,
 
-    count,
+    count = 144,
 
     /// Check if type is floating point
     pub fn isFloat(self: GgmlType) bool {
@@ -308,11 +303,10 @@ pub const GgmlType = enum(u32) {
     }
 
     /// Check if type is quantized
+    // Delegates to `types.ggml_type.is_quantized`; removed repacked variants return false.
     pub fn isQuantized(self: GgmlType) bool {
-        return switch (self) {
-            .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q8_1, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .q8_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq1_s, .iq4_nl, .iq3_s, .iq2_s, .iq4_xs, .iq1_m, .q4_0_4_4, .q4_0_4_8, .q4_0_8_8, .tq1_0, .tq2_0 => true,
-            else => false,
-        };
+        const t = self.toGgmlType() orelse return false;
+        return t.is_quantized();
     }
 
     /// Check if type is integer
@@ -329,6 +323,7 @@ pub const GgmlType = enum(u32) {
             .f32 => 4,
             .f16 => 2,
             .bf16 => 2,
+            .f8_e4m3 => 1,
             .f64 => 8,
             .i8 => 1,
             .i16 => 2,
@@ -715,15 +710,12 @@ pub fn validateOp(op: GgmlOp, src0_type: GgmlType, src1_type: ?GgmlType, dst_typ
 // ============================================================================
 
 /// Maximum columns for matrix-vector operations
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `mul_mat_vec_max_cols` (line 241)
 pub const MUL_MAT_VEC_MAX_COLS: u32 = 8;
 
 /// Maximum GQA ratio for P021 operations
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `p021_max_gqa_ratio` (line 242)
 pub const P021_MAX_GQA_RATIO: u32 = 8;
 
 /// Number of topk-moe pipeline variants
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 pub const NUM_TOPK_MOE_PIPELINES: u32 = 10;
 
 // ============================================================================
@@ -731,7 +723,6 @@ pub const NUM_TOPK_MOE_PIPELINES: u32 = 10;
 // ============================================================================
 
 /// TopK MoE pipeline modes
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 pub const TopkMoeMode = enum(u32) {
     early_softmax_norm = 0,
     early_softmax = 1,
@@ -867,6 +858,57 @@ test "GgmlType properties" {
     try std.testing.expectEqual(@as(?usize, 4), GgmlType.f32.size());
     try std.testing.expectEqual(@as(?usize, 2), GgmlType.f16.size());
     try std.testing.expectEqual(@as(?usize, null), GgmlType.q4_0.size());
+    try std.testing.expectEqual(@as(u32, ggml_types.GGML_TYPE_COUNT), @backingInt(GgmlType.count));
+
+    const ExpectedTypeInfo = struct { t: GgmlType, blck: u32, quantized: bool };
+    const cases = [_]ExpectedTypeInfo{
+        .{ .t = .f32, .blck = 1, .quantized = false },
+        .{ .t = .f16, .blck = 1, .quantized = false },
+        .{ .t = .bf16, .blck = 1, .quantized = false },
+        .{ .t = .f64, .blck = 1, .quantized = false },
+        .{ .t = .i8, .blck = 1, .quantized = false },
+        .{ .t = .i16, .blck = 1, .quantized = false },
+        .{ .t = .i32, .blck = 1, .quantized = false },
+        .{ .t = .i64, .blck = 1, .quantized = false },
+        .{ .t = .q4_0, .blck = 32, .quantized = true },
+        .{ .t = .q4_1, .blck = 32, .quantized = true },
+        .{ .t = .q5_0, .blck = 32, .quantized = true },
+        .{ .t = .q5_1, .blck = 32, .quantized = true },
+        .{ .t = .q8_0, .blck = 32, .quantized = true },
+        .{ .t = .q8_1, .blck = 32, .quantized = true },
+        .{ .t = .q2_k, .blck = 256, .quantized = true },
+        .{ .t = .q3_k, .blck = 256, .quantized = true },
+        .{ .t = .q4_k, .blck = 256, .quantized = true },
+        .{ .t = .q5_k, .blck = 256, .quantized = true },
+        .{ .t = .q6_k, .blck = 256, .quantized = true },
+        .{ .t = .q8_k, .blck = 256, .quantized = true },
+        .{ .t = .iq2_xxs, .blck = 256, .quantized = true },
+        .{ .t = .iq2_xs, .blck = 256, .quantized = true },
+        .{ .t = .iq3_xxs, .blck = 256, .quantized = true },
+        .{ .t = .iq1_s, .blck = 256, .quantized = true },
+        .{ .t = .iq4_nl, .blck = 32, .quantized = true },
+        .{ .t = .iq3_s, .blck = 256, .quantized = true },
+        .{ .t = .iq2_s, .blck = 256, .quantized = true },
+        .{ .t = .iq4_xs, .blck = 256, .quantized = true },
+        .{ .t = .iq1_m, .blck = 256, .quantized = true },
+        .{ .t = .tq1_0, .blck = 256, .quantized = true },
+        .{ .t = .tq2_0, .blck = 256, .quantized = true },
+        .{ .t = .mxfp4, .blck = 32, .quantized = true },
+        .{ .t = .nvfp4, .blck = 64, .quantized = true },
+        .{ .t = .q1_0, .blck = 128, .quantized = true },
+        .{ .t = .q2_0, .blck = 64, .quantized = true },
+        .{ .t = .f8_e4m3, .blck = 1, .quantized = false },
+        .{ .t = .ptq1_0, .blck = 128, .quantized = true },
+        .{ .t = .q4_0_4_4, .blck = 0, .quantized = false },
+        .{ .t = .q4_0_4_8, .blck = 0, .quantized = false },
+        .{ .t = .q4_0_8_8, .blck = 0, .quantized = false },
+        .{ .t = .count, .blck = 0, .quantized = false },
+    };
+    try std.testing.expectEqual(@typeInfo(GgmlType).@"enum".field_names.len, cases.len);
+    inline for (cases) |c| {
+        try std.testing.expectEqual(c.blck, c.t.blockSize());
+        try std.testing.expectEqual(c.quantized, c.t.isQuantized());
+    }
 }
 
 test "RopeType flags" {

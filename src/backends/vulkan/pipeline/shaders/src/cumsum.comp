@@ -22,6 +22,7 @@ shared FLOAT_TYPE last_sum;
 
 void main() {
     const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
+    if (row >= p.nrows) return;
     const uint tid = gl_LocalInvocationID.x;
 
     const uint i03 = fastdiv(row, p.ne0_12mp, p.ne0_12L);

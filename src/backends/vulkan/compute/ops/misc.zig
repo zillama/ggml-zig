@@ -1,7 +1,6 @@
 // Miscellaneous Operation Implementations
 //
 // sum, argsort, im2col, timestep_embedding, pool, leaky_relu, rwkv, ssm, arange, fill, topk, tri, add_id
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 //
 // Refactor: moved miscellaneous dispatchers from `src/ggml/backends/vulkan/compute/op_impl.zig` -> `src/ggml/backends/vulkan/compute/ops/misc.zig`
 // Reason: keep `op_impl.zig` focused while extracting unrelated ops into dedicated modules.
@@ -39,6 +38,16 @@ fn ceilLog2(value: u32) u32 {
 
     const floor = floorLog2(value);
     return if ((@as(u32, 1) << @intCast(floor)) == value) floor else floor + 1;
+}
+
+fn checkedU32(value: i64) OpError!u32 {
+    if (value <= 0 or value > std.math.maxInt(u32)) return OpError.InvalidTensor;
+    return @intCast(value);
+}
+
+fn checkedU32FromU64(value: u64) OpError!u32 {
+    if (value == 0 or value > std.math.maxInt(u32)) return OpError.InvalidTensor;
+    return @intCast(value);
 }
 
 fn descriptorInfoFromSubbuffer(buf: *buffer.VkBuffer, offset: u64, size: u64) vk.DescriptorBufferInfo {
@@ -86,7 +95,6 @@ pub fn dispatchAddId(
 }
 
 /// Dispatch sum/sum_rows operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_sum_rows`
 pub fn dispatchSum(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -113,6 +121,7 @@ pub fn dispatchSum(
     else
         @intCast(tensorNElements(s0));
 
+    if (s0.dims[3] < 0 or s0.dims[3] > std.math.maxInt(u32)) return OpError.InvalidTensor;
     var pc = push_constants.OpSumRowsPushConstants{
         .n_cols = n_cols,
         .ne01 = @intCast(s0.dims[1]),
@@ -125,6 +134,7 @@ pub fn dispatchSum(
         .nb13 = @intCast(strideInElements(dst.strides[3], type_size)),
         .weight = 1.0,
         .misalign_offsets = try packUnaryMisalign(src_info.elem_offset, dst_info.elem_offset),
+        .nrows = try checkedU32FromU64(tensorNElements(dst)),
     };
 
     const fd12 = push_constants.initFastdivValues(pc.ne01 * pc.ne02);
@@ -141,8 +151,83 @@ pub fn dispatchSum(
     }, std.mem.asBytes(&pc), h.calcStandardElements(tensorNElements(dst)));
 }
 
+/// Dispatch cumulative sum using the vendor cumsum subgroup shader.
+pub fn dispatchCumsum(
+    ctx: *graph.GraphComputeContext,
+    src0: ?*graph.GgmlTensor,
+    dst: *graph.GgmlTensor,
+) OpError!void {
+    const s0 = src0 orelse return OpError.InvalidTensor;
+    if (toVkType(s0.type_) != .f32 or toVkType(dst.type_) != .f32) return OpError.InvalidType;
+
+    const dev = ctx.device orelse return OpError.NoDevice;
+    const p = dev.pipeline_registry.getPipelineForOp(.cumsum, .f32) orelse return OpError.NoPipeline;
+    const type_size = getTypeSize(.f32);
+    if (s0.strides[0] != type_size or dst.strides[0] != type_size) return OpError.InvalidTensor;
+    if (s0.dims[0] != dst.dims[0] or s0.dims[1] != dst.dims[1] or s0.dims[2] != dst.dims[2] or s0.dims[3] != dst.dims[3]) {
+        return OpError.InvalidTensor;
+    }
+    const src_info = try computeMisalignInfo(s0, dev, type_size);
+    const dst_info = try computeMisalignInfo(dst, dev, type_size);
+
+    if (s0.dims[3] < 0 or s0.dims[3] > std.math.maxInt(u32)) return OpError.InvalidTensor;
+    var pc = push_constants.OpSumRowsPushConstants{
+        .n_cols = try checkedU32(s0.dims[0]),
+        .ne01 = try checkedU32(s0.dims[1]),
+        .ne02 = try checkedU32(s0.dims[2]),
+        .nb01 = strideInElements(s0.strides[1], type_size),
+        .nb02 = strideInElements(s0.strides[2], type_size),
+        .nb03 = strideInElements(s0.strides[3], type_size),
+        .nb11 = strideInElements(dst.strides[1], type_size),
+        .nb12 = strideInElements(dst.strides[2], type_size),
+        .nb13 = strideInElements(dst.strides[3], type_size),
+        .weight = 1.0,
+        .misalign_offsets = try packUnaryMisalign(src_info.elem_offset, dst_info.elem_offset),
+        .nrows = try checkedU32FromU64(h.tensorNRows(dst)),
+    };
+
+    const rows_per_outer = std.math.mul(u32, pc.ne01, pc.ne02) catch return OpError.InvalidTensor;
+    const fd12 = push_constants.initFastdivValues(rows_per_outer);
+    pc.ne0_12mp = fd12.mp;
+    pc.ne0_12L = fd12.L;
+    const fd1 = push_constants.initFastdivValues(pc.ne01);
+    pc.ne0_1mp = fd1.mp;
+    pc.ne0_1L = fd1.L;
+
+    try dispatchPipeline(ctx, p, &.{ src_info.info, dst_info.info }, std.mem.asBytes(&pc), h.calcStandardElements(h.tensorNRows(dst)));
+}
+
+/// Dispatch lower-triangular matrix solve using a shape-specialized Vulkan pipeline.
+pub fn dispatchSolveTri(
+    ctx: *graph.GraphComputeContext,
+    src0: ?*graph.GgmlTensor,
+    src1: ?*graph.GgmlTensor,
+    dst: *graph.GgmlTensor,
+) OpError!void {
+    const a = src0 orelse return OpError.InvalidTensor;
+    const b = src1 orelse return OpError.InvalidTensor;
+    if (toVkType(a.type_) != .f32 or toVkType(b.type_) != .f32 or toVkType(dst.type_) != .f32) {
+        return OpError.InvalidType;
+    }
+    if (a.dims[0] == 0 or a.dims[0] != a.dims[1] or b.dims[1] != a.dims[0]) return OpError.InvalidTensor;
+    if (dst.dims[0] != b.dims[0] or dst.dims[1] != b.dims[1] or dst.dims[2] != b.dims[2] or dst.dims[3] != b.dims[3]) {
+        return OpError.InvalidTensor;
+    }
+    if (a.dims[2] != b.dims[2] or a.dims[3] != b.dims[3]) return OpError.InvalidTensor;
+
+    const n = try checkedU32(a.dims[0]);
+    const k = try checkedU32(b.dims[0]);
+    if (dst.dims[2] <= 0 or dst.dims[3] <= 0) return OpError.InvalidTensor;
+    const dev = ctx.device orelse return OpError.NoDevice;
+    const p = dev.pipeline_registry.getOrCreateSolveTriPipeline(n, k) orelse return OpError.NoPipeline;
+    var pc = h.initBinaryPushConstants(a, b, dst);
+    const batch_count = std.math.mul(u64, @intCast(dst.dims[2]), @intCast(dst.dims[3])) catch return OpError.InvalidTensor;
+    if (batch_count == 0) return OpError.InvalidTensor;
+
+    try h.opDispatchBinaryPc(ctx, p, a, b, dst, &pc, h.calcStandardElements(batch_count));
+}
+
 /// Dispatch argsort operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_argsort`
 pub fn dispatchArgsort(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -196,7 +281,7 @@ pub fn dispatchArgsort(
         const scratch_size = @as(u64, ncols_padded) * @as(u64, nrows) * 2 * @sizeOf(i32);
 
         if (ctx.prealloc_x_need_sync) {
-            context_mod.sync_buffers(null, compute_ctx, false, vkd) catch return OpError.DispatchFailed;
+            context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("argsort.pre_sync", err);
             ctx.prealloc_x_need_sync = false;
         }
 
@@ -214,7 +299,7 @@ pub fn dispatchArgsort(
     });
 
     if (!use_small) {
-        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch return OpError.DispatchFailed;
+        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("argsort.pass_sync", err);
 
         var outer = dev.max_workgroup_size_log2;
         while (outer < ncols_padded_log2) : (outer += 1) {
@@ -239,7 +324,7 @@ pub fn dispatchArgsort(
                     @min(nrows, max_groups_y),
                     1,
                 });
-                context_mod.sync_buffers(null, compute_ctx, false, vkd) catch return OpError.DispatchFailed;
+                context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("argsort.inner_sync", err);
             }
         }
 
@@ -248,7 +333,6 @@ pub fn dispatchArgsort(
 }
 
 /// Dispatch im2col operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_im2col` (line 10448)
 pub fn dispatchIm2Col(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -325,7 +409,6 @@ pub fn dispatchIm2Col(
 }
 
 /// Dispatch timestep embedding
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_timestep_embedding`
 pub fn dispatchTimestepEmbedding(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -356,7 +439,6 @@ pub fn dispatchTimestepEmbedding(
 }
 
 /// Dispatch pooling operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_pool_2d`
 pub fn dispatchPool(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -409,7 +491,6 @@ pub fn dispatchPool(
 }
 
 /// Dispatch leaky ReLU
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_leaky_relu` (line 10687)
 pub fn dispatchLeakyRelu(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -442,7 +523,6 @@ pub fn dispatchLeakyRelu(
 }
 
 /// Dispatch RWKV WKV6 operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_rwkv_wkv6`
 /// Note: WKV kernels are specialized for RWKV models. Returns NoPipeline if not available.
 pub fn dispatchRwkvWkv6(
     ctx: *graph.GraphComputeContext,
@@ -463,7 +543,6 @@ pub fn dispatchRwkvWkv6(
 }
 
 /// Dispatch RWKV WKV7 operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_rwkv_wkv7`
 pub fn dispatchRwkvWkv7(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -483,7 +562,6 @@ pub fn dispatchRwkvWkv7(
 }
 
 /// Dispatch SSM convolution
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_ssm_conv`
 /// Note: SSM kernels are specialized for Mamba models. Returns NoPipeline if not available.
 pub fn dispatchSsmConv(
     ctx: *graph.GraphComputeContext,
@@ -500,7 +578,6 @@ pub fn dispatchSsmConv(
 }
 
 /// Dispatch SSM scan
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_ssm_scan`
 pub fn dispatchSsmScan(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -520,7 +597,6 @@ pub fn dispatchSsmScan(
 }
 
 /// Dispatch arange operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_arange` (line 9720)
 pub fn dispatchArange(
     ctx: *graph.GraphComputeContext,
     dst: *graph.GgmlTensor,
@@ -550,7 +626,6 @@ pub fn dispatchArange(
 }
 
 /// Dispatch fill operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_fill` (line 9741)
 pub fn dispatchFill(
     ctx: *graph.GraphComputeContext,
     dst: *graph.GgmlTensor,
@@ -578,7 +653,6 @@ pub fn dispatchFill(
 }
 
 /// Dispatch top-k operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_topk`
 pub fn dispatchTopK(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -608,7 +682,7 @@ pub fn dispatchTopK(
     };
 
     if (ctx.prealloc_x_need_sync) {
-        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch return OpError.DispatchFailed;
+        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("top_k.pre_sync", err);
         ctx.prealloc_x_need_sync = false;
     }
 
@@ -697,7 +771,7 @@ pub fn dispatchTopK(
         num_elements = num_dst_elements;
         dbl_buf_index ^= 1;
         if (num_elements > k) {
-            context_mod.sync_buffers(null, compute_ctx, false, vkd) catch return OpError.DispatchFailed;
+            context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("top_k.pass_sync", err);
         }
         done_one_iter = true;
     }
@@ -706,7 +780,6 @@ pub fn dispatchTopK(
 }
 
 /// Dispatch triangular matrix operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: tri shader
 pub fn dispatchTri(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -723,6 +796,9 @@ pub fn dispatchTri(
 
     const ne = tensorNElements(s0);
     var pc = h.initUnaryPushConstants(s0, dst);
+    // op_params[0] holds `ggml_tri_type` as i32; the shader decodes it with
+    // `floatBitsToInt(p.param1)`, so pass the raw bits through param1.
+    pc.param1 = @bitCast(dst.op_params[0]);
 
     try dispatchPipeline(ctx, p, &.{
         getBufferInfo(s0, ctx.device.?),

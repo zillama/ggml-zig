@@ -1,5 +1,4 @@
 // Vulkan push constant structures for compute shaders
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 864-1344)
 //
 // Push constants provide a small, fast way to pass per-dispatch data to shaders.
 // Vulkan guarantees at least 128 bytes; ggml relies on this limit.
@@ -38,7 +37,6 @@ fn expectFieldOffset(comptime T: type, comptime field_name: []const u8, comptime
 // Mat-Vec Fusion Flags
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 873-876)
 // Flags for fused mat-vec operations with bias and scale
 pub const MatVecFusionFlags = packed struct(u32) {
     bias0: bool = false, // 0x1
@@ -62,7 +60,6 @@ pub const MatVecFusionFlags = packed struct(u32) {
 // Matrix Multiplication Push Constants
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 864-876)
 // struct vk_mat_mat_push_constants
 pub const MatMatPushConstants = extern struct {
     M: u32 = 0,
@@ -82,7 +79,6 @@ pub const MatMatPushConstants = extern struct {
     padded_N: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 878-891)
 // struct vk_mat_vec_push_constants
 pub const MatVecPushConstants = extern struct {
     ncols: u32 = 0,
@@ -99,7 +95,6 @@ pub const MatVecPushConstants = extern struct {
     broadcast3: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 893-901)
 // struct vk_mat_vec_p021_push_constants
 pub const MatVecP021PushConstants = extern struct {
     ncols_x: u32 = 0,
@@ -111,7 +106,6 @@ pub const MatVecP021PushConstants = extern struct {
     fusion_flags: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 903-917)
 // struct vk_mat_vec_nc_push_constants
 pub const MatVecNcPushConstants = extern struct {
     ncols_x: u32 = 0,
@@ -129,7 +123,6 @@ pub const MatVecNcPushConstants = extern struct {
     fusion_flags: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 919-924)
 // struct vk_mat_mat_id_push_constants
 pub const MatMatIdPushConstants = extern struct {
     M: u32 = 0,
@@ -148,7 +141,6 @@ pub const MatMatIdPushConstants = extern struct {
     padded_N: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 926-937)
 // struct vk_mat_vec_id_push_constants
 pub const MatVecIdPushConstants = extern struct {
     ncols: u32 = 0,
@@ -163,8 +155,6 @@ pub const MatVecIdPushConstants = extern struct {
     ne11: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
-// `ggml_vk_quantize_q8_1` push constant payload.
 pub const QuantizeQ8_1PushConstants = extern struct {
     ne: u32 = 0,
 };
@@ -173,7 +163,6 @@ pub const QuantizeQ8_1PushConstants = extern struct {
 // Flash Attention Push Constants
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 939-978)
 // struct vk_flash_attn_push_constants
 // Must fit in 128 bytes (static_assert in vendor code)
 pub const FlashAttnPushConstants = extern struct {
@@ -226,7 +215,6 @@ pub const FlashAttnPushConstants = extern struct {
 // Generic Operation Push Constants
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_op_push_constants`
 // Basic elementwise ops (generic_head.glsl)
 pub const OpPushConstants = extern struct {
     KX: u32 = 0,
@@ -235,7 +223,6 @@ pub const OpPushConstants = extern struct {
     param2: f32 = 0.0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 988-995)
 // struct vk_op_glu_push_constants
 pub const OpGluPushConstants = extern struct {
     N: u32 = 0,
@@ -251,11 +238,9 @@ pub const OpGluPushConstants = extern struct {
 // Alias for compatibility
 pub const GluPushConstants = OpGluPushConstants;
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_op_diag_mask_push_constants`
 // Note: this must match `vendor/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders/diag_mask_inf.comp`.
 pub const DiagMaskPushConstants = OpDiagMaskPushConstants;
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1199-1217)
 // struct vk_op_soft_max_push_constants
 pub const SoftMaxPushConstants = extern struct {
     ncols: u32 = 0, // KX in vendor
@@ -277,7 +262,6 @@ pub const SoftMaxPushConstants = extern struct {
     has_sinks: u32 = 0, // Added: matches vendor
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 997-1009)
 // struct vk_op_unary_push_constants
 // Must fit in 128 bytes (static_assert in vendor code)
 pub const OpUnaryPushConstants = extern struct {
@@ -322,7 +306,6 @@ pub const OpUnaryPushConstants = extern struct {
     }
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1043-1054)
 // struct vk_op_pad_push_constants
 pub const OpPadPushConstants = extern struct {
     ne: u32 = 0,
@@ -354,7 +337,6 @@ pub const OpPadPushConstants = extern struct {
     rp3: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_op_binary_push_constants`
 pub const OpBinaryPushConstants = extern struct {
     ne: u32 = 0,
     ne00: u32 = 0,
@@ -387,7 +369,6 @@ pub const OpBinaryPushConstants = extern struct {
     param3: i32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1137-1148)
 // struct vk_op_multi_add_push_constants
 pub const OpMultiAddPushConstants = extern struct {
     // shape for dst
@@ -417,7 +398,6 @@ pub const OpMultiAddPushConstants = extern struct {
 // Specialized Operation Push Constants
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1150-1155)
 // struct vk_op_topk_moe_push_constants
 pub const OpTopkMoePushConstants = extern struct {
     n_rows: u32 = 0,
@@ -426,7 +406,6 @@ pub const OpTopkMoePushConstants = extern struct {
     clamp_max: f32 = 0.0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1157-1164)
 // struct vk_op_add_id_push_constants
 pub const OpAddIdPushConstants = extern struct {
     ne0: u32 = 0,
@@ -437,7 +416,6 @@ pub const OpAddIdPushConstants = extern struct {
     s21: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1166-1170)
 // struct vk_op_diag_mask_push_constants
 pub const OpDiagMaskPushConstants = extern struct {
     ncols: u32 = 0,
@@ -445,7 +423,6 @@ pub const OpDiagMaskPushConstants = extern struct {
     n_past: i32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1172-1192)
 // struct vk_op_rope_push_constants
 pub const OpRopePushConstants = extern struct {
     rope_mode: u32 = 0,
@@ -522,14 +499,12 @@ comptime {
     expectFieldOffset(OpRopePushConstants, "set_rows_stride", 84, "vk_op_rope_push_constants.set_rows_stride");
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1194-1197)
 // struct vk_op_rms_norm_mul_rope_push_constants - fused operation
 pub const OpRmsNormMulRopePushConstants = extern struct {
     bin: OpBinaryPushConstants = .{},
     rope: OpRopePushConstants = .{},
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1199-1217)
 // struct vk_op_soft_max_push_constants
 pub const OpSoftMaxPushConstants = extern struct {
     KX: u32 = 0,
@@ -551,7 +526,6 @@ pub const OpSoftMaxPushConstants = extern struct {
     has_sinks: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1219-1229)
 // struct vk_op_argsort_push_constants
 pub const OpArgsortPushConstants = extern struct {
     ncols: u32 = 0,
@@ -565,7 +539,6 @@ pub const OpArgsortPushConstants = extern struct {
     inner_end: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_op_sum_rows_push_constants`
 pub const OpSumRowsPushConstants = extern struct {
     n_cols: u32 = 0,
     ne01: u32 = 0,
@@ -582,9 +555,9 @@ pub const OpSumRowsPushConstants = extern struct {
     ne0_12L: u32 = 0,
     ne0_1mp: u32 = 0,
     ne0_1L: u32 = 0,
+    nrows: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1231-1239)
 // struct vk_op_topk_push_constants
 pub const OpTopkPushConstants = extern struct {
     orig_ncols: u32 = 0,
@@ -596,7 +569,6 @@ pub const OpTopkPushConstants = extern struct {
     last_pass: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1241-1253)
 // struct vk_op_im2col_push_constants
 pub const OpIm2ColPushConstants = extern struct {
     dst_addr: u64 = 0,
@@ -619,7 +591,6 @@ pub const OpIm2ColPushConstants = extern struct {
     d1: i32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1255-1285)
 // struct vk_op_im2col_3d_push_constants
 pub const OpIm2Col3dPushConstants = extern struct {
     dst_addr: u64 = 0,
@@ -653,7 +624,6 @@ pub const OpIm2Col3dPushConstants = extern struct {
     misalign_offsets: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1287-1291)
 // struct vk_op_timestep_embedding_push_constants
 pub const OpTimestepEmbeddingPushConstants = extern struct {
     nb1: u32 = 0,
@@ -661,7 +631,6 @@ pub const OpTimestepEmbeddingPushConstants = extern struct {
     max_period: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1293-1306)
 // struct vk_op_conv_transpose_1d_push_constants
 pub const OpConvTranspose1dPushConstants = extern struct {
     Cout: u32 = 0,
@@ -676,7 +645,6 @@ pub const OpConvTranspose1dPushConstants = extern struct {
     s0: i32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1308-1317)
 // struct vk_op_pool2d_push_constants
 pub const OpPool2dPushConstants = extern struct {
     IW: u32 = 0,
@@ -694,7 +662,6 @@ pub const OpPool2dPushConstants = extern struct {
     p1: i32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1319-1324)
 // struct vk_op_rwkv_wkv6_push_constants
 pub const OpRwkvWkv6PushConstants = extern struct {
     B: u32 = 0,
@@ -703,7 +670,6 @@ pub const OpRwkvWkv6PushConstants = extern struct {
     H: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1326-1331)
 // struct vk_op_rwkv_wkv7_push_constants
 pub const OpRwkvWkv7PushConstants = extern struct {
     B: u32 = 0,
@@ -712,7 +678,6 @@ pub const OpRwkvWkv7PushConstants = extern struct {
     H: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1332-1338)
 // struct vk_op_ssm_scan_push_constants
 pub const OpSsmScanPushConstants = extern struct {
     nb02: u32 = 0,
@@ -733,7 +698,6 @@ pub const OpSsmScanPushConstants = extern struct {
     n_tok: u32 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1339-1344)
 // struct vk_op_ssm_conv_push_constants
 pub const OpSsmConvPushConstants = extern struct {
     nb01: u32 = 0,
@@ -753,7 +717,6 @@ pub const OpSsmConvPushConstants = extern struct {
 // Fast Division Helper
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 1096-1108)
 // Computes magic multiplier and shift for fast division in shaders.
 // See https://gmplib.org/~tege/divcnst-pldi94.pdf figure 4.1.
 // Division n/d = (mulhi(n, mp) + n) >> L
@@ -821,11 +784,7 @@ pub fn pushConstantData(pc: anytype) [*]const u8 {
 // Command Buffer Helper
 // =============================================================================
 
-// Record push constants to command buffer
-// Ported from vendor line 5860:
-// subctx->s->buffer.pushConstants(pipeline->layout, vk::ShaderStageFlagBits::eCompute, 0, ...)
 /// Record vkCmdPushConstants command to command buffer
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: push constant usage in dispatch_pipeline
 pub fn cmdPushConstants(
     command_buffer: vk.CommandBuffer,
     pipeline_layout: vk.PipelineLayout,
@@ -988,14 +947,17 @@ test "push_constants: sum rows layout keeps weight and fastdiv tail packed" {
         .misalign_offsets = 3,
         .ne0_12mp = 17,
         .ne0_1L = 4,
+        .nrows = 513,
     };
 
-    try std.testing.expectEqual(@as(usize, 60), @sizeOf(OpSumRowsPushConstants));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(OpSumRowsPushConstants));
     try std.testing.expectEqual(@as(usize, 36), @offsetOf(OpSumRowsPushConstants, "weight"));
     try std.testing.expectEqual(@as(usize, 44), @offsetOf(OpSumRowsPushConstants, "ne0_12mp"));
     try std.testing.expectEqual(@as(f32, 0.5), pc.weight);
     try std.testing.expectEqual(@as(u32, 17), pc.ne0_12mp);
     try std.testing.expectEqual(@as(u32, 4), pc.ne0_1L);
+    try std.testing.expectEqual(@as(usize, 60), @offsetOf(OpSumRowsPushConstants, "nrows"));
+    try std.testing.expectEqual(@as(u32, 513), pc.nrows);
 }
 
 test "pushConstantSize" {

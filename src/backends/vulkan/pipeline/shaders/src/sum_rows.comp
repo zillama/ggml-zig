@@ -16,6 +16,7 @@ shared FLOAT_TYPE tmp[BLOCK_SIZE];
 
 void main() {
     const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
+    if (row >= p.nrows) return;
     const uint col = gl_LocalInvocationID.x;
     const float weight = p.weight;
 

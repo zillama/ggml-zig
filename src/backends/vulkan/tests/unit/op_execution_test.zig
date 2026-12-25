@@ -81,8 +81,29 @@ fn fillTensorF32Const(tensor: *ggml.ggml_tensor_struct, allocator: std.mem.Alloc
     tensor.data = @ptrCast(data.ptr);
 }
 
+fn f32ToBf16(value: f32) u16 {
+    const bits: u32 = @bitCast(value);
+    const round_to_even = @as(u32, 0x7fff) + ((bits >> 16) & 1);
+    return @truncate((bits + round_to_even) >> 16);
+}
+
+fn fillTensorBf16(tensor: *ggml.ggml_tensor_struct, allocator: std.mem.Allocator, values: []const f32) !void {
+    const num_elements = @as(usize, @intCast(tensor.dims[0] * tensor.dims[1] * tensor.dims[2] * tensor.dims[3]));
+    const data = try allocator.alloc(u16, num_elements);
+
+    for (data, 0..) |*elem, i| {
+        elem.* = f32ToBf16(if (i < values.len) values[i] else 0.0);
+    }
+
+    tensor.data = @ptrCast(data.ptr);
+}
+
 fn freeTensorF32Data(allocator: std.mem.Allocator, tensor: *ggml.ggml_tensor_struct, len: usize) void {
     allocator.free(@as([*]f32, @ptrCast(@alignCast(tensor.data.?)))[0..len]);
+}
+
+fn freeTensorBf16Data(allocator: std.mem.Allocator, tensor: *ggml.ggml_tensor_struct, len: usize) void {
+    allocator.free(@as([*]u16, @ptrCast(@alignCast(tensor.data.?)))[0..len]);
 }
 
 fn setTensorParamF32(tensor: *ggml.ggml_tensor_struct, index: usize, value: f32) void {
@@ -247,6 +268,49 @@ test "op_execution: MUL operation with real data" {
     try std.testing.expectApproxEqAbs(@as(f32, 30.0), result[1], 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 40.0), result[2], 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 50.0), result[3], 0.001);
+}
+
+test "op_execution: Qwen4 F32 MUL BF16 broadcast weights" {
+    const allocator = std.testing.allocator;
+
+    try instance.instanceInit(allocator);
+    defer instance.instanceDeinit();
+
+    _ = try backend.getRegistry(allocator);
+    defer backend.deinitRegistry();
+
+    const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+    const ctx = try ensureTestBufferContext(allocator, dev);
+
+    const tensor_a = try createTensor(allocator, .F32, .{ 4, 3, 1, 1 });
+    defer allocator.destroy(tensor_a);
+    try fillTensorF32(tensor_a, allocator, &.{ 2, 3, 4, 5, 1, 2, 3, 4, 5, 4, 3, 2 });
+    defer freeTensorF32Data(allocator, tensor_a, 12);
+
+    const tensor_b = try createTensor(allocator, .BF16, .{ 4, 1, 1, 1 });
+    defer allocator.destroy(tensor_b);
+    try fillTensorBf16(tensor_b, allocator, &.{ 10, 20, 30, 40 });
+    defer freeTensorBf16Data(allocator, tensor_b, 4);
+
+    const tensor_c = try createTensor(allocator, .F32, .{ 4, 3, 1, 1 });
+    defer allocator.destroy(tensor_c);
+
+    _ = try ctx.allocateAndUpload(tensor_a);
+    _ = try ctx.allocateAndUpload(tensor_b);
+    _ = try ctx.allocateForTensor(tensor_c);
+
+    var exec_ctx = try test_exec.TestExecutionContext.init(allocator);
+    defer exec_ctx.deinit();
+
+    try exec_ctx.executeBinaryOp(.mul, tensor_a, tensor_b, tensor_c);
+
+    const result = try readTensorF32(tensor_c, ctx);
+    defer allocator.free(result);
+
+    const expected: [12]f32 = .{ 20, 60, 120, 200, 10, 40, 90, 160, 50, 80, 90, 80 };
+    for (expected, result) |want, got| {
+        try std.testing.expectApproxEqAbs(want, got, 0.001);
+    }
 }
 
 test "op_execution: SUB operation with real data" {
@@ -2701,6 +2765,78 @@ test "op_execution: SUM_ROWS (sum reduction along rows)" {
 
     for (result, expected_sum) |val, exp| {
         try std.testing.expectApproxEqAbs(exp, val, 0.001);
+    }
+}
+
+test "op_execution: CUMSUM accumulates independently across rows" {
+    const allocator = std.testing.allocator;
+    try instance.instanceInit(allocator);
+    defer instance.instanceDeinit();
+
+    _ = try backend.getRegistry(allocator);
+    defer backend.deinitRegistry();
+
+    const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+    const ctx = try ensureTestBufferContext(allocator, dev);
+
+    const input = try createTensor(allocator, .F32, .{ 4, 2, 1, 1 });
+    defer allocator.destroy(input);
+    try fillTensorF32(input, allocator, &.{ 1, 2, 3, 4, 10, 20, 30, 40 });
+    defer freeTensorF32Data(allocator, input, 8);
+
+    const output = try createTensor(allocator, .F32, .{ 4, 2, 1, 1 });
+    defer allocator.destroy(output);
+    _ = try ctx.allocateAndUpload(input);
+    _ = try ctx.allocateForTensor(output);
+
+    var exec_ctx = try test_exec.TestExecutionContext.init(allocator);
+    defer exec_ctx.deinit();
+    try exec_ctx.executeUnaryOp(.cumsum, input, output);
+
+    const result = try readTensorF32(output, ctx);
+    defer allocator.free(result);
+    const expected = [_]f32{ 1, 3, 6, 10, 10, 30, 60, 100 };
+    for (result, expected) |actual, want| {
+        try std.testing.expectApproxEqAbs(want, actual, 0.001);
+    }
+}
+
+test "op_execution: SOLVE_TRI solves multiple right-hand sides" {
+    const allocator = std.testing.allocator;
+    try instance.instanceInit(allocator);
+    defer instance.instanceDeinit();
+
+    _ = try backend.getRegistry(allocator);
+    defer backend.deinitRegistry();
+
+    const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+    const ctx = try ensureTestBufferContext(allocator, dev);
+
+    const matrix = try createTensor(allocator, .F32, .{ 3, 3, 1, 1 });
+    defer allocator.destroy(matrix);
+    try fillTensorF32(matrix, allocator, &.{ 2, 0, 0, 3, 1, 0, 1, -1, 4 });
+    defer freeTensorF32Data(allocator, matrix, 9);
+
+    const rhs = try createTensor(allocator, .F32, .{ 2, 3, 1, 1 });
+    defer allocator.destroy(rhs);
+    try fillTensorF32(rhs, allocator, &.{ 2, 4, 5, 7, 10, 0 });
+    defer freeTensorF32Data(allocator, rhs, 6);
+
+    const output = try createTensor(allocator, .F32, .{ 2, 3, 1, 1 });
+    defer allocator.destroy(output);
+    _ = try ctx.allocateAndUpload(matrix);
+    _ = try ctx.allocateAndUpload(rhs);
+    _ = try ctx.allocateForTensor(output);
+
+    var exec_ctx = try test_exec.TestExecutionContext.init(allocator);
+    defer exec_ctx.deinit();
+    try exec_ctx.executeBinaryOp(.solve_tri, matrix, rhs, output);
+
+    const result = try readTensorF32(output, ctx);
+    defer allocator.free(result);
+    const expected = [_]f32{ 1, 2, 2, 1, 2.75, -0.25 };
+    for (result, expected) |actual, want| {
+        try std.testing.expectApproxEqAbs(want, actual, 0.001);
     }
 }
 

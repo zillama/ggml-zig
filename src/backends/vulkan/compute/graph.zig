@@ -1,6 +1,5 @@
 // Graph Compute Module
 //
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 //
 // This module provides the main graph compute execution logic,
 // including operation dispatch and node scheduling.
@@ -52,13 +51,31 @@ pub const GraphComputeError = error{
 fn mapOpError(err: op_impl.OpError) GraphComputeError {
     return switch (err) {
         op_impl.OpError.NoDevice => GraphComputeError.NoDevice,
-        op_impl.OpError.NoPipeline => GraphComputeError.DispatchFailed,
+        op_impl.OpError.NoPipeline => blk: {
+            std.log.debug("vk graph mapOpError: mapping OpError.NoPipeline -> GraphComputeError.DispatchFailed", .{});
+            break :blk GraphComputeError.DispatchFailed;
+        },
         op_impl.OpError.InvalidTensor => GraphComputeError.InvalidTensor,
-        op_impl.OpError.InvalidType => GraphComputeError.InvalidTensor,
+        op_impl.OpError.InvalidType => blk: {
+            std.log.debug("vk graph mapOpError: mapping OpError.InvalidType -> GraphComputeError.InvalidTensor", .{});
+            break :blk GraphComputeError.InvalidTensor;
+        },
         op_impl.OpError.DispatchFailed => GraphComputeError.DispatchFailed,
+        op_impl.OpError.SyncFailed => GraphComputeError.SyncFailed,
         op_impl.OpError.OutOfMemory => GraphComputeError.OutOfMemory,
         op_impl.OpError.NotImplemented => GraphComputeError.UnsupportedOp,
     };
+}
+
+fn logAndMapSyncError(stage: []const u8, err: anyerror) GraphComputeError {
+    std.log.err("vk graph sync failed stage={s}: {s}", .{ stage, @errorName(err) });
+    return GraphComputeError.SyncFailed;
+}
+
+fn logAndMapHazardError(stage: []const u8, err: anyerror) GraphComputeError {
+    if (err == error.OutOfMemory) return GraphComputeError.OutOfMemory;
+    std.log.err("vk graph hazard tracking failed stage={s}: {s}", .{ stage, @errorName(err) });
+    return GraphComputeError.DispatchFailed;
 }
 
 // ============================================================================
@@ -66,7 +83,6 @@ fn mapOpError(err: op_impl.OpError) GraphComputeError {
 // ============================================================================
 
 /// Per-tensor context during graph compute
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: tensor_ctx pattern
 pub const TensorContext = struct {
     /// Associated buffer for this tensor
     buffer: ?*buffer.VkBuffer = null,
@@ -83,6 +99,11 @@ pub const TensorContext = struct {
     /// Whether this tensor is an output
     is_output: bool = false,
 };
+
+test "graph: operation synchronization errors remain fatal" {
+    try std.testing.expect(mapOpError(op_impl.OpError.SyncFailed) == GraphComputeError.SyncFailed);
+    try std.testing.expect(mapOpError(op_impl.OpError.DispatchFailed) == GraphComputeError.DispatchFailed);
+}
 
 const UnsyncedRange = struct {
     base: u64,
@@ -114,7 +135,6 @@ pub const BuildGraphPhasePerfStats = struct {
 // ============================================================================
 
 /// Context for executing a computation graph
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_context` (partial)
 pub const GraphComputeContext = struct {
     // Device reference
     device: ?*device_mod.VkDevice = null,
@@ -132,7 +152,6 @@ pub const GraphComputeContext = struct {
     tensor_ctxs: std.ArrayList(TensorContext),
 
     // Unsynced ranges for dependency tracking.
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `unsynced_nodes_written/read`.
     // Refactor: bucketed by VkBuffer to avoid scanning unrelated buffers during overlap checks.
     unsynced_nodes_written: std.ArrayList(UnsyncedBufferRanges),
     unsynced_nodes_read: std.ArrayList(UnsyncedBufferRanges),
@@ -159,8 +178,6 @@ pub const GraphComputeContext = struct {
     // Almost ready fence pending flag
     almost_ready_fence_pending: bool = false,
 
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
-    // `ggml_backend_vk_context::prealloc_x*`
     // Scratch buffer reserved for multi-pass reductions such as topk.
     prealloc_size_x: u64 = 0,
     prealloc_x: ?*buffer.VkBuffer = null,
@@ -437,7 +454,6 @@ const max_unsynced_ranges: usize = 2048;
 // GGML Graph and Tensor Types
 // ============================================================================
 
-// Ported from vendor/llama.cpp/ggml/include/ggml.h
 // Use real GGML types instead of placeholders
 
 /// GGML computation graph (from ggml.zig)
@@ -452,7 +468,6 @@ pub const GgmlTensor = ggml.ggml_tensor_struct;
 // ============================================================================
 
 /// Check if an operation is supported by the Vulkan backend
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_op_supports_incontiguous` check pattern
 pub fn isOpSupported(op: ops.GgmlOp, device: *const device_mod.VkDevice) bool {
     _ = device; // Would check device capabilities
 
@@ -497,7 +512,6 @@ pub fn isOpSupported(op: ops.GgmlOp, device: *const device_mod.VkDevice) bool {
 }
 
 /// Check if operation is empty (no-op)
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_op_is_empty` check
 pub fn isOpEmpty(op: ops.GgmlOp) bool {
     return switch (op) {
         .none, .view, .reshape, .permute, .transpose => true,
@@ -516,7 +530,7 @@ fn insertComputeBarrier(ctx: *GraphComputeContext) GraphComputeError!void {
     const barrier_dev = ctx.device orelse return GraphComputeError.NoDevice;
     const barrier_vkd = barrier_dev.vkd orelse return GraphComputeError.NoDevice;
     const barrier_subctx = ctx.compute_ctx orelse return GraphComputeError.NoComputeContext;
-    context_mod.sync_buffers(null, barrier_subctx, false, barrier_vkd) catch return GraphComputeError.SyncFailed;
+    context_mod.sync_buffers(null, barrier_subctx, false, barrier_vkd) catch |err| return logAndMapSyncError("insertComputeBarrier.sync_buffers", err);
 }
 
 fn toVkOp(op: types.ggml_op) ?ops.GgmlOp {
@@ -605,7 +619,6 @@ fn toVkOp(op: types.ggml_op) ?ops.GgmlOp {
 }
 
 /// Build graph for a single node - dispatches the appropriate operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_build_graph` (line 11635)
 ///
 /// Returns true if work was enqueued, false if node was skipped
 pub fn buildGraph(
@@ -662,7 +675,6 @@ pub fn buildGraph(
     const src4 = node.src[4];
 
     // Synchronization: only insert a full memory barrier when a real hazard is detected.
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: dependency tracking in `ggml_vk_build_graph`.
     {
         const hazard_check_timer = startBuildPerfTimer(ctx.trace_perf);
         const dev = ctx.device orelse return GraphComputeError.NoDevice;
@@ -686,7 +698,7 @@ pub fn buildGraph(
             const writes_to_memory = (ctx.fused_ops_write_mask & bit) != 0;
 
             if (writes_to_memory) {
-                const dst_tr = getTensorRangeTracked(ctx, buf_ctx, cur_node) catch return GraphComputeError.OutOfMemory;
+                const dst_tr = getTensorRangeTracked(ctx, buf_ctx, cur_node) catch |err| return logAndMapHazardError("detect.dst_range", err);
                 const unsynced_read = ctx.unsynced_nodes_read.items[0..ctx.unsynced_nodes_read_active];
                 const unsynced_written = ctx.unsynced_nodes_written.items[0..ctx.unsynced_nodes_written_active];
                 if (overlapsAnyBuckets(dst_tr, unsynced_read, &ctx.unsynced_nodes_read_bucket_map) or
@@ -699,7 +711,7 @@ pub fn buildGraph(
 
             for (cur_node.src) |src_opt| {
                 const src_t = src_opt orelse continue;
-                const src_tr = getTensorRangeTracked(ctx, buf_ctx, src_t) catch return GraphComputeError.OutOfMemory;
+                const src_tr = getTensorRangeTracked(ctx, buf_ctx, src_t) catch |err| return logAndMapHazardError("detect.src_range", err);
                 const unsynced_written = ctx.unsynced_nodes_written.items[0..ctx.unsynced_nodes_written_active];
 
                 // DEBUG: Trace why sync is not detected for MUL->MUL_MAT
@@ -768,14 +780,14 @@ pub fn buildGraph(
             const forced_sync_timer = startBuildPerfTimer(ctx.trace_perf);
             clearTrackedHazardState(ctx);
             if (env.getBoolValue("GGML_VK_LEGACY_FORCED_SYNC", false)) {
-                context_mod.ctx_end(subctx, vkd) catch return GraphComputeError.SyncFailed;
+                context_mod.ctx_end(subctx, vkd) catch |err| return logAndMapSyncError("legacy_forced_sync.ctx_end", err);
                 context_mod.execute_staging_inputs(subctx);
-                context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch return GraphComputeError.SyncFailed;
-                vkd.deviceWaitIdle(dev.device) catch return GraphComputeError.SyncFailed;
-                context_mod.queue_command_pools_cleanup(dev, vkd) catch return GraphComputeError.SyncFailed;
-                context_mod.ctx_begin(subctx, dev.device, vkd) catch return GraphComputeError.SyncFailed;
+                context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return logAndMapSyncError("legacy_forced_sync.submit", err);
+                context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return logAndMapSyncError("legacy_forced_sync.deviceWaitIdle", err);
+                context_mod.queue_command_pools_cleanup(dev, vkd) catch |err| return logAndMapSyncError("legacy_forced_sync.pool_cleanup", err);
+                context_mod.ctx_begin(subctx, dev.device, vkd) catch |err| return logAndMapSyncError("legacy_forced_sync.ctx_begin", err);
             } else {
-                insertComputeBarrier(ctx) catch return GraphComputeError.SyncFailed;
+                insertComputeBarrier(ctx) catch |err| return logAndMapSyncError("forced_sync.insertComputeBarrier", err);
             }
             if (ctx.trace_perf) {
                 ctx.build_phase_stats.forced_sync_count +|= 1;
@@ -795,7 +807,7 @@ pub fn buildGraph(
             const bit = @as(u32, 1) << @as(u5, @intCast(i));
             const writes_to_memory = (ctx.fused_ops_write_mask & bit) != 0;
             if (writes_to_memory) {
-                const dst_tr = getTensorRangeTracked(ctx, buf_ctx, cur_node) catch return GraphComputeError.OutOfMemory;
+                const dst_tr = getTensorRangeTracked(ctx, buf_ctx, cur_node) catch |err| return logAndMapHazardError("record.dst_range", err);
                 recordTensorRangeTracked(
                     ctx,
                     &ctx.unsynced_nodes_written,
@@ -804,12 +816,12 @@ pub fn buildGraph(
                     &ctx.unsynced_nodes_written_range_count,
                     ctx.allocator,
                     dst_tr,
-                ) catch return GraphComputeError.OutOfMemory;
+                ) catch |err| return logAndMapHazardError("record.dst_insert", err);
             }
 
             for (cur_node.src) |src_opt| {
                 const src_t = src_opt orelse continue;
-                const src_tr = getTensorRangeTracked(ctx, buf_ctx, src_t) catch return GraphComputeError.OutOfMemory;
+                const src_tr = getTensorRangeTracked(ctx, buf_ctx, src_t) catch |err| return logAndMapHazardError("record.src_range", err);
                 recordTensorRangeTracked(
                     ctx,
                     &ctx.unsynced_nodes_read,
@@ -818,7 +830,7 @@ pub fn buildGraph(
                     &ctx.unsynced_nodes_read_range_count,
                     ctx.allocator,
                     src_tr,
-                ) catch return GraphComputeError.OutOfMemory;
+                ) catch |err| return logAndMapHazardError("record.src_insert", err);
             }
         }
 
@@ -984,6 +996,12 @@ pub fn buildGraph(
         .sum, .sum_rows => {
             try dispatchSum(ctx, src0, node);
         },
+        .cumsum => {
+            try dispatchCumsum(ctx, src0, node);
+        },
+        .solve_tri => {
+            try dispatchSolveTri(ctx, src0, src1, node);
+        },
         .argsort => {
             if (ops.numAdditionalOpsToTopkMoeMode(@intCast(ctx.num_additional_fused_ops))) |mode| {
                 switch (mode) {
@@ -1096,7 +1114,6 @@ fn dispatchAdd(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor
 }
 
 fn dispatchMultiAdd(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, node_idx: usize) GraphComputeError!void {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: multi-add fusion
     // Fuses multiple consecutive ADD operations for better performance
 
     const num_adds = ctx.num_additional_fused_ops + 1;
@@ -1324,7 +1341,6 @@ fn dispatchRmsNorm(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTens
 }
 
 fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, node_idx: usize) GraphComputeError!void {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: RMS_NORM+MUL fusion
     // Fuses RMS normalization with multiplication for LLaMA attention
 
     // Get the RMS_NORM node (current)
@@ -1494,6 +1510,7 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
                     var readback: [16]u8 align(4) = undefined;
                     buffer.bufferRead(buf, offset, &readback, 16) catch {
                         std.debug.print("[PRE_RMS] Failed to read src buffer\n", .{});
+                        return GraphComputeError.SyncFailed;
                     };
                     const floats: *const [4]f32 = @ptrCast(&readback);
                     std.debug.print("[PRE_RMS] src data: [{d:.6}, {d:.6}, {d:.6}, {d:.6}]\n", .{
@@ -1528,9 +1545,9 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
     if (!trace_post_rms.checked and env.getString("GGML_TRACE_POST_MUL") != null) {
         trace_post_rms.checked = true;
         // Sync GPU to ensure RMS_NORM is complete
-        const vk_dev = ctx.device orelse unreachable;
-        const vkd = vk_dev.vkd orelse unreachable;
-        vkd.deviceWaitIdle(vk_dev.device) catch {};
+        const vk_dev = ctx.device orelse return GraphComputeError.NoDevice;
+        const vkd = vk_dev.vkd orelse return GraphComputeError.NoDevice;
+        context_mod.deviceWaitIdleSerialized(vkd, vk_dev.device) catch |err| return logAndMapSyncError("debug_check.deviceWaitIdle", err);
         std.debug.print("[POST_RMS] (after deviceWaitIdle)\n", .{});
         // Read rms_node buffer
         if (buffer_context.getGlobalContext()) |buf_ctx| {
@@ -1539,6 +1556,7 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
                 var readback: [16]u8 align(4) = undefined;
                 buffer.bufferRead(buf, offset, &readback, 16) catch {
                     std.debug.print("[POST_RMS] Failed to read rms_node buffer\n", .{});
+                    return GraphComputeError.SyncFailed;
                 };
                 const floats: *const [4]f32 = @ptrCast(&readback);
                 std.debug.print("[POST_RMS] rms_node output: [{d:.6}, {d:.6}, {d:.6}, {d:.6}]\n", .{
@@ -1564,6 +1582,7 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
                 var readback: [16]u8 align(4) = undefined;
                 buffer.bufferRead(buf, offset, &readback, 16) catch {
                     std.debug.print("[POST_MUL] Failed to read rms_node buffer\n", .{});
+                    return GraphComputeError.SyncFailed;
                 };
                 const floats: *const [4]f32 = @ptrCast(&readback);
                 std.debug.print("[POST_MUL] rms_node (MUL src0): [{d:.6}, {d:.6}, {d:.6}, {d:.6}]\n", .{
@@ -1577,6 +1596,7 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
                     var readback: [16]u8 align(4) = undefined;
                     buffer.bufferRead(buf, offset, &readback, 16) catch {
                         std.debug.print("[POST_MUL] Failed to read scale_tensor buffer\n", .{});
+                        return GraphComputeError.SyncFailed;
                     };
                     const floats: *const [4]f32 = @ptrCast(&readback);
                     std.debug.print("[POST_MUL] scale_tensor (MUL src1): [{d:.6}, {d:.6}, {d:.6}, {d:.6}]\n", .{
@@ -1590,6 +1610,7 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
                 var readback: [16]u8 align(4) = undefined;
                 buffer.bufferRead(buf, offset, &readback, 16) catch {
                     std.debug.print("[POST_MUL] Failed to read mul_node buffer\n", .{});
+                    return GraphComputeError.SyncFailed;
                 };
                 const floats: *const [4]f32 = @ptrCast(&readback);
                 std.debug.print("[POST_MUL] mul_node (MUL dst): [{d:.6}, {d:.6}, {d:.6}, {d:.6}]\n", .{
@@ -1604,7 +1625,6 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
 }
 
 fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, node_idx: usize) GraphComputeError!void {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: RMS_NORM+MUL+ROPE fusion
     // Most complex fusion: combines normalization, multiplication, and position embedding
 
     // DEBUG: Trace if fused path is entered
@@ -1743,7 +1763,6 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
         pc.bin.param3 = 0;
 
         // ROPE part
-        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_make_rope_constants`
         // Keep the ROPE constants fully populated (p_delta_rows, YaRN params, etc.).
         pc.rope = op_impl.makeRopePushConstants(mul_node, rope_node, ff_tensor != null, false, 0);
 
@@ -1803,7 +1822,6 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
 
         // Vendor RMS_NORM_MUL_ROPE bindings (ggml-vulkan.cpp):
         // 0=rms->src[0], 1=other_src (mul non-rms input), 2=mul (intermediate), 3=pos, 4=ff, 5=dst, 6=indices (set_rows; unused here)
-        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_rms_norm` fused branch.
         var desc_tensors = [_]*GgmlTensor{ rms_src, scale_t, mul_node, pos_tensor, ff_t, rope_node, rms_src };
 
         // Dispatch fused 3-op kernel
@@ -1863,7 +1881,6 @@ fn dispatchRope(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTenso
 }
 
 fn dispatchRopeSetRows(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, node_idx: usize) GraphComputeError!void {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ROPE+SET_ROWS fusion
     // Fuses position embedding with row setting for KV cache updates
 
     const rope_ptr = cgraph.getNode(node_idx + 0) orelse return GraphComputeError.InvalidGraph;
@@ -1980,6 +1997,14 @@ fn dispatchSum(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) 
     op_impl.dispatchSum(ctx, src0, dst) catch |err| return mapOpError(err);
 }
 
+fn dispatchCumsum(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchCumsum(ctx, src0, dst) catch |err| return mapOpError(err);
+}
+
+fn dispatchSolveTri(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTensor, dst: *GgmlTensor) GraphComputeError!void {
+    op_impl.dispatchSolveTri(ctx, src0, src1, dst) catch |err| return mapOpError(err);
+}
+
 fn dispatchTopkMoe(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, node_idx: usize) GraphComputeError!void {
     const mode = ops.numAdditionalOpsToTopkMoeMode(@intCast(ctx.num_additional_fused_ops)) orelse {
         return GraphComputeError.InvalidGraph;
@@ -2055,7 +2080,6 @@ fn dispatchMulMat(ctx: *GraphComputeContext, src0: ?*GgmlTensor, src1: ?*GgmlTen
 }
 
 fn dispatchMulMatFused(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, node_idx: usize) GraphComputeError!void {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: MUL_MAT+ADD/MUL fusion
     // Fuses matrix multiplication with subsequent ADD or MUL operation
 
     const mm_ptr = cgraph.getNode(node_idx) orelse return GraphComputeError.InvalidGraph;
@@ -2177,7 +2201,6 @@ fn dispatchTri(ctx: *GraphComputeContext, src0: ?*GgmlTensor, dst: *GgmlTensor) 
 // ============================================================================
 
 /// Main entry point for executing a computation graph
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_backend_vk_graph_compute` (line 13007)
 pub fn graphCompute(
     ctx: *GraphComputeContext,
     cgraph: *const ComputationGraph,

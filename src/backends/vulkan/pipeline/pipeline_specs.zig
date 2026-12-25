@@ -1,5 +1,4 @@
 // Pipeline spec metadata extracted from pipeline_registry.zig.
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_load_shaders
 // and fixed pipeline lookup patterns.
 
 const std = @import("std");
@@ -17,6 +16,8 @@ pub const StaticPipelineSpecialization = union(enum) {
     none,
     u32: u32,
     pair: [2]u32,
+    rms_norm_block_size: u32,
+    cumsum,
     subgroup_size,
 };
 
@@ -57,6 +58,8 @@ pub const PipelineLoadCondition = enum {
     always,
     multi_add_shader_available,
     fp16_supported,
+    cumsum_supported,
+    rms_subgroups,
 };
 
 pub const PipelineLoadSpecGroup = union(enum) {
@@ -181,7 +184,6 @@ pub const unary_pipeline_lookup_specs = [_]FixedOpLookupSpec{
 
 pub const norm_pipeline_lookup_specs = [_]FixedOpLookupSpec{
     .{ .op = .norm, .slot_field = "pipeline_norm_f32" },
-    .{ .op = .rms_norm, .slot_field = "pipeline_rms_norm_f32" },
     .{ .op = .group_norm, .slot_field = "pipeline_group_norm_f32" },
     .{ .op = .l2_norm, .slot_field = "pipeline_l2_norm_f32" },
 };
@@ -201,6 +203,7 @@ pub const general_op_pipeline_lookup_specs = [_]FixedOpLookupSpec{
     .{ .op = .repeat, .slot_field = "pipeline_repeat_f32" },
     .{ .op = .repeat_back, .slot_field = "pipeline_repeat_back_f32" },
     .{ .op = .sum_rows, .slot_field = "pipeline_sum_rows_f32" },
+    .{ .op = .cumsum, .slot_field = "pipeline_cumsum_f32" },
     .{ .op = .leaky_relu, .slot_field = "pipeline_leaky_relu_f32" },
     .{ .op = .arange, .slot_field = "pipeline_arange_f32" },
     .{ .op = .fill, .slot_field = "pipeline_fill_f32" },
@@ -460,16 +463,6 @@ pub const vendored_norm_pipeline_specs = [_]StaticPipelineSpec{
         .wg_denoms = .{ 1, 1, 1 },
     },
     .{
-        .slot_field = "pipeline_rms_norm_f32",
-        .pipeline_name = "rms_norm_f32",
-        .source = .device,
-        .push_constant_size = @sizeOf(push_constants.OpBinaryPushConstants),
-        .parameter_count = 4,
-        .wg_denoms = .{ 1, 1, 1 },
-        .disable_robustness = true,
-        .specialization = .{ .pair = .{ 0, 0 } },
-    },
-    .{
         .slot_field = "pipeline_group_norm_f32",
         .pipeline_name = "group_norm_f32",
         .source = .device,
@@ -484,6 +477,81 @@ pub const vendored_norm_pipeline_specs = [_]StaticPipelineSpec{
         .push_constant_size = @sizeOf(push_constants.OpPushConstants),
         .parameter_count = 2,
         .wg_denoms = .{ 1, 1, 1 },
+    },
+};
+
+pub const rms_norm_pipeline_specs = [_]StaticPipelineSpec{
+    .{
+        .slot_field = "pipeline_rms_norm_f32_128",
+        .pipeline_name = "rms_norm_f32_128",
+        .shader_name = "rms_norm_f32",
+        .source = .device,
+        .push_constant_size = @sizeOf(push_constants.OpBinaryPushConstants),
+        .parameter_count = 4,
+        .wg_denoms = .{ 1, 1, 1 },
+        .disable_robustness = true,
+        .specialization = .{ .rms_norm_block_size = 128 },
+    },
+    .{
+        .slot_field = "pipeline_rms_norm_f32_256",
+        .pipeline_name = "rms_norm_f32_256",
+        .shader_name = "rms_norm_f32",
+        .source = .device,
+        .push_constant_size = @sizeOf(push_constants.OpBinaryPushConstants),
+        .parameter_count = 4,
+        .wg_denoms = .{ 1, 1, 1 },
+        .disable_robustness = true,
+        .specialization = .{ .rms_norm_block_size = 256 },
+    },
+    .{
+        .slot_field = "pipeline_rms_norm_f32_512",
+        .pipeline_name = "rms_norm_f32_512",
+        .shader_name = "rms_norm_f32",
+        .source = .device,
+        .push_constant_size = @sizeOf(push_constants.OpBinaryPushConstants),
+        .parameter_count = 4,
+        .wg_denoms = .{ 1, 1, 1 },
+        .disable_robustness = true,
+        .specialization = .{ .rms_norm_block_size = 512 },
+    },
+};
+
+pub const rms_norm_subgroup_pipeline_specs = [_]StaticPipelineSpec{
+    .{
+        .slot_field = "pipeline_rms_norm_f32_subgroup_128",
+        .pipeline_name = "rms_norm_f32_128_subgroup",
+        .shader_name = "rms_norm_f32_subgroup",
+        .source = .device,
+        .push_constant_size = @sizeOf(push_constants.OpBinaryPushConstants),
+        .parameter_count = 4,
+        .wg_denoms = .{ 1, 1, 1 },
+        .disable_robustness = true,
+        .require_full_subgroups = true,
+        .specialization = .{ .rms_norm_block_size = 128 },
+    },
+    .{
+        .slot_field = "pipeline_rms_norm_f32_subgroup_256",
+        .pipeline_name = "rms_norm_f32_256_subgroup",
+        .shader_name = "rms_norm_f32_subgroup",
+        .source = .device,
+        .push_constant_size = @sizeOf(push_constants.OpBinaryPushConstants),
+        .parameter_count = 4,
+        .wg_denoms = .{ 1, 1, 1 },
+        .disable_robustness = true,
+        .require_full_subgroups = true,
+        .specialization = .{ .rms_norm_block_size = 256 },
+    },
+    .{
+        .slot_field = "pipeline_rms_norm_f32_subgroup_512",
+        .pipeline_name = "rms_norm_f32_512_subgroup",
+        .shader_name = "rms_norm_f32_subgroup",
+        .source = .device,
+        .push_constant_size = @sizeOf(push_constants.OpBinaryPushConstants),
+        .parameter_count = 4,
+        .wg_denoms = .{ 1, 1, 1 },
+        .disable_robustness = true,
+        .require_full_subgroups = true,
+        .specialization = .{ .rms_norm_block_size = 512 },
     },
 };
 
@@ -582,6 +650,21 @@ pub const vendored_special_pipeline_specs = [_]StaticPipelineSpec{
         .push_constant_size = @sizeOf(push_constants.OpUnaryPushConstants),
         .parameter_count = 2,
         .wg_denoms = .{ 512, 1, 1 },
+    },
+};
+
+pub const vendored_cumsum_pipeline_specs = [_]StaticPipelineSpec{
+    .{
+        .slot_field = "pipeline_cumsum_f32",
+        .pipeline_name = "cumsum_f32",
+        .shader_name = "cumsum_f32",
+        .source = .device,
+        .push_constant_size = @sizeOf(push_constants.OpSumRowsPushConstants),
+        .parameter_count = 2,
+        .wg_denoms = .{ 1, 1, 1 },
+        .disable_robustness = true,
+        .require_full_subgroups = true,
+        .specialization = .cumsum,
     },
 };
 
@@ -918,6 +1001,8 @@ pub const matmul_id_q8_1_input_load_specs = buildTypedMatmulLoadSpecsWithFamilie
 
 pub const copy_pipeline_specs = [_]CopyPipelineSpec{
     .{ .src_type = .f32, .dst_type = .f32, .slot_field = "pipeline_cpy_f32_f32", .shader_name = "cpy_f32_f32" },
+    // Vendor ggml Vulkan routes equal-width I32 copies through its 32-bit word-copy shader.
+    .{ .src_type = .i32, .dst_type = .i32, .slot_field = "pipeline_cpy_f32_f32", .shader_name = "cpy_f32_f32" },
     .{ .src_type = .f32, .dst_type = .f16, .slot_field = "pipeline_cpy_f32_f16", .shader_name = "cpy_f32_f16" },
     .{ .src_type = .f32, .dst_type = .bf16, .slot_field = "pipeline_cpy_f32_bf16", .shader_name = "cpy_f32_bf16" },
     .{ .src_type = .f16, .dst_type = .f32, .slot_field = "pipeline_cpy_f16_f32", .shader_name = "cpy_f16_f32" },
@@ -947,8 +1032,11 @@ pub const all_static_pipeline_specs = embedded_basic_pipeline_specs ++
     vendored_memory_pipeline_specs ++
     vendored_unary_pipeline_specs ++
     vendored_norm_pipeline_specs ++
+    rms_norm_pipeline_specs ++
+    rms_norm_subgroup_pipeline_specs ++
     vendored_attention_pipeline_specs ++
-    vendored_special_pipeline_specs;
+    vendored_special_pipeline_specs ++
+    vendored_cumsum_pipeline_specs;
 
 pub const resolved_device_pipeline_specs = resolved_binary_f32_pipeline_specs ++
     resolved_binary_f16_pipeline_specs ++
@@ -990,10 +1078,21 @@ pub const load_groups = [_]PipelineLoadGroup{
         .specs = .{ .static = vendored_norm_pipeline_specs[0..] },
     },
     .{
+        .specs = .{ .static = rms_norm_pipeline_specs[0..] },
+    },
+    .{
+        .condition = .rms_subgroups,
+        .specs = .{ .static = rms_norm_subgroup_pipeline_specs[0..] },
+    },
+    .{
         .specs = .{ .static = vendored_attention_pipeline_specs[0..] },
     },
     .{
         .specs = .{ .static = vendored_special_pipeline_specs[0..] },
+    },
+    .{
+        .condition = .cumsum_supported,
+        .specs = .{ .static = vendored_cumsum_pipeline_specs[0..] },
     },
 };
 
@@ -1019,16 +1118,64 @@ test "pipeline_specs: multi add specs share shader blob with increasing speciali
 
 test "pipeline_specs: load groups keep fusion and fp16 gating explicit" {
     try std.testing.expectEqual(PipelineLoadCondition.multi_add_shader_available, load_groups[1].condition);
-    try std.testing.expectEqual(PipelineLoadCondition.fp16_supported, load_groups[8].condition);
+
+    var has_fp16_group = false;
+    var has_rms_subgroup_group = false;
+    var has_rms_normal_group = false;
+    for (load_groups) |group| {
+        has_fp16_group = has_fp16_group or group.condition == .fp16_supported;
+        if (group.condition == .always) {
+            switch (group.specs) {
+                .static => |specs| {
+                    if (specs.len == rms_norm_pipeline_specs.len and
+                        std.mem.eql(u8, specs[0].slot_field, "pipeline_rms_norm_f32_128"))
+                    {
+                        has_rms_normal_group = true;
+                    }
+                },
+                else => {},
+            }
+        }
+        if (group.condition == .rms_subgroups) {
+            has_rms_subgroup_group = true;
+            switch (group.specs) {
+                .static => |specs| try std.testing.expectEqual(@as(usize, 3), specs.len),
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    }
+    try std.testing.expect(has_fp16_group);
+    try std.testing.expect(has_rms_normal_group);
+    try std.testing.expect(has_rms_subgroup_group);
 
     switch (load_groups[1].specs) {
         .static => |specs| try std.testing.expectEqual(@as(usize, multi_add_pipeline_specs.len), specs.len),
         else => return error.TestUnexpectedResult,
     }
 
-    switch (load_groups[8].specs) {
-        .resolved => |specs| try std.testing.expectEqual(@as(usize, resolved_binary_f16_pipeline_specs.len), specs.len),
-        else => return error.TestUnexpectedResult,
+    for (load_groups) |group| {
+        if (group.condition == .fp16_supported) {
+            switch (group.specs) {
+                .resolved => |specs| try std.testing.expectEqual(@as(usize, resolved_binary_f16_pipeline_specs.len), specs.len),
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    }
+}
+
+test "pipeline_specs: RMS variants match vendor block sizes and shader names" {
+    try std.testing.expectEqual(@as(usize, 3), rms_norm_pipeline_specs.len);
+    try std.testing.expectEqual(@as(usize, 3), rms_norm_subgroup_pipeline_specs.len);
+
+    const block_sizes = [_]u32{ 128, 256, 512 };
+    for (block_sizes, 0..) |block_size, index| {
+        try std.testing.expectEqualStrings("rms_norm_f32", rms_norm_pipeline_specs[index].shader_name.?);
+        try std.testing.expectEqualStrings("rms_norm_f32_subgroup", rms_norm_subgroup_pipeline_specs[index].shader_name.?);
+        switch (rms_norm_pipeline_specs[index].specialization) {
+            .rms_norm_block_size => |value| try std.testing.expectEqual(block_size, value),
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expect(rms_norm_subgroup_pipeline_specs[index].require_full_subgroups);
     }
 }
 

@@ -12,6 +12,7 @@ pub const OpError = error{
     InvalidTensor,
     InvalidType,
     DispatchFailed,
+    SyncFailed,
     OutOfMemory,
     NotImplemented,
 };
@@ -22,5 +23,6 @@ test "op_error: names stay stable" {
     try std.testing.expectEqualStrings("NoDevice", @errorName(OpError.NoDevice));
     try std.testing.expectEqualStrings("NoPipeline", @errorName(OpError.NoPipeline));
     try std.testing.expectEqualStrings("DispatchFailed", @errorName(OpError.DispatchFailed));
+    try std.testing.expectEqualStrings("SyncFailed", @errorName(OpError.SyncFailed));
     try std.testing.expectEqualStrings("NotImplemented", @errorName(OpError.NotImplemented));
 }

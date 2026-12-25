@@ -81,6 +81,8 @@ pub const dispatchMulMatIdFused = matmul.dispatchMulMatIdFused;
 
 pub const dispatchAddId = misc.dispatchAddId;
 pub const dispatchSum = misc.dispatchSum;
+pub const dispatchCumsum = misc.dispatchCumsum;
+pub const dispatchSolveTri = misc.dispatchSolveTri;
 pub const dispatchArgsort = misc.dispatchArgsort;
 pub const dispatchIm2Col = misc.dispatchIm2Col;
 pub const dispatchTimestepEmbedding = misc.dispatchTimestepEmbedding;

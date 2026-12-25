@@ -18,7 +18,6 @@ pub const descriptor = @import("../../pipeline/descriptor.zig");
 pub const push_constants = @import("../../pipeline/push_constants.zig");
 pub const graph = @import("../graph.zig");
 pub const buffer_context = @import("../../memory/buffer_context.zig");
-const ggml_types = @import("../../../../types.zig");
 
 // ============================================================================
 // Error Types
@@ -55,8 +54,14 @@ pub fn ensureSparseDstClearedOnce(ctx: *graph.GraphComputeContext, dst: *graph.G
                 const vkd = dev.vkd orelse return OpError.NoDevice;
                 const compute_ctx = ctx.compute_ctx orelse return OpError.NoDevice;
 
-                buffer.bufferMemsetAsync(compute_ctx, dst_buf, 0, 0, dst_buf.size) catch return OpError.DispatchFailed;
-                context_mod.sync_buffers(null, compute_ctx, false, vkd) catch return OpError.DispatchFailed;
+                buffer.bufferMemsetAsync(compute_ctx, dst_buf, 0, 0, dst_buf.size) catch |err| {
+                    std.log.err("vk set_rows clear bufferMemsetAsync failed: {s}", .{@errorName(err)});
+                    return OpError.SyncFailed;
+                };
+                context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| {
+                    std.log.err("vk set_rows clear sync_buffers failed: {s}", .{@errorName(err)});
+                    return OpError.SyncFailed;
+                };
                 cleared.put(dst_buf, {}) catch return OpError.OutOfMemory;
                 g_set_rows_cleared = cleared;
             }
@@ -75,9 +80,8 @@ pub fn toVkType(t: @import("../../../../types.zig").ggml_type) ops.GgmlType {
 }
 
 /// Get type size in bytes for stride calculation
-/// Ported from vendor/llama.cpp/include/ggml.h: `ggml_type_size`
 pub fn getTypeSize(t: ops.GgmlType) u32 {
-    const ggml_type: ggml_types.ggml_type = @fromBackingInt(@intCast(@backingInt(t)));
+    const ggml_type = t.toGgmlType() orelse return 0;
     return @intCast(ggml_type.type_size());
 }
 
@@ -102,7 +106,6 @@ pub fn strideInElements(nb: usize, type_size: u32) u32 {
 // ============================================================================
 
 /// Initialize binary push constants from source and destination tensors
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_add (line 9366)
 pub fn initBinaryPushConstants(
     src0: *const graph.GgmlTensor,
     src1: *const graph.GgmlTensor,
@@ -148,7 +151,6 @@ pub fn initBinaryPushConstants(
 }
 
 /// Initialize unary push constants from source and destination tensors
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: vk_op_unary_push_constants_init
 pub fn initUnaryPushConstants(
     src0: *const graph.GgmlTensor,
     dst: *const graph.GgmlTensor,
@@ -192,7 +194,6 @@ pub fn initUnaryPushConstants(
 /// Most ops dispatch one thread per element
 pub fn calcStandardElements(ne: u64) [3]u32 {
     // Dispatch 256 threads per workgroup, spread across dimensions
-    // Ported from vendor (line 9106-9114): CEIL_DIV without dimension caps
     if (ne > 262144) {
         const z = std.math.divCeil(u64, ne, 262144) catch 1;
         return .{ 512, 512, @intCast(z) }; // CRITICAL FIX: vendor doesn't cap Z dimension
@@ -318,7 +319,35 @@ pub fn packUnaryMisalign(a_elems: u32, d_elems: u32) OpError!u32 {
 // ============================================================================
 
 /// Generic dispatch function for f32 operations
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_op_f32` (line 8892)
+pub fn allocDescriptorSet(dev: *device_mod.VkDevice, pip_name: []const u8) OpError!vk.DescriptorSet {
+    return dev.descriptor_pool.getNext() catch |err| {
+        std.log.err("vk descriptor_pool.getNext failed for pipeline '{s}': {s}", .{ pip_name, @errorName(err) });
+        return switch (err) {
+            error.DeviceNotInitialized => OpError.NoDevice,
+            error.OutOfMemory, error.OutOfHostMemory => OpError.OutOfMemory,
+            else => OpError.DispatchFailed,
+        };
+    };
+}
+
+/// Log the underlying error before collapsing into `OpError.SyncFailed`.
+pub fn logAndMapSyncError(stage: []const u8, err: anyerror) OpError {
+    std.log.err("vk op sync failed stage={s}: {s}", .{ stage, @errorName(err) });
+    return OpError.SyncFailed;
+}
+
+/// Log the underlying error before mapping buffer allocation/upload failures to `OpError`.
+pub fn logAndMapAllocError(stage: []const u8, err: anyerror) OpError {
+    std.log.err("vk op alloc failed stage={s}: {s}", .{ stage, @errorName(err) });
+    return switch (err) {
+        error.OutOfMemory, error.OutOfHostMemory, error.OutOfDeviceMemory => OpError.OutOfMemory,
+        error.NoDevice, error.DeviceNotInitialized => OpError.NoDevice,
+        error.InvalidTensor, error.InvalidTensorSize => OpError.InvalidTensor,
+        error.TransferFailed => OpError.SyncFailed,
+        else => OpError.DispatchFailed,
+    };
+}
+
 ///
 /// This is the core dispatch function that:
 /// 1. Selects the appropriate pipeline
@@ -359,7 +388,7 @@ pub fn opDispatchF32(
     desc_infos[desc_count] = dst_info;
     desc_count += 1;
 
-    const desc_set = dev.descriptor_pool.getNext() catch return OpError.OutOfMemory;
+    const desc_set = try allocDescriptorSet(dev, pip.name);
 
     pipeline.dispatch_pipeline(
         compute_ctx,
@@ -371,7 +400,7 @@ pub fn opDispatchF32(
         dev.vkd orelse return OpError.NoDevice,
         dev.device,
     ) catch |err| {
-        std.debug.print("ERROR: dispatch_pipeline failed for pipeline '{s}': {any}\n", .{ pip.name, err });
+        std.log.err("dispatch_pipeline failed for pipeline '{s}': {s}", .{ pip.name, @errorName(err) });
         return OpError.DispatchFailed;
     };
 }
@@ -415,9 +444,7 @@ pub fn opDispatchMultiInput(
     desc_infos[input_tensors.len] = dst_info;
 
     // Get descriptor set from pool
-    const desc_set = ctx.device.?.descriptor_pool.getNext() catch {
-        return OpError.OutOfMemory;
-    };
+    const desc_set = try allocDescriptorSet(dev, pip.name);
 
     // If the pipeline declares more bindings than we actively use, fill the remaining bindings
     // with a valid buffer (vendor points unused descriptors at src0).
@@ -439,7 +466,7 @@ pub fn opDispatchMultiInput(
         vkd,
         dev.device,
     ) catch |err| {
-        std.debug.print("ERROR: opDispatchMultiInput failed for pipeline '{s}': {any}\n", .{ pip.name, err });
+        std.log.err("opDispatchMultiInput failed for pipeline '{s}': {s}", .{ pip.name, @errorName(err) });
         return OpError.DispatchFailed;
     };
 }
@@ -469,9 +496,7 @@ pub fn opDispatchWithDescriptorBuffers(
         desc_infos[i] = info;
     }
 
-    const desc_set = ctx.device.?.descriptor_pool.getNext() catch {
-        return OpError.OutOfMemory;
-    };
+    const desc_set = try allocDescriptorSet(dev, pip.name);
 
     pipeline.dispatch_pipeline(
         compute_ctx,
@@ -483,7 +508,7 @@ pub fn opDispatchWithDescriptorBuffers(
         vkd,
         dev.device,
     ) catch |err| {
-        std.debug.print("ERROR: opDispatchWithDescriptorBuffers failed for pipeline '{s}': {any}\n", .{ pip.name, err });
+        std.log.err("opDispatchWithDescriptorBuffers failed for pipeline '{s}': {s}", .{ pip.name, @errorName(err) });
         return OpError.DispatchFailed;
     };
 }
@@ -509,7 +534,7 @@ pub fn opDispatchUnaryPc(
 
     const desc_infos = [_]vk.DescriptorBufferInfo{ a.info, d.info };
 
-    const desc_set = dev.descriptor_pool.getNext() catch return OpError.OutOfMemory;
+    const desc_set = try allocDescriptorSet(dev, pip.name);
     const pc_bytes = std.mem.asBytes(pc);
     pipeline.dispatch_pipeline(
         compute_ctx,
@@ -521,7 +546,7 @@ pub fn opDispatchUnaryPc(
         dev.vkd orelse return OpError.NoDevice,
         dev.device,
     ) catch |err| {
-        std.debug.print("ERROR: opDispatchUnaryPc failed for pipeline '{s}': {any}\n", .{ pip.name, err });
+        std.log.err("opDispatchUnaryPc failed for pipeline '{s}': {s}", .{ pip.name, @errorName(err) });
         return OpError.DispatchFailed;
     };
 }
@@ -550,7 +575,7 @@ pub fn opDispatchBinaryPc(
 
     const desc_infos = [_]vk.DescriptorBufferInfo{ a.info, b.info, d.info };
 
-    const desc_set = dev.descriptor_pool.getNext() catch return OpError.OutOfMemory;
+    const desc_set = try allocDescriptorSet(dev, pip.name);
     const pc_bytes = std.mem.asBytes(pc);
     pipeline.dispatch_pipeline(
         compute_ctx,
@@ -562,13 +587,12 @@ pub fn opDispatchBinaryPc(
         dev.vkd orelse return OpError.NoDevice,
         dev.device,
     ) catch |err| {
-        std.debug.print("ERROR: opDispatchBinaryPc failed for pipeline '{s}': {any}\n", .{ pip.name, err });
+        std.log.err("opDispatchBinaryPc failed for pipeline '{s}': {s}", .{ pip.name, @errorName(err) });
         return OpError.DispatchFailed;
     };
 }
 
 /// Dispatch a compute pipeline
-/// Ported from vendor: ggml_vk_dispatch_pipeline (line 5843)
 pub fn dispatchPipeline(
     ctx: *graph.GraphComputeContext,
     pip: *pipeline.VkPipeline,
@@ -580,9 +604,7 @@ pub fn dispatchPipeline(
     const vkd = dev.vkd orelse return OpError.NoDevice;
     const compute_ctx = ctx.compute_ctx orelse return OpError.NoDevice;
 
-    const desc_set = dev.descriptor_pool.getNext() catch {
-        return OpError.OutOfMemory;
-    };
+    const desc_set = try allocDescriptorSet(dev, pip.name);
 
     pipeline.dispatch_pipeline(
         compute_ctx,
@@ -594,7 +616,7 @@ pub fn dispatchPipeline(
         vkd,
         dev.device,
     ) catch |err| {
-        std.debug.print("ERROR: dispatchPipeline failed for pipeline '{s}': {any}\n", .{ pip.name, err });
+        std.log.err("dispatchPipeline failed for pipeline '{s}': {s}", .{ pip.name, @errorName(err) });
         return OpError.DispatchFailed;
     };
 }
@@ -604,7 +626,6 @@ pub fn dispatchPipeline(
 // ============================================================================
 
 /// Get pipeline for binary op using the pipeline registry
-/// Ported from vendor pattern in ggml_vk_build_graph (line 8500+)
 pub fn getPipelineForBinaryOp(
     ctx: *graph.GraphComputeContext,
     op: ops.GgmlOp,
@@ -638,6 +659,16 @@ pub fn getPipelineForNormOp(
     return registry.getPipelineForNormOp(op, src_type, dst_type);
 }
 
+pub fn getPipelineForRmsNorm(
+    ctx: *graph.GraphComputeContext,
+    src_type: ops.GgmlType,
+    dst_type: ops.GgmlType,
+    n_cols: u64,
+) ?*pipeline.VkPipeline {
+    const registry = pipeline_registry.getRegistryFromContext(ctx) orelse return null;
+    return registry.getPipelineForRmsNorm(src_type, dst_type, n_cols);
+}
+
 /// Get pipeline for matrix multiplication with L/M/S variant selection
 pub fn getPipelineForMulMat(
     ctx: *graph.GraphComputeContext,
@@ -664,7 +695,6 @@ pub fn getPipelineForMulMatId(
 }
 
 /// Get pipeline for matrix-vector multiplication
-/// Ported from vendor: ggml_vk_get_dequantize_mul_mat_vec (line 2598)
 pub fn getPipelineForMulMatVec(
     ctx: *graph.GraphComputeContext,
     src0_type: ops.GgmlType,
@@ -690,7 +720,6 @@ pub fn getPipelineForMulMatVecId(
     return registry.getPipelineForMulMatVecId(src0_type, src1_type, dst_type, m, k);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
 // `ggml_vk_get_quantize_pipeline` for the q8_1 x4 MMVQ helper path.
 pub fn getPipelineForQuantizeQ8_1(
     ctx: *graph.GraphComputeContext,
@@ -801,7 +830,6 @@ pub fn getPipelineForUnaryElementwise(
 // ============================================================================
 
 /// Get buffer from tensor using buffer context
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: tensor buffer access pattern
 pub fn getTensorBuffer(t: *const graph.GgmlTensor) ?*buffer.VkBuffer {
     if (buffer_context.getGlobalContext()) |ctx| {
         const mutable_t: *graph.GgmlTensor = @constCast(t);
@@ -810,29 +838,68 @@ pub fn getTensorBuffer(t: *const graph.GgmlTensor) ?*buffer.VkBuffer {
     return null;
 }
 
-/// Get Vulkan buffer info for a tensor
-/// Ported from vendor buffer access pattern in ggml_vk_build_graph
-pub fn getBufferInfo(t: *const graph.GgmlTensor, _: *device_mod.VkDevice) vk.DescriptorBufferInfo {
-    // CRITICAL BUG #19 FIX: Get buffer context for the tensor's owning device, NOT active device!
-    // Vendor: auto buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
-    // Must use the device that actually owns this tensor's buffer in multi-device scenarios.
+fn invalidBufferInfo() vk.DescriptorBufferInfo {
+    return .{ .buffer = .null_handle, .offset = 0, .range = 0 };
+}
+
+/// Get Vulkan buffer info for a tensor.
+/// A VkBuffer can only be bound to a descriptor set created by its parent VkDevice.
+/// Return an invalid sentinel so dispatch validation can fail before entering the driver.
+pub fn getBufferInfo(t: *const graph.GgmlTensor, dev: *device_mod.VkDevice) vk.DescriptorBufferInfo {
+    const name_len = std.mem.indexOfScalar(u8, t.name[0..], 0) orelse t.name.len;
+    const name = t.name[0..name_len];
     const mutable_t_for_lookup: *graph.GgmlTensor = @constCast(t);
     const tensor_device_idx = buffer_context.getTensorDeviceIdx(mutable_t_for_lookup) orelse {
-        std.debug.panic("getBufferInfo: tensor has no owning device (not allocated?)", .{});
+        std.log.err("Vulkan descriptor lookup: tensor='{s}' has no Vulkan owner; dispatch device={}", .{ name, dev.idx });
+        return invalidBufferInfo();
     };
+    if (tensor_device_idx != dev.idx) {
+        std.log.err(
+            "Vulkan descriptor lookup: tensor='{s}' belongs to device {}, dispatch uses device {}",
+            .{ name, tensor_device_idx, dev.idx },
+        );
+        return invalidBufferInfo();
+    }
 
     const buf_ctx = buffer_context.getContextForDevice(tensor_device_idx) orelse {
-        std.debug.panic("getBufferInfo: no buffer context for tensor's owning device {}", .{tensor_device_idx});
+        std.log.err("Vulkan descriptor lookup: tensor='{s}' has no buffer context for device {}", .{ name, tensor_device_idx });
+        return invalidBufferInfo();
     };
 
     const mutable_t: *graph.GgmlTensor = @constCast(t);
     const buf = buf_ctx.getTensorBuffer(mutable_t) orelse {
-        std.debug.panic("getBufferInfo: no buffer found for tensor", .{});
+        std.log.err("Vulkan descriptor lookup: tensor='{s}' owner has no buffer on device {}", .{ name, tensor_device_idx });
+        return invalidBufferInfo();
     };
+    if (buf.device == null or buf.device.? != dev) {
+        std.log.err(
+            "Vulkan descriptor lookup: tensor='{s}' buffer device pointer does not match dispatch device {}",
+            .{ name, dev.idx },
+        );
+        return invalidBufferInfo();
+    }
+    if (buf.buffer == .null_handle or buf.size == 0 or t.view_offs < 0) {
+        std.log.err(
+            "Vulkan descriptor lookup: tensor='{s}' has invalid buffer/view on device {} (handle={x} size={} view_offs={})",
+            .{ name, dev.idx, buf.buffer, buf.size, t.view_offs },
+        );
+        return invalidBufferInfo();
+    }
 
     const base_off: u64 = buf_ctx.getTensorOffset(mutable_t);
     const view_off: u64 = @as(u64, @intCast(t.view_offs));
+    if (view_off > std.math.maxInt(u64) - base_off) {
+        std.log.err("Vulkan descriptor lookup: tensor='{s}' offset overflows on device {}", .{ name, dev.idx });
+        return invalidBufferInfo();
+    }
     const offset: u64 = base_off + view_off;
+    if (offset >= buf.size) {
+        std.log.err(
+            "Vulkan descriptor lookup: tensor='{s}' offset exceeds its buffer on device {} (offset={} size={})",
+            .{ name, dev.idx, offset, buf.size },
+        );
+        return invalidBufferInfo();
+    }
 
     // DEBUG: Trace buffer info for logits tensors
     const is_logits_related = (t.dims[0] == 151936 or t.dims[1] == 151936);
@@ -868,6 +935,11 @@ test "getTypeSize quantized formats" {
     try std.testing.expectEqual(@as(u32, 176), getTypeSize(.q5_k));
     try std.testing.expectEqual(@as(u32, 210), getTypeSize(.q6_k));
     try std.testing.expectEqual(@as(u32, 292), getTypeSize(.q8_k));
+    try std.testing.expectEqual(@as(u32, 18), getTypeSize(.iq4_nl));
+    try std.testing.expectEqual(@as(u32, 136), getTypeSize(.iq4_xs));
+    try std.testing.expectEqual(@as(u32, 17), getTypeSize(.mxfp4));
+    try std.testing.expectEqual(@as(u32, 0), getTypeSize(.q4_0_4_4));
+    try std.testing.expectEqual(@as(u32, 0), getTypeSize(.count));
 }
 
 test "calcStandardElements" {

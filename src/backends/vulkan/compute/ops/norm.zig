@@ -1,7 +1,6 @@
 // Normalization Operation Implementations
 //
 // Layer norm, RMS norm, L2 norm, Group norm
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 
 const std = @import("std");
 const h = @import("helpers.zig");
@@ -16,12 +15,17 @@ const pipeline = h.pipeline;
 const push_constants = h.push_constants;
 const OpError = h.OpError;
 
+fn groupNormShapeIsValid(channels: i64, groups: u32) bool {
+    if (channels <= 0 or groups == 0) return false;
+    const groups_i64: i64 = @intCast(groups);
+    return groups_i64 <= channels and @mod(channels, groups_i64) == 0;
+}
+
 // ============================================================================
 // Normalization Operation Implementations
 // ============================================================================
 
 /// Dispatch RMS norm operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_rms_norm` (line 9861)
 pub fn dispatchRmsNorm(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -50,7 +54,6 @@ pub fn dispatchRmsNorm(
     const eps: f32 = @bitCast(@as(u32, @intCast(dst.op_params[0])));
 
     // Shader uses generic_binary_head.glsl (vk_op_binary_push_constants).
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_rms_norm`
     const src0_type_size = h.getTypeSize(h.toVkType(s0.type_));
     const dst_type_size = h.getTypeSize(h.toVkType(dst.type_));
 
@@ -124,10 +127,10 @@ pub fn dispatchRmsNorm(
             const compute_ctx = ctx.compute_ctx orelse return;
 
             // Flush and sync before reading
-            context_mod.ctx_end(compute_ctx, vkd) catch return;
+            context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("norm.in.ctx_end", err);
             context_mod.execute_staging_inputs(compute_ctx);
-            context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch return;
-            vkd.deviceWaitIdle(trace_dev.device) catch return;
+            context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("norm.in.submit", err);
+            context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("norm.in.deviceWaitIdle", err);
 
             if (buffer_context.getGlobalContext()) |buf_ctx| {
                 if (buf_ctx.getTensorBuffer(s0)) |in_buf| {
@@ -139,13 +142,19 @@ pub fn dispatchRmsNorm(
                     const col1_offset: u64 = in_offset + 1 * n_embd * 4;
                     const col3_offset: u64 = in_offset + 3 * n_embd * 4;
 
-                    buffer.bufferRead(in_buf, col1_offset, std.mem.asBytes(&col1_data).ptr, 8 * 4) catch {
-                        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch return;
-                        return;
+                    buffer.bufferRead(in_buf, col1_offset, std.mem.asBytes(&col1_data).ptr, 8 * 4) catch |err| {
+                        std.log.err("[RMS_INPUT] Failed to read column 1: {s}", .{@errorName(err)});
+                        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |begin_err| {
+                            std.log.err("[RMS_INPUT] ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                        };
+                        return OpError.SyncFailed;
                     };
-                    buffer.bufferRead(in_buf, col3_offset, std.mem.asBytes(&col3_data).ptr, 8 * 4) catch {
-                        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch return;
-                        return;
+                    buffer.bufferRead(in_buf, col3_offset, std.mem.asBytes(&col3_data).ptr, 8 * 4) catch |err| {
+                        std.log.err("[RMS_INPUT] Failed to read column 3: {s}", .{@errorName(err)});
+                        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |begin_err| {
+                            std.log.err("[RMS_INPUT] ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                        };
+                        return OpError.SyncFailed;
                     };
 
                     std.debug.print("[RMS_INPUT] Column 1 first 8: ", .{});
@@ -163,15 +172,36 @@ pub fn dispatchRmsNorm(
                     }
 
                     // Restart context
-                    context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch return;
+                    context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("norm.trace.ctx_begin", err);
                 }
             }
         }
     }
 
-    const pip = h.getPipelineForNormOp(ctx, .rms_norm, h.toVkType(s0.type_), h.toVkType(dst.type_)) orelse {
+    const pip = h.getPipelineForRmsNorm(ctx, h.toVkType(s0.type_), h.toVkType(dst.type_), @intCast(s0.dims[0])) orelse {
+        std.log.err("No compatible RMS pipeline loaded for n_cols={d}", .{s0.dims[0]});
         return OpError.NoPipeline;
     };
+    if (env.getString("GGML_VK_TRACE_RMS_DISPATCH") != null) {
+        const dev_dbg = ctx.device;
+        std.debug.print("vk rms norm dispatch: pipeline={s} src_type={s} dst_type={s} src_dims={any} src_strides={any} dst_dims={any} dst_strides={any} grid={any}\n", .{
+            pip.name,
+            @tagName(s0.type_),
+            @tagName(dst.type_),
+            s0.dims,
+            s0.strides,
+            dst.dims,
+            dst.strides,
+            elements,
+        });
+        if (dev_dbg) |d| {
+            std.debug.print("vk rms norm device: vendor=0x{x} subgroup_arithmetic={} subgroup_full={}\n", .{
+                d.vendor_id,
+                d.subgroup_arithmetic,
+                d.subgroup_require_full_support,
+            });
+        }
+    }
     // Vendor binds 4 buffers for `rms_norm_f32` even when do_multiply=false.
     // The 4th binding is unused in the non-fused shader, but binding it avoids stale
     // descriptor state (and matches vendor's `parameter_count=4`).
@@ -194,7 +224,27 @@ pub fn dispatchRmsNorm(
         // Vendor binding order for rms_norm_*: { src0, src1, dst, a_buf }, where `a_buf`
         // is `src0` unless RMS partials are enabled.
         const desc_infos = [_]vk.DescriptorBufferInfo{ a.info, b.info, d.info, a.info };
-        const desc_set = dev.descriptor_pool.getNext() catch return OpError.OutOfMemory;
+        if (env.getString("GGML_VK_TRACE_RMS_DISPATCH") != null) {
+            if (buffer_context.getGlobalContext()) |buf_ctx| {
+                const need = d.info.offset + @as(u64, dst.nbytes());
+                if (buf_ctx.getTensorBuffer(dst)) |db| {
+                    std.debug.print("vk rms norm bounds: dst_off={} dst_nbytes={} need={} buf_size={}\n", .{
+                        d.info.offset, dst.nbytes(), need, db.size,
+                    });
+                } else {
+                    std.debug.print("vk rms norm bounds: dst has NO buffer (need={})\n", .{need});
+                }
+                const src_need = a.info.offset + @as(u64, s0.nbytes());
+                if (buf_ctx.getTensorBuffer(s0)) |sb| {
+                    std.debug.print("vk rms norm bounds: src_off={} src_nbytes={} src_need={} src_buf_size={}\n", .{
+                        a.info.offset, s0.nbytes(), src_need, sb.size,
+                    });
+                } else {
+                    std.debug.print("vk rms norm bounds: src has NO buffer (src_need={})\n", .{src_need});
+                }
+            }
+        }
+        const desc_set = try h.allocDescriptorSet(dev, pip.name);
 
         pipeline.dispatch_pipeline(
             compute_ctx,
@@ -205,7 +255,13 @@ pub fn dispatchRmsNorm(
             desc_set,
             dev.vkd orelse return OpError.NoDevice,
             dev.device,
-        ) catch {
+        ) catch |err| {
+            std.log.err("Vulkan RMS dispatch failed: pipeline={s} error={s} grid={any} descriptors={any}", .{
+                pip.name,
+                @errorName(err),
+                elements,
+                desc_infos,
+            });
             return OpError.DispatchFailed;
         };
     }
@@ -218,10 +274,10 @@ pub fn dispatchRmsNorm(
             const compute_ctx = ctx.compute_ctx orelse return;
 
             // Submit and wait
-            context_mod.ctx_end(compute_ctx, vkd) catch return;
+            context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("norm.out.ctx_end", err);
             context_mod.execute_staging_inputs(compute_ctx);
-            context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch return;
-            vkd.deviceWaitIdle(trace_dev.device) catch return;
+            context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("norm.out.submit", err);
+            context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("norm.out.deviceWaitIdle", err);
 
             // Read back output columns 1 and 3
             if (buffer_context.getGlobalContext()) |buf_ctx| {
@@ -234,13 +290,19 @@ pub fn dispatchRmsNorm(
                     const col1_offset: u64 = out_offset + 1 * n_embd * 4;
                     const col3_offset: u64 = out_offset + 3 * n_embd * 4;
 
-                    buffer.bufferRead(out_buf, col1_offset, std.mem.asBytes(&col1_data).ptr, 8 * 4) catch {
-                        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch return;
-                        return;
+                    buffer.bufferRead(out_buf, col1_offset, std.mem.asBytes(&col1_data).ptr, 8 * 4) catch |err| {
+                        std.log.err("[RMS_OUT] Failed to read column 1: {s}", .{@errorName(err)});
+                        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |begin_err| {
+                            std.log.err("[RMS_OUT] ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                        };
+                        return OpError.SyncFailed;
                     };
-                    buffer.bufferRead(out_buf, col3_offset, std.mem.asBytes(&col3_data).ptr, 8 * 4) catch {
-                        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch return;
-                        return;
+                    buffer.bufferRead(out_buf, col3_offset, std.mem.asBytes(&col3_data).ptr, 8 * 4) catch |err| {
+                        std.log.err("[RMS_OUT] Failed to read column 3: {s}", .{@errorName(err)});
+                        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |begin_err| {
+                            std.log.err("[RMS_OUT] ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                        };
+                        return OpError.SyncFailed;
                     };
 
                     std.debug.print("[RMS_OUT] dims=[{},{},{},{}] Column 1 first 8: ", .{
@@ -260,7 +322,7 @@ pub fn dispatchRmsNorm(
                     }
 
                     // Restart context
-                    context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch return;
+                    context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("norm.trace.ctx_begin", err);
                 }
             }
         }
@@ -278,12 +340,12 @@ pub fn dispatchRmsNorm(
         const vkd = trace_dev.vkd orelse return;
         const compute_ctx = ctx.compute_ctx orelse return;
 
-        context_mod.ctx_end(compute_ctx, vkd) catch {};
+        context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("norm.check.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx);
-        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch {};
-        vkd.deviceWaitIdle(trace_dev.device) catch {};
-        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch {};
-        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch {};
+        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("norm.check.submit", err);
+        context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("norm.check.deviceWaitIdle", err);
+        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("norm.check.ctx_begin", err);
+        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("norm.check.sync_buffers", err);
 
         const src_type = h.toVkType(s0.type_);
         const dst_type = h.toVkType(dst.type_);
@@ -299,11 +361,20 @@ pub fn dispatchRmsNorm(
             const K: usize = @intCast(s0.dims[0]);
             if (K == 0) return;
 
-            var host_x = ctx.allocator.alloc(f32, K) catch return;
+            var host_x = ctx.allocator.alloc(f32, K) catch |err| {
+                std.log.debug("norm.check: alloc host_x skipped: {s}", .{@errorName(err)});
+                return;
+            };
             defer ctx.allocator.free(host_x);
-            var host_y = ctx.allocator.alloc(f32, K) catch return;
+            var host_y = ctx.allocator.alloc(f32, K) catch |err| {
+                std.log.debug("norm.check: alloc host_y skipped: {s}", .{@errorName(err)});
+                return;
+            };
             defer ctx.allocator.free(host_y);
-            var host_ref = ctx.allocator.alloc(f32, K) catch return;
+            var host_ref = ctx.allocator.alloc(f32, K) catch |err| {
+                std.log.debug("norm.check: alloc host_ref skipped: {s}", .{@errorName(err)});
+                return;
+            };
             defer ctx.allocator.free(host_ref);
 
             const src_elem: u64 = if (src_type == .f16) 2 else 4;
@@ -312,11 +383,14 @@ pub fn dispatchRmsNorm(
             // Read row 0 (i1=i2=i3=0). Fast path when contiguous.
             if (@as(u64, @intCast(s0.strides[0])) == src_elem) {
                 if (src_type == .f32) {
-                    buffer.bufferRead(buf_s, base_s, @ptrCast(host_x.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch return;
+                    buffer.bufferRead(buf_s, base_s, @ptrCast(host_x.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch |err| return h.logAndMapSyncError("norm.check.read_src_f32", err);
                 } else {
-                    const tmp = ctx.allocator.alloc(u16, K) catch return;
+                    const tmp = ctx.allocator.alloc(u16, K) catch |err| {
+                        std.log.debug("norm.check: alloc src tmp skipped: {s}", .{@errorName(err)});
+                        return;
+                    };
                     defer ctx.allocator.free(tmp);
-                    buffer.bufferRead(buf_s, base_s, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch return;
+                    buffer.bufferRead(buf_s, base_s, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch |err| return h.logAndMapSyncError("norm.check.read_src_f16", err);
                     for (tmp, 0..) |hv, i| host_x[i] = @as(f32, @floatCast(@as(f16, @bitCast(hv))));
                 }
             } else {
@@ -324,10 +398,10 @@ pub fn dispatchRmsNorm(
                 while (i < K) : (i += 1) {
                     const off = base_s + @as(u64, @intCast(i)) * @as(u64, @intCast(s0.strides[0]));
                     if (src_type == .f32) {
-                        buffer.bufferRead(buf_s, off, @ptrCast(&host_x[i]), @sizeOf(f32)) catch return;
+                        buffer.bufferRead(buf_s, off, @ptrCast(&host_x[i]), @sizeOf(f32)) catch |err| return h.logAndMapSyncError("norm.check.read_src_strided_f32", err);
                     } else {
                         var hv: u16 = 0;
-                        buffer.bufferRead(buf_s, off, @ptrCast(&hv), @sizeOf(u16)) catch return;
+                        buffer.bufferRead(buf_s, off, @ptrCast(&hv), @sizeOf(u16)) catch |err| return h.logAndMapSyncError("norm.check.read_src_strided_f16", err);
                         host_x[i] = @as(f32, @floatCast(@as(f16, @bitCast(hv))));
                     }
                 }
@@ -335,11 +409,14 @@ pub fn dispatchRmsNorm(
 
             if (@as(u64, @intCast(dst.strides[0])) == dst_elem) {
                 if (dst_type == .f32) {
-                    buffer.bufferRead(buf_d, base_d, @ptrCast(host_y.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch return;
+                    buffer.bufferRead(buf_d, base_d, @ptrCast(host_y.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch |err| return h.logAndMapSyncError("norm.check.read_dst_f32", err);
                 } else {
-                    const tmp = ctx.allocator.alloc(u16, K) catch return;
+                    const tmp = ctx.allocator.alloc(u16, K) catch |err| {
+                        std.log.debug("norm.check: alloc dst tmp skipped: {s}", .{@errorName(err)});
+                        return;
+                    };
                     defer ctx.allocator.free(tmp);
-                    buffer.bufferRead(buf_d, base_d, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch return;
+                    buffer.bufferRead(buf_d, base_d, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch |err| return h.logAndMapSyncError("norm.check.read_dst_f16", err);
                     for (tmp, 0..) |hv, i| host_y[i] = @as(f32, @floatCast(@as(f16, @bitCast(hv))));
                 }
             } else {
@@ -347,10 +424,10 @@ pub fn dispatchRmsNorm(
                 while (i < K) : (i += 1) {
                     const off = base_d + @as(u64, @intCast(i)) * @as(u64, @intCast(dst.strides[0]));
                     if (dst_type == .f32) {
-                        buffer.bufferRead(buf_d, off, @ptrCast(&host_y[i]), @sizeOf(f32)) catch return;
+                        buffer.bufferRead(buf_d, off, @ptrCast(&host_y[i]), @sizeOf(f32)) catch |err| return h.logAndMapSyncError("norm.check.read_dst_strided_f32", err);
                     } else {
                         var hv: u16 = 0;
-                        buffer.bufferRead(buf_d, off, @ptrCast(&hv), @sizeOf(u16)) catch return;
+                        buffer.bufferRead(buf_d, off, @ptrCast(&hv), @sizeOf(u16)) catch |err| return h.logAndMapSyncError("norm.check.read_dst_strided_f16", err);
                         host_y[i] = @as(f32, @floatCast(@as(f16, @bitCast(hv))));
                     }
                 }
@@ -381,7 +458,6 @@ pub fn dispatchRmsNorm(
 }
 
 /// Dispatch norm (layer norm) operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_norm` (line 9847)
 pub fn dispatchNorm(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -393,7 +469,7 @@ pub fn dispatchNorm(
 
     var pc = push_constants.OpPushConstants{
         .KX = @intCast(s0.dims[0]),
-        .KY = 0,
+        .KY = @intCast(h.tensorNRows(s0)),
         .param1 = eps,
         .param2 = 0.0,
     };
@@ -421,7 +497,7 @@ pub fn dispatchL2Norm(
 
     var pc = push_constants.OpPushConstants{
         .KX = @intCast(s0.dims[0]),
-        .KY = 0,
+        .KY = @intCast(h.tensorNRows(s0)),
         .param1 = eps,
         .param2 = 0.0,
     };
@@ -445,17 +521,16 @@ pub fn dispatchGroupNorm(
 ) OpError!void {
     const s0 = src0 orelse return OpError.InvalidTensor;
 
+    if (dst.op_params[0] <= 0) return OpError.InvalidTensor;
     const num_groups: u32 = @intCast(dst.op_params[0]);
     const eps: f32 = @bitCast(@as(u32, @intCast(dst.op_params[1])));
+    if (!groupNormShapeIsValid(s0.dims[2], num_groups)) return OpError.InvalidTensor;
 
-    // CRITICAL FIX: Vendor uses ceiling division for ne[2]/num_groups
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:9872
-    // group_size = ne[0] * ne[1] * ((ne[2] + num_groups - 1) / num_groups)
     const ne0: u64 = @intCast(s0.dims[0]);
     const ne1: u64 = @intCast(s0.dims[1]);
     const ne2: u64 = @intCast(s0.dims[2]);
     const ng: u64 = @intCast(num_groups);
-    const ne2_per_group: u64 = if (ng == 0) 0 else (ne2 + ng - 1) / ng; // ceiling division
+    const ne2_per_group: u64 = ne2 / ng;
     const group_size: u32 = @intCast(ne0 * ne1 * ne2_per_group);
     var pc = push_constants.OpPushConstants{
         .KX = group_size,
@@ -848,4 +923,12 @@ test "dispatchRmsNorm: missing source returns InvalidTensor" {
     output.op_params[0] = @bitCast(@as(f32, 1e-5));
 
     try testing.expectError(OpError.InvalidTensor, dispatchRmsNorm(&compute_ctx, null, output));
+}
+
+test "group norm rejects channel counts that produce a partial group" {
+    try testing.expect(groupNormShapeIsValid(12, 3));
+    try testing.expect(!groupNormShapeIsValid(5, 2));
+    try testing.expect(!groupNormShapeIsValid(4, 5));
+    try testing.expect(!groupNormShapeIsValid(0, 1));
+    try testing.expect(!groupNormShapeIsValid(4, 0));
 }

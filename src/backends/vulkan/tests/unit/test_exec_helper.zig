@@ -26,6 +26,7 @@ fn toOpsType(t: ggml.ggml_type) ops.GgmlType {
     return switch (t) {
         .F32 => .f32,
         .F16 => .f16,
+        .BF16 => .bf16,
         else => .f32,
     };
 }
@@ -47,6 +48,7 @@ fn mapOpError(err: op_impl.OpError) ExecutionError {
         op_impl.OpError.NoPipeline => ExecutionError.PipelineNotFound,
         op_impl.OpError.InvalidTensor, op_impl.OpError.InvalidType => ExecutionError.InvalidTensor,
         op_impl.OpError.DispatchFailed, op_impl.OpError.NotImplemented => ExecutionError.CommandBufferFailed,
+        op_impl.OpError.SyncFailed => ExecutionError.SubmitFailed,
         op_impl.OpError.OutOfMemory => ExecutionError.OutOfMemory,
     };
 }
@@ -102,7 +104,7 @@ pub const TestExecutionContext = struct {
             try buf_ctx.flushDeferredZeros();
         }
 
-        try vkd.deviceWaitIdle(self.device.device);
+        try context_mod.deviceWaitIdleSerialized(vkd, self.device.device);
         if (self.device.descriptor_pool_initialized) {
             self.device.descriptor_pool.reset();
         }
@@ -138,7 +140,7 @@ pub const TestExecutionContext = struct {
         context_mod.submit(compute_ctx, .null_handle, vkd, self.device.compute_queue.queue) catch {
             return ExecutionError.SubmitFailed;
         };
-        try vkd.queueWaitIdle(self.device.compute_queue.queue);
+        try queue.waitIdleSerialized(vkd, self.device.compute_queue.queue);
         context_mod.queue_command_pools_cleanup(self.device, vkd) catch {};
     }
 
@@ -333,8 +335,8 @@ pub const TestExecutionContext = struct {
             .signal_semaphore_count = 0,
             .p_signal_semaphores = undefined,
         };
-        try vkd.queueSubmit(self.device.compute_queue.queue, &.{submit_info}, .null_handle);
-        try vkd.queueWaitIdle(self.device.compute_queue.queue);
+        try queue.submitSerialized(vkd, self.device.compute_queue.queue, &.{submit_info}, .null_handle);
+        try queue.waitIdleSerialized(vkd, self.device.compute_queue.queue);
 
         vkd.freeCommandBuffers(self.device.device, self.command_pool.?, &.{cmd_buffer});
         try vkd.freeDescriptorSets(self.device.device, self.descriptor_pool.?, &.{desc_set});
@@ -359,18 +361,22 @@ pub const TestExecutionContext = struct {
         custom_params: ?[2]f32,
     ) !void {
         const pipe_registry = &self.device.pipeline_registry;
-        const pipe = pipe_registry.getPipelineForNormOp(
-            op,
-            toOpsType(src.type_),
-            toOpsType(dst.type_),
-        ) orelse return ExecutionError.PipelineNotFound;
+        const src_type = toOpsType(src.type_);
+        const dst_type = toOpsType(dst.type_);
+        const candidate = if (op == .rms_norm)
+            pipe_registry.getPipelineForRmsNorm(src_type, dst_type, @intCast(src.dims[0]))
+        else
+            pipe_registry.getPipelineForNormOp(op, src_type, dst_type);
+        const selected_pipe = candidate orelse return ExecutionError.PipelineNotFound;
 
         switch (op) {
             .norm, .l2_norm => {
                 const eps = if (custom_params) |params| params[0] else tensorParamF32(dst, 0);
+                // Must match the real dispatchers (dispatchNorm/dispatchL2Norm): the shader
+                // guards on `row >= p.KY`, so a zero row count would skip every workgroup.
                 const pc = push_constants.OpPushConstants{
                     .KX = @intCast(src.dims[0]),
-                    .KY = 0,
+                    .KY = @intCast(op_impl.tensorNRows(@ptrCast(src))),
                     .param1 = eps,
                     .param2 = 0.0,
                 };
@@ -379,7 +385,7 @@ pub const TestExecutionContext = struct {
                     try self.descriptorInfoForTensor(dst),
                 };
                 try self.dispatchWithPipeline(
-                    pipe,
+                    selected_pipe,
                     &descriptor_infos,
                     std.mem.asBytes(&pc),
                     op_impl.calcRowElements(op_impl.tensorNRows(@ptrCast(src))),
@@ -411,7 +417,7 @@ pub const TestExecutionContext = struct {
                     try self.descriptorInfoForTensor(dst),
                 };
                 try self.dispatchWithPipeline(
-                    pipe,
+                    selected_pipe,
                     &descriptor_infos,
                     std.mem.asBytes(&pc),
                     .{ num_groups * @as(u32, @intCast(src.dims[3])), 1, 1 },
@@ -435,7 +441,7 @@ pub const TestExecutionContext = struct {
                     src_info,
                 };
                 try self.dispatchWithPipeline(
-                    pipe,
+                    selected_pipe,
                     &descriptor_infos,
                     std.mem.asBytes(&pc),
                     .{
@@ -486,6 +492,17 @@ pub const TestExecutionContext = struct {
         src1: *ggml.ggml_tensor_struct,
         dst: *ggml.ggml_tensor_struct,
     ) !void {
+        if (op == .solve_tri) {
+            var graph_ctx = try self.initGraphDispatchContext();
+            defer graph_ctx.deinit();
+            errdefer self.abortGraphDispatch(&graph_ctx);
+
+            op_impl.dispatchSolveTri(&graph_ctx, @ptrCast(src0), @ptrCast(src1), @ptrCast(dst)) catch |err| {
+                return mapOpError(err);
+            };
+            return self.submitGraphDispatch(&graph_ctx);
+        }
+
         if (op == .concat) {
             var graph_ctx = try self.initGraphDispatchContext();
             defer graph_ctx.deinit();
@@ -541,7 +558,7 @@ pub const TestExecutionContext = struct {
         }
 
         switch (op) {
-            .soft_max, .diag_mask_inf, .rope, .sum, .sum_rows, .argsort, .top_k, .leaky_relu => {
+            .soft_max, .diag_mask_inf, .rope, .sum, .sum_rows, .cumsum, .argsort, .top_k, .leaky_relu => {
                 var graph_ctx = try self.initGraphDispatchContext();
                 defer graph_ctx.deinit();
                 errdefer self.abortGraphDispatch(&graph_ctx);
@@ -563,6 +580,7 @@ pub const TestExecutionContext = struct {
                         @ptrCast(dst),
                     ) catch |err| return mapOpError(err),
                     .sum, .sum_rows => op_impl.dispatchSum(&graph_ctx, @ptrCast(src), @ptrCast(dst)) catch |err| return mapOpError(err),
+                    .cumsum => op_impl.dispatchCumsum(&graph_ctx, @ptrCast(src), @ptrCast(dst)) catch |err| return mapOpError(err),
                     .argsort => op_impl.dispatchArgsort(&graph_ctx, @ptrCast(src), @ptrCast(dst)) catch |err| return mapOpError(err),
                     .top_k => op_impl.dispatchTopK(&graph_ctx, @ptrCast(src), @ptrCast(dst)) catch |err| return mapOpError(err),
                     .leaky_relu => op_impl.dispatchLeakyRelu(&graph_ctx, @ptrCast(src), @ptrCast(dst)) catch |err| return mapOpError(err),
@@ -718,7 +736,7 @@ pub const TestExecutionContext = struct {
     pub fn synchronize(self: *TestExecutionContext) !void {
         const vkd = self.device.vkd orelse return;
         if (self.device.compute_queue.queue != .null_handle) {
-            try vkd.queueWaitIdle(self.device.compute_queue.queue);
+            try queue.waitIdleSerialized(vkd, self.device.compute_queue.queue);
         }
     }
 };
@@ -789,10 +807,10 @@ pub fn dispatchComputeSimple(
         .signal_semaphore_count = 0,
         .p_signal_semaphores = undefined,
     };
-    try vkd.queueSubmit(device.compute_queue.queue, &.{submit_info}, .null_handle);
+    try queue.submitSerialized(vkd, device.compute_queue.queue, &.{submit_info}, .null_handle);
 
     // 10. Wait for completion
-    try vkd.queueWaitIdle(device.compute_queue.queue);
+    try queue.waitIdleSerialized(vkd, device.compute_queue.queue);
 
     // Free command buffer
     vkd.freeCommandBuffers(device.device, command_pool, &.{cmd_buffer});

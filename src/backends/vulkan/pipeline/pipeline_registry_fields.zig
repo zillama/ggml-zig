@@ -35,7 +35,12 @@ pub const fixed_pipeline_slot_names = &.{
     "pipeline_scale_f32",
     "pipeline_clamp_f32",
     "pipeline_norm_f32",
-    "pipeline_rms_norm_f32",
+    "pipeline_rms_norm_f32_128",
+    "pipeline_rms_norm_f32_256",
+    "pipeline_rms_norm_f32_512",
+    "pipeline_rms_norm_f32_subgroup_128",
+    "pipeline_rms_norm_f32_subgroup_256",
+    "pipeline_rms_norm_f32_subgroup_512",
     "pipeline_group_norm_f32",
     "pipeline_l2_norm_f32",
     "pipeline_soft_max_f32",
@@ -56,6 +61,7 @@ pub const fixed_pipeline_slot_names = &.{
     "pipeline_repeat_f32",
     "pipeline_repeat_back_f32",
     "pipeline_sum_rows_f32",
+    "pipeline_cumsum_f32",
     "pipeline_leaky_relu_f32",
     "pipeline_glu_f32",
     "pipeline_timestep_embedding_f32",
@@ -94,6 +100,7 @@ pub const dynamic_pipeline_map_field_specs = [_]DynamicPipelineMapFieldSpec{
     .{ .field_name = "argsort_large", .key_type = u32 },
     .{ .field_name = "topk", .key_type = u32 },
     .{ .field_name = "topk_moe", .key_type = u32 },
+    .{ .field_name = "solve_tri", .key_type = u64 },
 };
 
 pub const matmul_family_slot_names = &.{
