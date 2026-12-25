@@ -266,7 +266,10 @@ void main() {
 
     for (uint block = start_k; block < end_k; block += BK) {
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
-            load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
+            const uint idx_m = ir * BM + loadc_a + l;
+            if (idx_m < p.M) {
+                load_a_to_shmem(pos_a, loadr_a, loadc_a + l, idx_m, block, end_k);
+            }
         }
         [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {
 #if !defined(MUL_MAT_ID)

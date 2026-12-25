@@ -210,7 +210,9 @@ void main() {
 
             [[unroll]] for (uint k_step = 0; k_step < BK_STEP; k_step++) {
                 if (block + k_step * BK < end_k) {
-                    block_a_to_shmem(k_step * BM + buf_ib, ib + k_step, iqs);
+                    if (ir * BM + buf_ib < p.M) {
+                        block_a_to_shmem(k_step * BM + buf_ib, ib + k_step, iqs);
+                    }
                 }
             }
         }
@@ -226,7 +228,11 @@ void main() {
             const uint iqs = loadr_b;
 
             [[unroll]] for (uint k_step = 0; k_step < BK_STEP; k_step++) {
-                block_b_to_shmem(k_step * BN + buf_ib, ib + k_step, iqs, block + k_step * BK < end_k);
+                bool n_in_bounds = true;
+#ifndef MUL_MAT_ID
+                n_in_bounds = ic * BN + buf_ib < p.N;
+#endif
+                block_b_to_shmem(k_step * BN + buf_ib, ib + k_step, iqs, block + k_step * BK < end_k && n_in_bounds);
             }
         }
 

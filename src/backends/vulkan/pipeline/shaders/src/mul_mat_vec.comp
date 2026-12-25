@@ -71,7 +71,12 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 
             temp[j][n] += rowtmp;
 #else
-            const vec2 v = dequantize(ib, iqs, a_offset);
+        vec2 v;
+        if (OOB) {
+            v = vec2(dequantize_first(ib, a_offset), FLOAT_TYPE(0));
+        } else {
+            v = dequantize(ib, iqs, a_offset);
+        }
 
             // matrix multiplication
             temp[j][n] = fma(FLOAT_TYPE(v.x), b0, temp[j][n]);
