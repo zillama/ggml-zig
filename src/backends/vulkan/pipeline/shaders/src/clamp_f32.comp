@@ -1,7 +1,5 @@
 // Standalone clamp shader (F32) that matches the vendor-style push-constant ABI.
 //
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders/clamp.comp
-//
 // Note: This is used by the minimal shader config and must compile without
 // external -D flags. For other types, use the vendored pre-compiled shaders.
 

@@ -4,7 +4,6 @@
 // This module provides compiled SPIR-V shaders embedded at build time.
 // Shaders are compiled from .comp files in the src/ directory by the build system.
 //
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders-gen.cpp output pattern
 // The vendor generates C arrays with extern declarations; we use @embedFile.
 
 const std = @import("std");

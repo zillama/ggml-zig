@@ -4,7 +4,6 @@
 //! runtime shader-directory lookup. `build.zig` generates a manifest module that
 //! embeds every `.spv` blob from `shaders/vendored/` at compile time.
 //!
-//! Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders/
 
 const std = @import("std");
 const env = @import("../../env.zig");
@@ -31,7 +30,10 @@ pub const ShaderData = struct {
 
     /// Validate SPIR-V blob is structurally sound.
     pub fn isValidSpirV(self: *const ShaderData) bool {
-        spirv_validate.validateSpirVBytes(self.data) catch return false;
+        spirv_validate.validateSpirVBytes(self.data) catch |err| {
+            std.log.warn("Failed to validate shader '{s}': {s}", .{ self.name, @errorName(err) });
+            return false;
+        };
         return true;
     }
 
@@ -107,8 +109,9 @@ pub const VendoredShaderRegistry = struct {
     pub fn validateAll(self: *const VendoredShaderRegistry) ValidationSummary {
         _ = self;
         var summary: ValidationSummary = .{ .total = vendored_shader_values.len, .valid = 0, .invalid = 0 };
-        for (vendored_shader_values) |data| {
-            spirv_validate.validateSpirVBytes(data) catch {
+        for (vendored_shader_values, 0..) |data, idx| {
+            spirv_validate.validateSpirVBytes(data) catch |err| {
+                std.log.warn("Failed to validate vendored shader index {}: {s}", .{ idx, @errorName(err) });
                 summary.invalid += 1;
                 continue;
             };

@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/ggml/include/ggml-backend.h
 // Purpose: provide opaque C-compatible types for registering vendor backends
 
 const std = @import("std");
@@ -101,13 +100,13 @@ comptime {
 }
 
 test "backend_types: enum values match expected C ABI" {
-    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(ggml_backend_buffer_usage.GGML_BACKEND_BUFFER_USAGE_ANY));
-    try std.testing.expectEqual(@as(u32, 1), @intFromEnum(ggml_backend_buffer_usage.GGML_BACKEND_BUFFER_USAGE_WEIGHTS));
-    try std.testing.expectEqual(@as(u32, 2), @intFromEnum(ggml_backend_buffer_usage.GGML_BACKEND_BUFFER_USAGE_COMPUTE));
-    try std.testing.expectEqual(@as(u32, 0), @intFromEnum(ggml_backend_dev_type.GGML_BACKEND_DEVICE_TYPE_CPU));
-    try std.testing.expectEqual(@as(u32, 1), @intFromEnum(ggml_backend_dev_type.GGML_BACKEND_DEVICE_TYPE_GPU));
-    try std.testing.expectEqual(@as(u32, 2), @intFromEnum(ggml_backend_dev_type.GGML_BACKEND_DEVICE_TYPE_IGPU));
-    try std.testing.expectEqual(@as(u32, 3), @intFromEnum(ggml_backend_dev_type.GGML_BACKEND_DEVICE_TYPE_ACCEL));
+    try std.testing.expectEqual(@as(u32, 0), @backingInt(ggml_backend_buffer_usage.GGML_BACKEND_BUFFER_USAGE_ANY));
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(ggml_backend_buffer_usage.GGML_BACKEND_BUFFER_USAGE_WEIGHTS));
+    try std.testing.expectEqual(@as(u32, 2), @backingInt(ggml_backend_buffer_usage.GGML_BACKEND_BUFFER_USAGE_COMPUTE));
+    try std.testing.expectEqual(@as(u32, 0), @backingInt(ggml_backend_dev_type.GGML_BACKEND_DEVICE_TYPE_CPU));
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(ggml_backend_dev_type.GGML_BACKEND_DEVICE_TYPE_GPU));
+    try std.testing.expectEqual(@as(u32, 2), @backingInt(ggml_backend_dev_type.GGML_BACKEND_DEVICE_TYPE_IGPU));
+    try std.testing.expectEqual(@as(u32, 3), @backingInt(ggml_backend_dev_type.GGML_BACKEND_DEVICE_TYPE_ACCEL));
 }
 
 test "backend_types: device props layout stays C-compatible" {

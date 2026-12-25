@@ -29,7 +29,7 @@ fn bytesAsU32Slice(allocator: std.mem.Allocator, bytes: []const u8) !struct { sp
 
     const owned = try allocator.alignedAlloc(
         u32,
-        comptime @enumFromInt(std.math.log2_int(usize, @as(usize, @alignOf(u32)))),
+        comptime @fromBackingInt(@intCast(std.math.log2_int(usize, @as(usize, @alignOf(u32))))),
         u32_count,
     );
     @memcpy(std.mem.sliceAsBytes(owned), bytes);
@@ -86,7 +86,7 @@ test "generated shaders: Vulkan module + pipeline creation" {
 
         total += 1;
 
-        const read_limit: std.Io.Limit = @enumFromInt(256 * 1024 * 1024);
+        const read_limit: std.Io.Limit = @fromBackingInt(@intCast(256 * 1024 * 1024));
         const bytes = try dir.readFileAlloc(std.testing.io, entry.name, allocator, read_limit);
         defer allocator.free(bytes);
 

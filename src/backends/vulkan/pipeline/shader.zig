@@ -1,5 +1,4 @@
 // Vulkan shader loading and SPIR-V management
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders-gen.cpp
 // and vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 
 const std = @import("std");
@@ -12,7 +11,6 @@ const spirv_validate = @import("spirv_validate.zig");
 // Shader Data Structures
 // =============================================================================
 
-// Ported from vendor generated code pattern (vulkan-shaders-gen.cpp output)
 // Each shader is stored as raw SPIR-V bytecode with a length.
 // Example vendor output:
 //   extern unsigned char add_f32_data[];
@@ -32,7 +30,6 @@ pub const ShaderData = struct {
     }
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: shader variant arrays
 // Vendor pattern (line 1114+):
 //   extern const void * arr_dmmv_f32_f16_f32_data[3];
 //   extern const uint64_t arr_dmmv_f32_f16_f32_len[3];
@@ -48,7 +45,7 @@ pub const ShaderVariantArray = struct {
     variants: [3]?ShaderData = [3]?ShaderData{ null, null, null },
 
     pub fn get(self: *const ShaderVariantArray, variant: ShaderVariantType) ?ShaderData {
-        return self.variants[@intFromEnum(variant)];
+        return self.variants[@backingInt(variant)];
     }
 
     pub fn getDefault(self: *const ShaderVariantArray) ?ShaderData {
@@ -65,7 +62,6 @@ const OwnedShader = struct {
 // Shader Registry
 // =============================================================================
 
-// Ported from vendor pattern: shader name -> bytecode lookup table
 // Vendor uses external declarations, we use a hash map for flexibility.
 // This allows both compile-time embedded shaders and runtime-loaded shaders.
 pub const ShaderRegistry = struct {
@@ -151,7 +147,6 @@ pub const ShaderRegistry = struct {
 // Shader Loading
 // =============================================================================
 
-// Ported from vendor CMake shader compilation system
 // In vendor: vulkan-shaders-gen compiles .comp files to SPIR-V at build time
 // In Zig: We support both compile-time embedding and runtime loading
 
@@ -175,7 +170,10 @@ pub fn loadShaderFromDisk(allocator: std.mem.Allocator, path: []const u8) !Shade
         .entrypoint = "main",
     };
 
-    shader.isValidSpirV() catch return error.InvalidSpirV;
+    shader.isValidSpirV() catch |err| {
+        std.log.warn("Invalid SPIR-V shader '{s}': {s}", .{ path, @errorName(err) });
+        return error.InvalidSpirV;
+    };
 
     return shader;
 }
@@ -190,7 +188,6 @@ pub fn freeShaderData(allocator: std.mem.Allocator, shader: *ShaderData) void {
 // Shader Variant Selection (L/M/S Strategy)
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: pipeline variant selection
 // Vendor uses different pipelines for different matrix sizes (lines 2754-2890+)
 //
 // Strategy:
@@ -208,7 +205,6 @@ pub const PipelineVariant = enum {
 };
 
 // Select pipeline variant based on matrix dimensions
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:6369-6375
 // (non-coopmat2 path in ggml_vk_guess_matmul_pipeline)
 //
 // Parameters:
@@ -220,7 +216,6 @@ pub const PipelineVariant = enum {
 // Vendor logic: Use small if EITHER dimension is small, medium if EITHER is medium
 pub fn selectPipelineVariant(m: u32, n: u32, l_threshold: u32, m_threshold: u32) PipelineVariant {
     // CRITICAL: Vendor uses OR logic with <= comparison, NOT AND logic with >=
-    // Ported from vendor lines 6369-6375:
     //   if (m <= 32 || n <= 32) return small;
     //   if (m <= 64 || n <= 64) return medium;
     //   return large;
@@ -282,7 +277,6 @@ pub fn selectMatmulPipeline(
 // Shader Subgroup Size Selection
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: get_subgroup_size() (line ~2680)
 // Returns recommended subgroup size for a given shader based on architecture.
 // Some shaders perform better with specific subgroup sizes on certain GPUs.
 
@@ -301,7 +295,6 @@ pub const GpuArchitecture = enum {
     apple_m3,
 };
 
-// Ported from vendor: get_subgroup_size() function
 // Returns 0 if no specific requirement, otherwise the recommended subgroup size
 pub fn getSubgroupSize(shader_name: []const u8, arch: GpuArchitecture) u32 {
     _ = shader_name; // Some shaders have specific requirements
@@ -321,7 +314,6 @@ pub fn getSubgroupSize(shader_name: []const u8, arch: GpuArchitecture) u32 {
 // Specialization Constants
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: specialization constant pattern
 // Specialization constants allow compile-time configuration of shaders.
 // They're used for block sizes, subgroup sizes, and other tuning parameters.
 //
@@ -455,7 +447,6 @@ pub const SpecializationConstants = struct {
 // Pipeline Cache
 // =============================================================================
 
-// Ported from vendor implicit pattern: avoid recompiling identical pipelines
 // Vendor tracks compiled pipelines in device->all_pipelines vector.
 // We implement an explicit cache with shader+config key.
 
@@ -534,7 +525,6 @@ pub const PipelineCache = struct {
 // Shader Module Creation
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_create_pipeline_func` (line 1919)
 // Creates a VkShaderModule from SPIR-V bytecode.
 //
 // Parameters:
@@ -563,7 +553,6 @@ pub fn createShaderModule(vkd: vk.DeviceWrapper, spv_data: []const u8) !vk.Shade
     return shader_module;
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: destructor
 // Destroys a VkShaderModule.
 pub fn destroyShaderModule(vkd: vk.DeviceWrapper, shader_module: vk.ShaderModule) void {
     if (shader_module != .null_handle) {
