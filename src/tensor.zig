@@ -42,17 +42,14 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
         extra: ?*anyopaque,
         padding: [8]u8,
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_set_input`
         pub fn set_input(self: ?*@This()) void {
             if (self) |s| s.*.flags |= @backingInt(types.ggml_tensor_flag.INPUT);
         }
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_set_output`
         pub fn set_output(self: ?*@This()) void {
             if (self) |s| s.*.flags |= @backingInt(types.ggml_tensor_flag.OUTPUT);
         }
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_get_data`
         pub fn get_data(self: ?*@This()) ?*anyopaque {
             if (self) |s| {
                 return s.*.data;
@@ -63,7 +60,6 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
         // `get_data` returns the raw data pointer; callers can cast to `*f32`
         // when they know the tensor type is `GGML_TYPE_F32`.
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_get_name`
         pub fn get_name(self: ?*@This()) ?*const u8 {
             if (self) |s| {
                 return &s.*.name[0];
@@ -71,7 +67,6 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
             return null;
         }
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_nelements`
         pub fn nelements(self: ?*@This()) i64 {
             if (self) |s| {
                 return s.*.dims[0] * s.*.dims[1] * s.*.dims[2] * s.*.dims[3];
@@ -79,7 +74,6 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
             return 0;
         }
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_nrows`
         pub fn nrows(self: ?*@This()) i64 {
             if (self) |s| {
                 return s.*.dims[1] * s.*.dims[2] * s.*.dims[3];
@@ -87,10 +81,8 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
             return 0;
         }
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_nbytes`
         pub fn nbytes(self: ?*@This()) usize {
             if (self) |s| {
-                // Ported from vendor/llama.cpp/ggml/src/ggml.c: `ggml_nbytes`
                 // This accounts for quantized block layouts.
                 inline for (0..MAX_DIMS) |i| {
                     if (s.*.dims[i] <= 0) return 0;
@@ -114,16 +106,13 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
             return 0;
         }
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_nbytes_pad`
         pub fn nbytes_pad(self: ?*@This()) usize {
-            // Ported from vendor/llama.cpp/ggml/src/ggml.c: `ggml_nbytes_pad`
             if (self) |s| {
                 return std.mem.alignForward(usize, s.nbytes(), types.GGML_MEM_ALIGN);
             }
             return 0;
         }
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_n_dims`
         pub fn n_dims(self: ?*@This()) i32 {
             if (self) |s| {
                 var i: usize = MAX_DIMS - 1;
@@ -135,7 +124,6 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
             return 0;
         }
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_is_scalar`
         pub fn is_scalar(self: ?*@This()) bool {
             if (self) |s| {
                 return s.*.dims[0] == 1 and s.*.dims[1] == 1 and s.*.dims[2] == 1 and s.*.dims[3] == 1;
@@ -143,7 +131,6 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
             return false;
         }
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_is_vector`
         pub fn is_vector(self: ?*@This()) bool {
             if (self) |s| {
                 return s.*.dims[1] == 1 and s.*.dims[2] == 1 and s.*.dims[3] == 1;
@@ -157,7 +144,6 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
                 self.*.dims[2] == 0 or self.*.dims[3] == 0;
         }
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_is_matrix`
         pub fn is_matrix(self: ?*@This()) bool {
             if (self) |s| {
                 return s.*.dims[2] == 1 and s.*.dims[3] == 1;
@@ -165,7 +151,6 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
             return false;
         }
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_is_3d`
         pub fn is_3d(self: ?*@This()) bool {
             if (self) |s| {
                 return s.*.dims[3] == 1;
@@ -173,12 +158,8 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
             return false;
         }
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_is_contiguous`
         pub fn is_contiguous(self: ?*@This()) bool {
             if (self) |s| {
-                // Ported from vendor/llama.cpp/ggml/src/ggml.c:
-                // - `ggml_is_contiguous`
-                // - `ggml_is_contiguous_n` with n = 0
                 var next_nb: usize = s.*.type_.type_size();
                 const bs: i64 = s.*.type_.blck_size();
                 if (s.*.dims[0] != bs and s.*.strides[0] != next_nb) {
@@ -198,7 +179,6 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
             return false;
         }
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_is_permuted`
         pub fn is_permuted(self: ?*@This()) bool {
             if (self) |s| {
                 return s.*.strides[0] > s.*.strides[1] or s.*.strides[1] > s.*.strides[2] or s.*.strides[2] > s.*.strides[3];
@@ -206,7 +186,6 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
             return false;
         }
 
-        // Ported from vendor/llama.cpp/ggml/include/ggml.h: `ggml_is_transposed`
         pub fn is_transposed(self: ?*@This()) bool {
             if (self) |s| {
                 return s.*.strides[0] > s.*.strides[1];
@@ -223,7 +202,6 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
             self.*.op_params[0] = prec_i32;
         }
 
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: `ggml_is_padded_1d`
         pub fn is_padded_1d(self: ?*@This()) bool {
             if (self) |s| {
                 const elem_size = s.*.type_.type_size();

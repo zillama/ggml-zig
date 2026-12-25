@@ -25,7 +25,7 @@ pub const ggml_cgraph_eval_order = graph.ggml_cgraph_eval_order;
 pub const GGML_MEM_ALIGN = types.GGML_MEM_ALIGN;
 // Alignment to use when allocating tensor headers/data so casts to `ggml_tensor_struct`
 // remain valid across allocators.
-pub const GGML_TENSOR_ALIGNMENT: std.mem.Alignment = @as(std.mem.Alignment, @enumFromInt(std.math.log2_int(usize, @alignOf(ggml_tensor_struct))));
+pub const GGML_TENSOR_ALIGNMENT: std.mem.Alignment = @as(std.mem.Alignment, @fromBackingInt(@intCast(std.math.log2_int(usize, @alignOf(ggml_tensor_struct)))));
 // Raw alignment value for use in aligned slice types
 pub const GGML_TENSOR_ALIGN_VALUE: comptime_int = @alignOf(ggml_tensor_struct);
 
@@ -48,6 +48,9 @@ pub const ggml_tensor_flag = types.ggml_tensor_flag;
 pub const ggml_unary_op = types.ggml_unary_op;
 pub const ggml_tri_type = types.ggml_tri_type;
 pub const ggml_op = types.ggml_op;
+pub const BlockQ4_0 = types.BlockQ4_0;
+pub const BlockQ4_K = types.BlockQ4_K;
+pub const BlockQ6_K = types.BlockQ6_K;
 pub const ggml_sort_order = types.ggml_sort_order;
 pub const ggml_prec = types.ggml_prec;
 
@@ -141,7 +144,6 @@ pub const ggml_cgraph = struct {
     }
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-backend-impl.h: `struct ggml_backend_i`
 pub const ggml_backend_i = extern struct {
     get_name: ?*anyopaque,
     free: ?*anyopaque,
@@ -159,7 +161,6 @@ pub const ggml_backend_i = extern struct {
     graph_optimize: ?*anyopaque,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-backend-impl.h: `struct ggml_backend`
 pub const ggml_backend_struct = extern struct {
     guid: ?*[16]u8,
     iface: ggml_backend_i,
@@ -168,7 +169,6 @@ pub const ggml_backend_struct = extern struct {
 };
 pub const ggml_backend_t = *ggml_backend_struct;
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-backend-impl.h: `struct ggml_backend_event`
 pub const ggml_backend_event = extern struct {
     device: ?*anyopaque,
     context: ?*anyopaque,
@@ -187,19 +187,15 @@ pub const ggml_cb_user_data = *ggml_cb_user_data_struct;
 pub const ggml_backend_sched_eval_callback = fn (t: *ggml_tensor, ask: bool, user_data: ggml_cb_user_data) bool;
 pub const ggml_abort_callback = fn (data: ggml_cb_user_data) bool;
 
-// Ported from vendor/llama.cpp/ggml/include/ggml-backend.h: `typedef struct ggml_backend_sched * ggml_backend_sched_t`
 pub const ggml_backend_sched_struct = extern struct {};
 pub const ggml_backend_sched_t = *ggml_backend_sched_struct;
 
-// Ported from vendor/llama.cpp/ggml/include/ggml-backend.h: `typedef struct ggml_backend_device * ggml_backend_dev_t`
 pub const ggml_backend_device = extern struct {};
 pub const ggml_backend_dev_t = *ggml_backend_device;
 
-// Ported from vendor/llama.cpp/ggml/include/ggml-backend.h: `typedef struct ggml_backend_buffer_type * ggml_backend_buffer_type_t`
 pub const ggml_backend_buffer_type = extern struct {};
 pub const ggml_backend_buffer_type_t = *ggml_backend_buffer_type;
 
-// Ported from vendor/llama.cpp/ggml/include/ggml-backend.h: `struct ggml_backend_dev_caps`
 pub const ggml_backend_dev_caps = extern struct {
     async: bool,
     host_buffer: bool,
@@ -207,7 +203,6 @@ pub const ggml_backend_dev_caps = extern struct {
     events: bool,
 };
 
-// Ported from vendor/llama.cpp/ggml/include/ggml-backend.h: `struct ggml_backend_dev_props`
 pub const ggml_backend_dev_props = extern struct {
     name: ?[*:0]const u8,
     description: ?[*:0]const u8,
@@ -218,7 +213,6 @@ pub const ggml_backend_dev_props = extern struct {
     caps: ggml_backend_dev_caps,
 };
 
-// Ported from vendor/llama.cpp/ggml/include/ggml-backend.h: `enum ggml_backend_dev_type`
 pub const ggml_backend_dev_type = enum(i32) {
     CPU,
     GPU,
@@ -226,7 +220,6 @@ pub const ggml_backend_dev_type = enum(i32) {
     ACCEL,
 };
 
-// Ported from vendor/llama.cpp/ggml/include/ggml-backend.h: `struct ggml_backend_graph_copy`
 pub const ggml_backend_graph_copy = extern struct {
     buffer: ggml_backend_buffer,
     ctx_allocated: ?*ggml_context_struct,
@@ -234,7 +227,6 @@ pub const ggml_backend_graph_copy = extern struct {
     graph: ?*ggml_cgraph,
 };
 
-// Ported from vendor/llama.cpp/ggml/include/ggml-backend.h: `struct ggml_backend_feature`
 pub const ggml_backend_feature = extern struct {
     name: ?[*:0]const u8,
     value: ?[*:0]const u8,
@@ -271,7 +263,6 @@ pub const ggml_context_struct = struct {
     // Fallback allocator used when no pool is present or on pool failures.
     allocator: std.mem.Allocator,
 
-    // Ported from ggml.c: ggml_new_object.
     pub fn new_object(self: *ggml_context, size: usize) !*ggml_object {
         const alloc = self.allocator;
         const padded_size = std.mem.alignForward(usize, size, GGML_MEM_ALIGN);
@@ -368,7 +359,6 @@ pub const ggml_context_struct = struct {
 
     fn set_nb(self: *ggml_context, tt: *ggml_tensor_struct, t: ggml_type, ne: [4]i64) void {
         _ = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: `ggml_new_tensor_impl`
         // Stride rules differ for quantized tensors: nb[1] advances by the
         // number of stored blocks in a row (ne0/blck_size) times the block size.
         const nb0 = t.type_size();
@@ -386,24 +376,24 @@ pub const ggml_context_struct = struct {
         return try self.new_tensor_impl(t, [_]i64{ ne0, 1, 1, 1 });
     }
 
-    // Ported from ggml.c: ggml_new_tensor_2d.
     pub fn new_tensor_2d(self: *ggml_context, t: ggml_type, ne0: i64, ne1: i64) !*ggml_tensor {
         return try self.new_tensor_impl(t, [_]i64{ ne0, ne1, 1, 1 });
     }
 
-    // Ported from ggml.c: ggml_new_tensor_3d.
     pub fn new_tensor_3d(self: *ggml_context, t: ggml_type, ne0: i64, ne1: i64, ne2: i64) !*ggml_tensor {
         return try self.new_tensor_impl(t, [_]i64{ ne0, ne1, ne2, 1 });
     }
 
-    // Ported from ggml.c: ggml_new_tensor_4d.
     pub fn new_tensor_4d(self: *ggml_context, t: ggml_type, ne0: i64, ne1: i64, ne2: i64, ne3: i64) !*ggml_tensor {
         return try self.new_tensor_impl(t, [_]i64{ ne0, ne1, ne2, ne3 });
     }
 
     // Helper method for new_buffer.
     pub fn new_buffer(self: *ggml_context, nbytes: usize) ?*anyopaque {
-        const obj = self.new_object(nbytes) catch return null;
+        const obj = self.new_object(nbytes) catch |err| {
+            std.log.warn("ggml_context.new_buffer failed (nbytes={d}): {s}", .{ nbytes, @errorName(err) });
+            return null;
+        };
         return obj.*.data;
     }
 
@@ -414,7 +404,6 @@ pub const ggml_context_struct = struct {
         return try self.new_tensor_impl(src.*.type_, src.*.dims);
     }
 
-    // Ported from vendor/llama.cpp/ggml/src/ggml.c: `ggml_view_tensor`
     // Creates a header-only tensor view that preserves strides.
     pub fn view_tensor(self: *ggml_context, src: *ggml_tensor) Error!*ggml_tensor {
         const result = try self.new_view_tensor_impl(src.*.type_, src.*.dims, src, 0);
@@ -441,7 +430,6 @@ pub const ggml_context_struct = struct {
         return result;
     }
 
-    // Ported from vendor/llama.cpp/ggml/src/ggml.c: `ggml_set_rows`
     pub fn set_rows(self: *ggml_context, a: *ggml_tensor, b: *ggml_tensor, c: *ggml_tensor) Error!*ggml_tensor {
         const ctx = self;
         std.debug.assert(a.*.dims[0] == b.*.dims[0]);
@@ -594,7 +582,6 @@ pub const ggml_context_struct = struct {
 
     pub fn view_4d(self: *ggml_context, a: *ggml_tensor, ne0: i64, ne1: i64, ne2: i64, ne3: i64, nb1: usize, nb2: usize, nb3: usize, offset: usize) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_view_4d
         // Creates a 4D view of tensor 'a' with new dimensions and strides, starting at offset.
         const result = try ctx.new_view_tensor_impl(a.*.type_, [_]i64{ ne0, ne1, ne2, ne3 }, a, offset);
         result.*.strides[1] = nb1;
@@ -610,7 +597,6 @@ pub const ggml_context_struct = struct {
 
     pub fn transpose(self: *ggml_context, a: *ggml_tensor) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_transpose
         // Transposes the first two dimensions of tensor 'a'.
         const result = try ctx.new_view_tensor_impl(a.*.type_, [_]i64{ a.*.dims[1], a.*.dims[0], a.*.dims[2], a.*.dims[3] }, a, 0);
         result.*.strides[0] = a.*.strides[1];
@@ -624,7 +610,6 @@ pub const ggml_context_struct = struct {
 
     pub fn permute(self: *ggml_context, a: *ggml_tensor, axis0: i32, axis1: i32, axis2: i32, axis3: i32) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_permute
         // Permutes the dimensions of tensor 'a' according to the given axes.
         std.debug.assert(axis0 >= 0 and axis0 < GGML_MAX_DIMS);
         std.debug.assert(axis1 >= 0 and axis1 < GGML_MAX_DIMS);
@@ -636,11 +621,22 @@ pub const ggml_context_struct = struct {
         std.debug.assert(axis1 != axis2);
         std.debug.assert(axis1 != axis3);
         std.debug.assert(axis2 != axis3);
-        const result = try ctx.new_view_tensor_impl(a.*.type_, [_]i64{ a.*.dims[@intCast(axis0)], a.*.dims[@intCast(axis1)], a.*.dims[@intCast(axis2)], a.*.dims[@intCast(axis3)] }, a, 0);
-        result.*.strides[0] = a.*.strides[@intCast(axis0)];
-        result.*.strides[1] = a.*.strides[@intCast(axis1)];
-        result.*.strides[2] = a.*.strides[@intCast(axis2)];
-        result.*.strides[3] = a.*.strides[@intCast(axis3)];
+        // Vendor ggml treats each axis argument as the destination axis for
+        // the corresponding source dimension: source axis 0 is moved to
+        // `axis0`, source axis 1 to `axis1`, and so on. Assigning into the
+        // destination arrays matters for non-self-inverse permutations.
+        var dims: [GGML_MAX_DIMS]i64 = undefined;
+        var strides: [GGML_MAX_DIMS]usize = undefined;
+        dims[@intCast(axis0)] = a.*.dims[0];
+        dims[@intCast(axis1)] = a.*.dims[1];
+        dims[@intCast(axis2)] = a.*.dims[2];
+        dims[@intCast(axis3)] = a.*.dims[3];
+        strides[@intCast(axis0)] = a.*.strides[0];
+        strides[@intCast(axis1)] = a.*.strides[1];
+        strides[@intCast(axis2)] = a.*.strides[2];
+        strides[@intCast(axis3)] = a.*.strides[3];
+        const result = try ctx.new_view_tensor_impl(a.*.type_, dims, a, 0);
+        result.*.strides = strides;
         result.*.op = ggml_op.PERMUTE;
         result.*.src[0] = a;
         const params = [_]i32{ axis0, axis1, axis2, axis3 };
@@ -652,7 +648,6 @@ pub const ggml_context_struct = struct {
 
     pub fn reshape_3d(self: *ggml_context, a: *ggml_tensor, ne0: i64, ne1: i64, ne2: i64) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_reshape_3d
         // Reshapes tensor 'a' to 3D with new dimensions, assuming 'a' is contiguous.
         std.debug.assert(a.is_contiguous());
         std.debug.assert(a.nelements() == ne0 * ne1 * ne2);
@@ -664,7 +659,6 @@ pub const ggml_context_struct = struct {
 
     pub fn reshape_4d(self: *ggml_context, a: *ggml_tensor, ne0: i64, ne1: i64, ne2: i64, ne3: i64) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_reshape_4d
         std.debug.assert(a.is_contiguous());
         std.debug.assert(a.nelements() == ne0 * ne1 * ne2 * ne3);
         const result = try ctx.new_view_tensor_impl(a.*.type_, [_]i64{ ne0, ne1, ne2, ne3 }, a, 0);
@@ -675,7 +669,6 @@ pub const ggml_context_struct = struct {
 
     pub fn reshape_2d(self: *ggml_context, a: *ggml_tensor, ne0: i64, ne1: i64) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_reshape_2d
         // Reshapes tensor 'a' to 2D with new dimensions, assuming 'a' is contiguous.
         std.debug.assert(a.is_contiguous());
         std.debug.assert(a.nelements() == ne0 * ne1);
@@ -687,7 +680,6 @@ pub const ggml_context_struct = struct {
 
     pub fn cont(self: *ggml_context, a: *ggml_tensor) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_cont
         // Ensures tensor 'a' is contiguous.
         const result = try ctx.new_tensor_4d(a.*.type_, a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.CONT;
@@ -697,7 +689,6 @@ pub const ggml_context_struct = struct {
 
     pub fn cont_1d(self: *ggml_context, a: *ggml_tensor, ne0: i64) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_cont_1d
         std.debug.assert(a.nelements() == ne0);
         const result = try ctx.new_tensor_4d(a.*.type_, ne0, 1, 1, 1);
         result.*.op = ggml_op.CONT;
@@ -707,7 +698,6 @@ pub const ggml_context_struct = struct {
 
     pub fn cont_2d(self: *ggml_context, a: *ggml_tensor, ne0: i64, ne1: i64) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_cont_2d
         // Makes tensor 'a' contiguous with new 2D shape.
         std.debug.assert(a.nelements() == ne0 * ne1);
         const result = try ctx.new_tensor_4d(a.*.type_, ne0, ne1, 1, 1);
@@ -718,7 +708,6 @@ pub const ggml_context_struct = struct {
 
     pub fn cont_3d(self: *ggml_context, a: *ggml_tensor, ne0: i64, ne1: i64, ne2: i64) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_cont_3d
         std.debug.assert(a.nelements() == ne0 * ne1 * ne2);
         const result = try ctx.new_tensor_4d(a.*.type_, ne0, ne1, ne2, 1);
         result.*.op = ggml_op.CONT;
@@ -728,7 +717,6 @@ pub const ggml_context_struct = struct {
 
     pub fn cont_4d(self: *ggml_context, a: *ggml_tensor, ne0: i64, ne1: i64, ne2: i64, ne3: i64) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_cont_4d
         std.debug.assert(a.nelements() == ne0 * ne1 * ne2 * ne3);
         const result = try ctx.new_tensor_4d(a.*.type_, ne0, ne1, ne2, ne3);
         result.*.op = ggml_op.CONT;
@@ -738,7 +726,6 @@ pub const ggml_context_struct = struct {
 
     pub fn repeat(self: *ggml_context, a: *ggml_tensor, b: *ggml_tensor) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_repeat
         std.debug.assert(a.can_repeat(b));
         const result = try ctx.new_tensor_4d(a.*.type_, b.*.dims[0], b.*.dims[1], b.*.dims[2], b.*.dims[3]);
         result.*.op = ggml_op.REPEAT;
@@ -748,7 +735,6 @@ pub const ggml_context_struct = struct {
 
     pub fn diag(self: *ggml_context, a: *ggml_tensor) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_diag
         std.debug.assert(a.*.dims[1] == 1);
         const result = try ctx.new_tensor_4d(a.*.type_, a.*.dims[0], a.*.dims[0], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.DIAG;
@@ -758,13 +744,12 @@ pub const ggml_context_struct = struct {
 
     pub fn tri(self: *ggml_context, a: *ggml_tensor, tri_type: ggml_tri_type) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_tri
         std.debug.assert(a.*.type_ == ggml_type.F32);
         std.debug.assert(a.is_contiguous());
         std.debug.assert(a.*.dims[0] == a.*.dims[1]);
 
         const result = try ctx.dup_tensor(a);
-        set_op_params_i32(&result.*.op_params, 0, @intFromEnum(tri_type));
+        set_op_params_i32(&result.*.op_params, 0, @backingInt(tri_type));
         result.*.op = ggml_op.TRI;
         result.*.src[0] = a;
         return result;
@@ -772,7 +757,6 @@ pub const ggml_context_struct = struct {
 
     pub fn pad(self: *ggml_context, a: *ggml_tensor, p0: i32, p1: i32, p2: i32, p3: i32) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_pad (via ggml_pad_ext)
         const ne0 = a.*.dims[0] + @as(i64, @intCast(p0));
         const ne1 = a.*.dims[1] + @as(i64, @intCast(p1));
         const ne2 = a.*.dims[2] + @as(i64, @intCast(p2));
@@ -798,13 +782,12 @@ pub const ggml_context_struct = struct {
         const result = try self.new_tensor_4d(a.*.type_, a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.UNARY;
         result.*.src[0] = a;
-        result.*.op_params[0] = @intFromEnum(ggml_unary_op.EXP);
+        result.*.op_params[0] = @backingInt(ggml_unary_op.EXP);
         return result;
     }
 
     pub fn cumsum(self: *ggml_context, a: *ggml_tensor) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_cumsum
         std.debug.assert(a.*.type_ == ggml_type.F32);
         const result = try ctx.dup_tensor(a);
         result.*.op = ggml_op.CUMSUM;
@@ -814,7 +797,6 @@ pub const ggml_context_struct = struct {
 
     pub fn l2_norm(self: *ggml_context, a: *ggml_tensor, eps: f32) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_l2_norm
         const result = try ctx.dup_tensor(a);
         set_op_params_f32(&result.*.op_params, 0, eps);
         result.*.op = ggml_op.L2_NORM;
@@ -824,7 +806,6 @@ pub const ggml_context_struct = struct {
 
     pub fn solve_tri(self: *ggml_context, a: *ggml_tensor, b: *ggml_tensor, left: bool, lower: bool, uni: bool) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_solve_tri
         // Vendor currently asserts: lower && left && !uni
         std.debug.assert(a.*.type_ == ggml_type.F32 and b.*.type_ == ggml_type.F32);
         std.debug.assert(a.*.dims[0] == a.*.dims[1]);
@@ -841,7 +822,6 @@ pub const ggml_context_struct = struct {
         return result;
     }
 
-    // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_repeat_4d
     pub fn repeat_4d(self: *ggml_context, a: *ggml_tensor, ne0: i64, ne1: i64, ne2: i64, ne3: i64) Error!*ggml_tensor {
         const ctx = self;
         const can_repeat = a.isEmpty() or ((@mod(ne0, a.*.dims[0]) == 0) and (@mod(ne1, a.*.dims[1]) == 0) and (@mod(ne2, a.*.dims[2]) == 0) and (@mod(ne3, a.*.dims[3]) == 0));
@@ -853,7 +833,6 @@ pub const ggml_context_struct = struct {
         return result;
     }
 
-    // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_concat
     pub fn concat(self: *ggml_context, a: *ggml_tensor, b: *ggml_tensor, dim: i32) Error!*ggml_tensor {
         const ctx = self;
         std.debug.assert(dim >= 0 and dim < 4);
@@ -877,7 +856,6 @@ pub const ggml_context_struct = struct {
 
     pub fn soft_max_ext(self: *ggml_context, a: *ggml_tensor, mask: ?*ggml_tensor, scale_value: f32, max_bias: f32) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_soft_max_ext
         // Softmax with optional mask, scale, and max_bias.
         //
         // Notes:
@@ -907,7 +885,6 @@ pub const ggml_context_struct = struct {
         return result;
     }
 
-    /// Ported from vendor/llama.cpp/ggml/src/ggml.c: `ggml_diag_mask_inf`
     ///
     /// Applies a causal mask by setting elements above the diagonal to -inf.
     /// The mask offset `n_past` is stored in `op_params[0]`.
@@ -924,7 +901,6 @@ pub const ggml_context_struct = struct {
 
     pub fn get_rows_back(self: *ggml_context, a: *ggml_tensor, b: *ggml_tensor, c: *ggml_tensor) *ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_get_rows_back
         // Backward operation for get_rows.
         std.debug.assert(a.is_matrix() and b.is_vector() and b.*.type_ == ggml_type.I32);
         std.debug.assert(c.is_matrix() and a.*.dims[0] == c.*.dims[0]);
@@ -937,7 +913,6 @@ pub const ggml_context_struct = struct {
 
     pub fn view_1d(self: *ggml_context, a: *ggml_tensor, ne0: i64, offset: usize) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_view_1d
         const result = try ctx.new_view_tensor_impl(a.*.type_, [_]i64{ ne0, 1, 1, 1 }, a, offset);
 
         // For a 1D view, define the higher-dimension strides conservatively.
@@ -955,7 +930,6 @@ pub const ggml_context_struct = struct {
 
     pub fn view_2d(self: *ggml_context, a: *ggml_tensor, ne0: i64, ne1: i64, nb1: usize, offset: usize) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_view_2d
         // Creates a 2D view of tensor 'a'.
         const result = try ctx.new_view_tensor_impl(a.*.type_, [_]i64{ ne0, ne1, 1, 1 }, a, offset);
         result.*.strides[1] = nb1;
@@ -970,7 +944,6 @@ pub const ggml_context_struct = struct {
 
     pub fn view_3d(self: *ggml_context, a: *ggml_tensor, ne0: i64, ne1: i64, ne2: i64, nb1: usize, nb2: usize, offset: usize) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_view_3d
         // Creates a 3D view of tensor 'a'.
         const result = try ctx.new_view_tensor_impl(a.*.type_, [_]i64{ ne0, ne1, ne2, 1 }, a, offset);
         result.*.strides[1] = nb1;
@@ -985,7 +958,6 @@ pub const ggml_context_struct = struct {
 
     pub fn group_norm(self: *ggml_context, a: *ggml_tensor, groups: i32, eps: f32) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_group_norm
         // Group normalization.
         // `groups` (i32) and `eps` (f32) are packed into `op_params` for
         // backend kernels to read at execution time.
@@ -1020,7 +992,7 @@ pub const ggml_context_struct = struct {
         const result = try self.new_tensor_4d(a.*.type_, a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.UNARY;
         result.*.src[0] = a;
-        result.*.op_params[0] = @intFromEnum(ggml_unary_op.SQR);
+        result.*.op_params[0] = @backingInt(ggml_unary_op.SQR);
         return result;
     }
 
@@ -1028,7 +1000,7 @@ pub const ggml_context_struct = struct {
         const result = try self.new_tensor_4d(a.*.type_, a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.UNARY;
         result.*.src[0] = a;
-        result.*.op_params[0] = @intFromEnum(ggml_unary_op.SQRT);
+        result.*.op_params[0] = @backingInt(ggml_unary_op.SQRT);
         return result;
     }
 
@@ -1036,7 +1008,7 @@ pub const ggml_context_struct = struct {
         const result = try self.new_tensor_4d(a.*.type_, a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.UNARY;
         result.*.src[0] = a;
-        result.*.op_params[0] = @intFromEnum(ggml_unary_op.ABS);
+        result.*.op_params[0] = @backingInt(ggml_unary_op.ABS);
         return result;
     }
 
@@ -1044,7 +1016,7 @@ pub const ggml_context_struct = struct {
         const result = try self.new_tensor_4d(a.*.type_, a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.UNARY;
         result.*.src[0] = a;
-        result.*.op_params[0] = @intFromEnum(ggml_unary_op.NEG);
+        result.*.op_params[0] = @backingInt(ggml_unary_op.NEG);
         return result;
     }
 
@@ -1052,7 +1024,7 @@ pub const ggml_context_struct = struct {
         const result = try self.new_tensor_4d(a.*.type_, a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.UNARY;
         result.*.src[0] = a;
-        result.*.op_params[0] = @intFromEnum(ggml_unary_op.LOG);
+        result.*.op_params[0] = @backingInt(ggml_unary_op.LOG);
         return result;
     }
 
@@ -1060,7 +1032,7 @@ pub const ggml_context_struct = struct {
         const result = try self.new_tensor_4d(a.*.type_, a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.UNARY;
         result.*.src[0] = a;
-        result.*.op_params[0] = @intFromEnum(ggml_unary_op.GELU);
+        result.*.op_params[0] = @backingInt(ggml_unary_op.GELU);
         return result;
     }
 
@@ -1068,7 +1040,7 @@ pub const ggml_context_struct = struct {
         const result = try self.new_tensor_4d(a.*.type_, a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.UNARY;
         result.*.src[0] = a;
-        result.*.op_params[0] = @intFromEnum(ggml_unary_op.TANH);
+        result.*.op_params[0] = @backingInt(ggml_unary_op.TANH);
         return result;
     }
 
@@ -1076,7 +1048,7 @@ pub const ggml_context_struct = struct {
         const result = try self.new_tensor_4d(a.*.type_, a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.UNARY;
         result.*.src[0] = a;
-        result.*.op_params[0] = @intFromEnum(ggml_unary_op.RELU);
+        result.*.op_params[0] = @backingInt(ggml_unary_op.RELU);
         return result;
     }
 
@@ -1084,7 +1056,7 @@ pub const ggml_context_struct = struct {
         const result = try self.new_tensor_4d(a.*.type_, a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.UNARY;
         result.*.src[0] = a;
-        result.*.op_params[0] = @intFromEnum(ggml_unary_op.SILU);
+        result.*.op_params[0] = @backingInt(ggml_unary_op.SILU);
         return result;
     }
 
@@ -1092,7 +1064,7 @@ pub const ggml_context_struct = struct {
         const result = try self.new_tensor_4d(a.*.type_, a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.UNARY;
         result.*.src[0] = a;
-        result.*.op_params[0] = @intFromEnum(ggml_unary_op.SIGMOID);
+        result.*.op_params[0] = @backingInt(ggml_unary_op.SIGMOID);
         return result;
     }
 
@@ -1119,7 +1091,7 @@ pub const ggml_context_struct = struct {
         const result = try self.new_tensor_4d(a.*.type_, a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.UNARY;
         result.*.src[0] = a;
-        result.*.op_params[0] = @intFromEnum(ggml_unary_op.COS);
+        result.*.op_params[0] = @backingInt(ggml_unary_op.COS);
         return result;
     }
 
@@ -1127,13 +1099,12 @@ pub const ggml_context_struct = struct {
         const result = try self.new_tensor_4d(a.*.type_, a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.UNARY;
         result.*.src[0] = a;
-        result.*.op_params[0] = @intFromEnum(ggml_unary_op.SIN);
+        result.*.op_params[0] = @backingInt(ggml_unary_op.SIN);
         return result;
     }
 
     pub fn ssm_conv(self: *ggml_context, sx: *ggml_tensor, c: *ggml_tensor) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: `ggml_ssm_conv`
         std.debug.assert(sx.*.type_ == ggml_type.F32);
         std.debug.assert(c.*.type_ == ggml_type.F32);
         std.debug.assert(sx.*.dims[3] == 1);
@@ -1157,7 +1128,6 @@ pub const ggml_context_struct = struct {
 
     pub fn sum(self: *ggml_context, a: *ggml_tensor) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_sum
         const result = try ctx.new_tensor_1d(a.*.type_, 1);
         result.*.op = ggml_op.SUM;
         result.*.src[0] = a;
@@ -1166,7 +1136,6 @@ pub const ggml_context_struct = struct {
 
     pub fn sum_rows(self: *ggml_context, a: *ggml_tensor) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_sum_rows
         const result = try ctx.new_tensor_4d(a.*.type_, 1, a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.SUM_ROWS;
         result.*.src[0] = a;
@@ -1175,7 +1144,6 @@ pub const ggml_context_struct = struct {
 
     pub fn mean(self: *ggml_context, a: *ggml_tensor) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_mean
         const result = try ctx.new_tensor_4d(ggml_type.F32, 1, a.*.dims[1], a.*.dims[2], a.*.dims[3]);
         result.*.op = ggml_op.MEAN;
         result.*.src[0] = a;
@@ -1193,7 +1161,7 @@ pub const ggml_context_struct = struct {
         std.debug.assert((rope_type & 1) == 0);
         std.debug.assert(b.is_vector());
         std.debug.assert(b.*.type_ == ggml_type.I32);
-        const mrope_used = (rope_type & @intFromEnum(ggml_rope_type.MROPE)) != 0;
+        const mrope_used = (rope_type & @backingInt(ggml_rope_type.MROPE)) != 0;
         if (mrope_used) {
             std.debug.assert(a.*.dims[2] * 4 == b.*.dims[0]);
         } else {
@@ -1228,7 +1196,6 @@ pub const ggml_context_struct = struct {
 
     pub fn clamp(self: *ggml_context, a: *ggml_tensor, min: f32, max: f32) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_clamp
         // Graph-only: output is a view with clamp params in op_params.
         const result = try ctx.new_view_tensor_impl(a.*.type_, [_]i64{ a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3] }, a, 0);
         result.*.strides[0] = a.*.strides[0];
@@ -1248,9 +1215,8 @@ pub const ggml_context_struct = struct {
 
     pub fn argsort(self: *ggml_context, a: *ggml_tensor, order: ggml_sort_order) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_argsort
         const result = try ctx.new_tensor_4d(ggml_type.I32, a.*.dims[0], a.*.dims[1], a.*.dims[2], a.*.dims[3]);
-        result.*.op_params[0] = @intFromEnum(order);
+        result.*.op_params[0] = @backingInt(order);
         result.*.op = ggml_op.ARGSORT;
         result.*.src[0] = a;
         return result;
@@ -1258,7 +1224,6 @@ pub const ggml_context_struct = struct {
 
     pub fn argsort_top_k(self: *ggml_context, a: *ggml_tensor, k: i32) Error!*ggml_tensor {
         const ctx = self;
-        // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_argsort_top_k
         std.debug.assert(a.*.dims[0] >= k);
         var result = try ctx.argsort(a, .DESC);
         result = try ctx.view_4d(
@@ -1288,7 +1253,6 @@ pub const ggml_context_struct = struct {
         return ctx.mul_mat_id(w.?, cur, ids.?);
     }
 
-    // Ported from vendor/llama.cpp/ggml/src/ggml.c: ggml_fill / ggml_fill_inplace
     pub fn fill(self: *ggml_context, a: *ggml_tensor, value: f32, inplace: bool) Error!*ggml_tensor {
         const ctx = self;
         std.debug.assert(a.*.type_ == ggml_type.F32);
@@ -1314,7 +1278,6 @@ fn set_op_params_f32(dst: *[types.GGML_MAX_OP_PARAMS / @sizeOf(i32)]i32, idx: us
     dst[idx] = @bitCast(v);
 }
 
-// Ported from vendor/llama.cpp/ggml/include/ggml.h: ggml_init
 // Initializes a new GGML context with the given parameters.
 pub fn ggml_init(allocator: std.mem.Allocator, params: ggml_init_params) !*ggml_context {
     // Allocate the context struct from the provided allocator and
@@ -1336,7 +1299,6 @@ pub fn ggml_reserve_objects_capacity(ctx: *ggml_context, capacity: usize) !void 
     try ctx.*.objects.ensureTotalCapacity(ctx.*.allocator, capacity);
 }
 
-// Ported from vendor/llama.cpp/ggml/include/ggml.h: ggml_free
 // Deinitializes and frees the GGML context and its owned objects.
 pub fn ggml_free(ctx: *ggml_context) void {
     const alloc = ctx.*.allocator;
@@ -1424,6 +1386,18 @@ pub fn ggml_permute(ctx: *ggml_context, a: *ggml_tensor, axis0: i32, axis1: i32,
     return ctx.permute(a, axis0, axis1, axis2, axis3) catch unreachable;
 }
 
+test "permute uses vendor source-to-destination axis mapping" {
+    const allocator = std.testing.allocator;
+    const ctx = try ggml_init(allocator, .{ .mem_size = 0, .no_alloc = false, .pool_allocator = null });
+    defer ggml_free(ctx);
+
+    const base = ggml_new_tensor_4d(ctx, ggml_type.F32, 2, 3, 5, 7);
+    const perm = ggml_permute(ctx, base, 2, 0, 1, 3);
+
+    try std.testing.expectEqual([4]i64{ 3, 5, 2, 7 }, perm.*.dims);
+    try std.testing.expectEqual([4]usize{ 8, 24, 4, 120 }, perm.*.strides);
+}
+
 // Tests to validate permute+cont behavior and p021 detection.
 test "permute+cont_4d yields permuted-0213 layout" {
     const allocator = std.testing.allocator;
@@ -1442,7 +1416,7 @@ test "permute+cont_4d yields permuted-0213 layout" {
     // Print debug info to help reproduce in CI logs when failing.
     std.debug.print("permute+cont: base.dims=({}, {}, {}, {}) base.nb=({}, {}, {}, {})\n", .{ base.*.dims[0], base.*.dims[1], base.*.dims[2], base.*.dims[3], base.*.strides[0], base.*.strides[1], base.*.strides[2], base.*.strides[3] });
     std.debug.print("permute+cont: perm.dims=({}, {}, {}, {}) perm.nb=({}, {}, {}, {})\n", .{ perm.*.dims[0], perm.*.dims[1], perm.*.dims[2], perm.*.dims[3], perm.*.strides[0], perm.*.strides[1], perm.*.strides[2], perm.*.strides[3] });
-    std.debug.print("permute+cont: cont.dims=({}, {}, {}, {}) cont.nb=({}, {}, {}, {}) cont.op={} cont.src0.op={}\n", .{ cont.*.dims[0], cont.*.dims[1], cont.*.dims[2], cont.*.dims[3], nb0, nb1, nb2, nb3, @intFromEnum(cont.*.op), if (cont.*.src[0]) |s| @intFromEnum(s.*.op) else -1 });
+    std.debug.print("permute+cont: cont.dims=({}, {}, {}, {}) cont.nb=({}, {}, {}, {}) cont.op={} cont.src0.op={}\n", .{ cont.*.dims[0], cont.*.dims[1], cont.*.dims[2], cont.*.dims[3], nb0, nb1, nb2, nb3, @backingInt(cont.*.op), if (cont.*.src[0]) |s| @backingInt(s.*.op) else -1 });
 
     // Evaluate p021-style predicate; if `cont` wraps a `permute` view, use the
     // permuted strides as op_impl does for detection.

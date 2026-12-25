@@ -4754,14 +4754,7 @@ test "e2e: mul_mat_vec q4_kxf32 produces correct output" {
         host_x[k] = @as(f32, @floatFromInt(k)) * 0.001;
     }
 
-    // Ported from vendor/llama.cpp/ggml/src/ggml-common.h: `block_q4_K`
-    // (we only need the layout for test-data construction).
-    const BlockQ4K = extern struct {
-        d: f16,
-        dmin: f16,
-        scales: [12]u8,
-        qs: [128]u8,
-    };
+    const BlockQ4K = ggml.BlockQ4_K;
 
     // Fill each row with a single q4_k super-block:
     // - d=1.0, dmin=0.0
@@ -5279,12 +5272,7 @@ test "e2e: mul_mat_vec q4_0xf32 produces correct output" {
         host_x[k] = @as(f32, @floatFromInt(k)) * 0.001;
     }
 
-    // Ported from vendor/llama.cpp/ggml/src/ggml-common.h: `block_q4_0`
-    // Dequant reference: vendor/llama.cpp/ggml/src/ggml-quants.c: `dequantize_row_q4_0`
-    const BlockQ40 = extern struct {
-        d: f16,
-        qs: [16]u8,
-    };
+    const BlockQ40 = ggml.BlockQ4_0;
 
     // Fill each row as contiguous q4_0 blocks:
     // - d=1.0
@@ -5387,13 +5375,7 @@ test "e2e: mul_mat_vec q6_kxf32 produces correct output" {
         host_x[k] = @as(f32, @floatFromInt(k)) * 0.001;
     }
 
-    // Ported from vendor/llama.cpp/ggml/src/ggml-common.h: `block_q6_K`
-    const BlockQ6K = extern struct {
-        ql: [128]u8,
-        qh: [64]u8,
-        scales: [16]i8,
-        d: f16,
-    };
+    const BlockQ6K = ggml.BlockQ6_K;
 
     // Build a single q6_k super-block per row with:
     // - d = 1.0
@@ -5499,12 +5481,7 @@ test "e2e: mul_mat_vec q6_kxf32 repeated uploads stay correct" {
     const host_x = try allocator.alloc(f32, K);
     defer allocator.free(host_x);
 
-    const BlockQ6K = extern struct {
-        ql: [128]u8,
-        qh: [64]u8,
-        scales: [16]i8,
-        d: f16,
-    };
+    const BlockQ6K = ggml.BlockQ6_K;
 
     for (0..M) |m| {
         const row = host_w[m * row_bytes ..][0..row_bytes];
@@ -5625,13 +5602,7 @@ test "e2e: mul_mat_mat q6_kxf32 produces correct output" {
         }
     }
 
-    // Ported from vendor/llama.cpp/ggml/src/ggml-common.h: `block_q6_K`
-    const BlockQ6K = extern struct {
-        ql: [128]u8,
-        qh: [64]u8,
-        scales: [16]i8,
-        d: f16,
-    };
+    const BlockQ6K = ggml.BlockQ6_K;
 
     for (0..M) |m| {
         const row = host_w[m * row_bytes ..][0..row_bytes];

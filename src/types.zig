@@ -11,14 +11,14 @@ pub const GGML_DEFAULT_N_THREADS = 4;
 pub const GGML_DEFAULT_GRAPH_SIZE = 2048;
 pub const GGML_MROPE_SECTIONS = 4;
 
-// Ported from vendor/llama.cpp/ggml/include/ggml.h: `GGML_MEM_ALIGN`
 // Note: upstream uses a fixed alignment constant; in Zig we tie this to the
 // target ABI stack alignment, which matches how the rest of this repo sizes
 // allocations.
 pub const GGML_MEM_ALIGN = std.Target.stackAlignment(&builtin.target);
 
 // Quantization block constants.
-// Ported from vendor/llama.cpp/ggml/src/ggml-common.h: `QK_*` defines.
+pub const QK1_0: i64 = 128;
+pub const QK2_0: i64 = 64;
 pub const QK4_0: i64 = 32;
 pub const QK4_1: i64 = 32;
 pub const QK5_0: i64 = 32;
@@ -26,12 +26,13 @@ pub const QK5_1: i64 = 32;
 pub const QK8_0: i64 = 32;
 pub const QK8_1: i64 = 32;
 pub const QK_MXFP4: i64 = 32;
+pub const QK_NVFP4: i64 = 64;
+pub const QK_NVFP4_SUB: i64 = 16;
+pub const QK_PTQ1_0: i64 = 128;
 pub const QK4_NL: i64 = 32;
 pub const QK_K: i64 = 256;
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-common.h: `K_SCALE_SIZE`.
 pub const K_SCALE_SIZE: i64 = 12;
-// Ported from vendor/llama.cpp/ggml/src/ggml-common.h: `IQ3S_N_SCALE`.
 pub const IQ3S_N_SCALE: i64 = QK_K / 64;
 
 fn qk(comptime value: i64) usize {
@@ -57,79 +58,100 @@ fn expectFieldOffset(comptime T: type, comptime field_name: []const u8, comptime
 }
 
 // Vendor block layouts used for compile-time ABI validation of quantized ggml type sizes.
-const BlockQ4_0 = extern struct {
+pub const BlockQ1_0 = extern struct {
+    d: f16,
+    qs: [qk(QK1_0) / 8]u8,
+};
+
+pub const BlockQ2_0 = extern struct {
+    d: f16,
+    qs: [qk(QK2_0) / 4]u8,
+};
+
+pub const BlockQ4_0 = extern struct {
     d: f16,
     qs: [qk(QK4_0) / 2]u8,
 };
 
-const BlockQ4_1 = extern struct {
+pub const BlockQ4_1 = extern struct {
     d: f16,
     m: f16,
     qs: [qk(QK4_1) / 2]u8,
 };
 
-const BlockMXFP4 = extern struct {
+pub const BlockMXFP4 = extern struct {
     e: u8,
     qs: [qk(QK_MXFP4) / 2]u8,
 };
 
-const BlockQ5_0 = extern struct {
+pub const BlockNVFP4 = extern struct {
+    d: [qk(QK_NVFP4) / qk(QK_NVFP4_SUB)]u8,
+    qs: [qk(QK_NVFP4) / 2]u8,
+};
+
+pub const BlockQ5_0 = extern struct {
     d: f16,
     qh: [4]u8,
     qs: [qk(QK5_0) / 2]u8,
 };
 
-const BlockQ5_1 = extern struct {
+pub const BlockQ5_1 = extern struct {
     d: f16,
     m: f16,
     qh: [4]u8,
     qs: [qk(QK5_1) / 2]u8,
 };
 
-const BlockQ8_0 = extern struct {
+pub const BlockQ8_0 = extern struct {
     d: f16,
     qs: [qk(QK8_0)]i8,
 };
 
-const BlockQ8_1 = extern struct {
+pub const BlockQ8_1 = extern struct {
     d: f16,
     s: f16,
     qs: [qk(QK8_1)]i8,
 };
 
-const BlockTQ1_0 = extern struct {
+pub const BlockTQ1_0 = extern struct {
     qs: [(qk(QK_K) - (4 * (qk(QK_K) / 64))) / 5]u8,
     qh: [qk(QK_K) / 64]u8,
     d: f16,
 };
 
-const BlockTQ2_0 = extern struct {
+pub const BlockTQ2_0 = extern struct {
     qs: [qk(QK_K) / 4]u8,
     d: f16,
 };
 
-const BlockQ2_K = extern struct {
+pub const BlockPTQ1_0 = extern struct {
+    qs: [(qk(QK_PTQ1_0) - (4 * (qk(QK_PTQ1_0) / 64))) / 5]u8,
+    qh: [qk(QK_PTQ1_0) / 64]u8,
+    d: f16,
+};
+
+pub const BlockQ2_K = extern struct {
     scales: [qk(QK_K) / 16]u8,
     qs: [qk(QK_K) / 4]u8,
     d: f16,
     dmin: f16,
 };
 
-const BlockQ3_K = extern struct {
+pub const BlockQ3_K = extern struct {
     hmask: [qk(QK_K) / 8]u8,
     qs: [qk(QK_K) / 4]u8,
     scales: [qk(K_SCALE_SIZE)]u8,
     d: f16,
 };
 
-const BlockQ4_K = extern struct {
+pub const BlockQ4_K = extern struct {
     d: f16,
     dmin: f16,
     scales: [qk(K_SCALE_SIZE)]u8,
     qs: [qk(QK_K) / 2]u8,
 };
 
-const BlockQ5_K = extern struct {
+pub const BlockQ5_K = extern struct {
     d: f16,
     dmin: f16,
     scales: [qk(K_SCALE_SIZE)]u8,
@@ -137,43 +159,43 @@ const BlockQ5_K = extern struct {
     qs: [qk(QK_K) / 2]u8,
 };
 
-const BlockQ6_K = extern struct {
+pub const BlockQ6_K = extern struct {
     ql: [qk(QK_K) / 2]u8,
     qh: [qk(QK_K) / 4]u8,
     scales: [qk(QK_K) / 16]i8,
     d: f16,
 };
 
-const BlockQ8_K = extern struct {
+pub const BlockQ8_K = extern struct {
     d: f32,
     qs: [qk(QK_K)]i8,
     bsums: [qk(QK_K) / 16]i16,
 };
 
-const BlockIQ2_XXS = extern struct {
+pub const BlockIQ2_XXS = extern struct {
     d: f16,
     qs: [qk(QK_K) / 8]u16,
 };
 
-const BlockIQ2_XS = extern struct {
+pub const BlockIQ2_XS = extern struct {
     d: f16,
     qs: [qk(QK_K) / 8]u16,
     scales: [qk(QK_K) / 32]u8,
 };
 
-const BlockIQ2_S = extern struct {
+pub const BlockIQ2_S = extern struct {
     d: f16,
     qs: [qk(QK_K) / 4]u8,
     qh: [qk(QK_K) / 32]u8,
     scales: [qk(QK_K) / 32]u8,
 };
 
-const BlockIQ3_XXS = extern struct {
+pub const BlockIQ3_XXS = extern struct {
     d: f16,
     qs: [(3 * qk(QK_K)) / 8]u8,
 };
 
-const BlockIQ3_S = extern struct {
+pub const BlockIQ3_S = extern struct {
     d: f16,
     qs: [qk(QK_K) / 4]u8,
     qh: [qk(QK_K) / 32]u8,
@@ -181,24 +203,24 @@ const BlockIQ3_S = extern struct {
     scales: [qk(IQ3S_N_SCALE)]u8,
 };
 
-const BlockIQ1_S = extern struct {
+pub const BlockIQ1_S = extern struct {
     d: f16,
     qs: [qk(QK_K) / 8]u8,
     qh: [qk(QK_K) / 32]u16,
 };
 
-const BlockIQ1_M = extern struct {
+pub const BlockIQ1_M = extern struct {
     qs: [qk(QK_K) / 8]u8,
     qh: [qk(QK_K) / 16]u8,
     scales: [qk(QK_K) / 32]u8,
 };
 
-const BlockIQ4_NL = extern struct {
+pub const BlockIQ4_NL = extern struct {
     d: f16,
     qs: [qk(QK4_NL) / 2]u8,
 };
 
-const BlockIQ4_XS = extern struct {
+pub const BlockIQ4_XS = extern struct {
     d: f16,
     scales_h: u16,
     scales_l: [qk(QK_K) / 64]u8,
@@ -206,6 +228,12 @@ const BlockIQ4_XS = extern struct {
 };
 
 comptime {
+    expectLayoutSize(BlockQ1_0, @sizeOf(f16) + (qk(QK1_0) / 8), "block_q1_0");
+    expectFieldOffset(BlockQ1_0, "qs", @sizeOf(f16), "block_q1_0.qs");
+
+    expectLayoutSize(BlockQ2_0, @sizeOf(f16) + (qk(QK2_0) / 4), "block_q2_0");
+    expectFieldOffset(BlockQ2_0, "qs", @sizeOf(f16), "block_q2_0.qs");
+
     expectLayoutSize(BlockQ4_0, @sizeOf(f16) + (qk(QK4_0) / 2), "block_q4_0");
     expectFieldOffset(BlockQ4_0, "qs", @sizeOf(f16), "block_q4_0.qs");
 
@@ -214,6 +242,9 @@ comptime {
 
     expectLayoutSize(BlockMXFP4, @sizeOf(u8) + (qk(QK_MXFP4) / 2), "block_mxfp4");
     expectFieldOffset(BlockMXFP4, "qs", @sizeOf(u8), "block_mxfp4.qs");
+
+    expectLayoutSize(BlockNVFP4, (qk(QK_NVFP4) / qk(QK_NVFP4_SUB)) + (qk(QK_NVFP4) / 2), "block_nvfp4");
+    expectFieldOffset(BlockNVFP4, "qs", qk(QK_NVFP4) / qk(QK_NVFP4_SUB), "block_nvfp4.qs");
 
     expectLayoutSize(BlockQ5_0, @sizeOf(f16) + @sizeOf(u32) + (qk(QK5_0) / 2), "block_q5_0");
     expectFieldOffset(BlockQ5_0, "qh", @sizeOf(f16), "block_q5_0.qh");
@@ -234,6 +265,9 @@ comptime {
 
     expectLayoutSize(BlockTQ2_0, @sizeOf(f16) + (qk(QK_K) / 4), "block_tq2_0");
     expectFieldOffset(BlockTQ2_0, "d", qk(QK_K) / 4, "block_tq2_0.d");
+
+    expectLayoutSize(BlockPTQ1_0, @sizeOf(f16) + (qk(QK_PTQ1_0) / 64) + ((qk(QK_PTQ1_0) - (4 * (qk(QK_PTQ1_0) / 64))) / 5), "block_ptq1_0");
+    expectFieldOffset(BlockPTQ1_0, "d", ((qk(QK_PTQ1_0) - (4 * (qk(QK_PTQ1_0) / 64))) / 5) + (qk(QK_PTQ1_0) / 64), "block_ptq1_0.d");
 
     expectLayoutSize(BlockQ2_K, (2 * @sizeOf(f16)) + (qk(QK_K) / 16) + (qk(QK_K) / 4), "block_q2_K");
     expectFieldOffset(BlockQ2_K, "d", (qk(QK_K) / 16) + (qk(QK_K) / 4), "block_q2_K.d");
@@ -287,8 +321,7 @@ comptime {
 }
 
 /// Number of tensor types in ggml_type enum
-/// Ported from vendor/llama.cpp/ggml/include/ggml.h: GGML_TYPE_COUNT
-pub const GGML_TYPE_COUNT = 40;
+pub const GGML_TYPE_COUNT = 144;
 
 pub const ggml_rope_type = enum(i32) {
     NORMAL = 0,
@@ -304,11 +337,6 @@ pub const ggml_prec = enum(i32) {
 };
 
 pub const ggml_type = enum(i32) {
-    // Ported from vendor/llama.cpp/ggml/src/ggml.c:
-    // - `ggml_blck_size`
-    // - `ggml_type_size`
-    // - `ggml_type_sizef`
-    //
     // Semantics:
     // - `type_size` is the byte-size of a *block* for quantized types.
     // - `blck_size` is the number of elements per stored block.
@@ -316,6 +344,8 @@ pub const ggml_type = enum(i32) {
     //   element byte-size.
     pub fn blck_size(t: ggml_type) i64 {
         return switch (t) {
+            .Q1_0 => QK1_0,
+            .Q2_0 => QK2_0,
             .Q4_0 => QK4_0,
             .Q4_1 => QK4_1,
             .Q5_0 => QK5_0,
@@ -323,8 +353,11 @@ pub const ggml_type = enum(i32) {
             .Q8_0 => QK8_0,
             .Q8_1 => QK8_1,
             .MXFP4 => QK_MXFP4,
+            .NVFP4 => QK_NVFP4,
             .Q2_K, .Q3_K, .Q4_K, .Q5_K, .Q6_K, .Q8_K => QK_K,
-            .IQ2_XXS, .IQ2_XS, .IQ3_XXS, .IQ1_S, .IQ4_NL, .IQ3_S, .IQ2_S, .IQ4_XS, .IQ1_M, .TQ1_0, .TQ2_0 => QK_K,
+            .IQ4_NL => QK4_NL,
+            .IQ2_XXS, .IQ2_XS, .IQ3_XXS, .IQ1_S, .IQ3_S, .IQ2_S, .IQ4_XS, .IQ1_M, .TQ1_0, .TQ2_0 => QK_K,
+            .PTQ1_0 => QK_PTQ1_0,
             else => 1,
         };
     }
@@ -337,10 +370,12 @@ pub const ggml_type = enum(i32) {
             .I64 => 8,
             .F16 => 2,
             .BF16 => 2,
+            .F8_E4M3 => 1,
             .F32 => 4,
             .F64 => 8,
 
-            // Ported from vendor/llama.cpp/ggml/src/ggml-common.h block structs.
+            .Q1_0 => @sizeOf(BlockQ1_0),
+            .Q2_0 => @sizeOf(BlockQ2_0),
             .Q4_0 => @sizeOf(BlockQ4_0),
             .Q4_1 => @sizeOf(BlockQ4_1),
             .Q5_0 => @sizeOf(BlockQ5_0),
@@ -348,6 +383,7 @@ pub const ggml_type = enum(i32) {
             .Q8_0 => @sizeOf(BlockQ8_0),
             .Q8_1 => @sizeOf(BlockQ8_1),
             .MXFP4 => @sizeOf(BlockMXFP4),
+            .NVFP4 => @sizeOf(BlockNVFP4),
 
             .Q2_K => @sizeOf(BlockQ2_K),
             .Q3_K => @sizeOf(BlockQ3_K),
@@ -368,6 +404,7 @@ pub const ggml_type = enum(i32) {
 
             .TQ1_0 => @sizeOf(BlockTQ1_0),
             .TQ2_0 => @sizeOf(BlockTQ2_0),
+            .PTQ1_0 => @sizeOf(BlockPTQ1_0),
 
             // Unknown/unsupported types (including removed enum values).
             else => 0,
@@ -423,7 +460,12 @@ pub const ggml_type = enum(i32) {
     TQ1_0 = 34,
     TQ2_0 = 35,
     MXFP4 = 39,
-    COUNT = 40,
+    NVFP4 = 40,
+    Q1_0 = 41,
+    Q2_0 = 42,
+    F8_E4M3 = 43,
+    PTQ1_0 = 143,
+    COUNT = 144,
 };
 
 pub const ggml_tensor_flag = enum(i32) {
@@ -432,7 +474,6 @@ pub const ggml_tensor_flag = enum(i32) {
     PARAM = 4,
 };
 
-// Ported from vendor/llama.cpp/ggml/include/ggml.h: `enum ggml_tri_type`
 pub const ggml_tri_type = enum(i32) {
     UPPER_DIAG = 0,
     UPPER = 1,
@@ -468,7 +509,6 @@ pub const ggml_op = enum(i32) {
     NONE = 0,
     DUP = 1,
     ADD = 2,
-    // Ported from vendor/llama.cpp/ggml/include/ggml.h: `enum ggml_op` (GGML_OP_ADD_ID)
     // Note: this repo's ggml op enum is a partial mapping; numeric values are internal.
     ADD_ID = 74,
     SUB = 3,
@@ -501,7 +541,6 @@ pub const ggml_op = enum(i32) {
     TRANSPOSE = 30,
     GET_ROWS = 31,
     GET_ROWS_BACK = 32,
-    // Ported from vendor/llama.cpp/ggml/include/ggml.h: `enum ggml_op` (GGML_OP_SET_ROWS)
     SET_ROWS = 76,
     DIAG = 33,
     DIAG_MASK_INF = 34,
@@ -510,7 +549,6 @@ pub const ggml_op = enum(i32) {
     SOFT_MAX_BACK = 37,
     ROPE = 38,
     ROPE_BACK = 39,
-    // Ported from vendor/llama.cpp/ggml/include/ggml.h: `enum ggml_op` (GGML_OP_CLAMP)
     // Used by MoE weight normalization.
     CLAMP = 75,
     CONV_TRANSPOSE_1D = 40,
@@ -546,7 +584,6 @@ pub const ggml_op = enum(i32) {
     CROSS_ENTROPY_LOSS = 70,
     CROSS_ENTROPY_LOSS_BACK = 71,
     OPT_STEP_ADAMW = 72,
-    // Ported from vendor/llama.cpp/ggml/include/ggml.h: `enum ggml_op` (GGML_OP_FILL)
     FILL = 77,
     COUNT = 78,
 
@@ -558,17 +595,16 @@ pub const ggml_op = enum(i32) {
     TRI = 82,
 };
 
-// Ported from vendor/llama.cpp/ggml/include/ggml.h: `enum ggml_sort_order`
 pub const ggml_sort_order = enum(i32) {
     ASC = 0,
     DESC = 1,
 };
 
 comptime {
-    if (@intFromEnum(ggml_type.COUNT) != GGML_TYPE_COUNT) {
+    if (@backingInt(ggml_type.COUNT) != GGML_TYPE_COUNT) {
         @compileError(std.fmt.comptimePrint(
             "ggml_type COUNT mismatch: expected {}, found {}",
-            .{ GGML_TYPE_COUNT, @intFromEnum(ggml_type.COUNT) },
+            .{ GGML_TYPE_COUNT, @backingInt(ggml_type.COUNT) },
         ));
     }
 }
@@ -579,6 +615,10 @@ test "types: ggml_type helpers report expected representative sizes" {
     try std.testing.expectEqual(@as(f64, 4.0), ggml_type.F32.type_sizef());
     try std.testing.expect(!ggml_type.F32.is_quantized());
     try std.testing.expectEqual(@as(usize, 64), ggml_type.F32.row_size(16));
+
+    try std.testing.expectEqual(QK4_NL, ggml_type.IQ4_NL.blck_size());
+    try std.testing.expectEqual(@sizeOf(BlockIQ4_NL), ggml_type.IQ4_NL.type_size());
+    try std.testing.expectEqual(@sizeOf(BlockIQ4_NL) * 4, ggml_type.IQ4_NL.row_size(QK4_NL * 4));
 
     try std.testing.expectEqual(QK4_0, ggml_type.Q4_0.blck_size());
     try std.testing.expectEqual(@sizeOf(BlockQ4_0), ggml_type.Q4_0.type_size());
@@ -591,15 +631,73 @@ test "types: ggml_type helpers report expected representative sizes" {
     try std.testing.expectEqual(@sizeOf(BlockQ6_K) * 2, ggml_type.Q6_K.row_size(QK_K * 2));
 }
 
+test "types: all ggml_type entries match vendor type_traits" {
+    // Ground truth from vendor/llama.cpp/ggml/src/ggml.c: `type_traits`
+    // and vendor/llama.cpp/ggml/src/ggml-common.h block struct definitions.
+    const Expected = struct {
+        t: ggml_type,
+        blck: i64,
+        size: usize,
+        quantized: bool,
+    };
+    const cases = [_]Expected{
+        .{ .t = .F32, .blck = 1, .size = 4, .quantized = false },
+        .{ .t = .F16, .blck = 1, .size = 2, .quantized = false },
+        .{ .t = .Q4_0, .blck = 32, .size = 18, .quantized = true },
+        .{ .t = .Q4_1, .blck = 32, .size = 20, .quantized = true },
+        .{ .t = .Q5_0, .blck = 32, .size = 22, .quantized = true },
+        .{ .t = .Q5_1, .blck = 32, .size = 24, .quantized = true },
+        .{ .t = .Q8_0, .blck = 32, .size = 34, .quantized = true },
+        .{ .t = .Q8_1, .blck = 32, .size = 36, .quantized = true },
+        .{ .t = .Q2_K, .blck = 256, .size = 84, .quantized = true },
+        .{ .t = .Q3_K, .blck = 256, .size = 110, .quantized = true },
+        .{ .t = .Q4_K, .blck = 256, .size = 144, .quantized = true },
+        .{ .t = .Q5_K, .blck = 256, .size = 176, .quantized = true },
+        .{ .t = .Q6_K, .blck = 256, .size = 210, .quantized = true },
+        .{ .t = .Q8_K, .blck = 256, .size = 292, .quantized = true },
+        .{ .t = .IQ2_XXS, .blck = 256, .size = 66, .quantized = true },
+        .{ .t = .IQ2_XS, .blck = 256, .size = 74, .quantized = true },
+        .{ .t = .IQ3_XXS, .blck = 256, .size = 98, .quantized = true },
+        .{ .t = .IQ1_S, .blck = 256, .size = 50, .quantized = true },
+        .{ .t = .IQ4_NL, .blck = 32, .size = 18, .quantized = true },
+        .{ .t = .IQ3_S, .blck = 256, .size = 110, .quantized = true },
+        .{ .t = .IQ2_S, .blck = 256, .size = 82, .quantized = true },
+        .{ .t = .IQ4_XS, .blck = 256, .size = 136, .quantized = true },
+        .{ .t = .I8, .blck = 1, .size = 1, .quantized = false },
+        .{ .t = .I16, .blck = 1, .size = 2, .quantized = false },
+        .{ .t = .I32, .blck = 1, .size = 4, .quantized = false },
+        .{ .t = .I64, .blck = 1, .size = 8, .quantized = false },
+        .{ .t = .F64, .blck = 1, .size = 8, .quantized = false },
+        .{ .t = .IQ1_M, .blck = 256, .size = 56, .quantized = true },
+        .{ .t = .BF16, .blck = 1, .size = 2, .quantized = false },
+        .{ .t = .TQ1_0, .blck = 256, .size = 54, .quantized = true },
+        .{ .t = .TQ2_0, .blck = 256, .size = 66, .quantized = true },
+        .{ .t = .MXFP4, .blck = 32, .size = 17, .quantized = true },
+        .{ .t = .NVFP4, .blck = 64, .size = 36, .quantized = true },
+        .{ .t = .Q1_0, .blck = 128, .size = 18, .quantized = true },
+        .{ .t = .Q2_0, .blck = 64, .size = 18, .quantized = true },
+        .{ .t = .F8_E4M3, .blck = 1, .size = 1, .quantized = false },
+        .{ .t = .PTQ1_0, .blck = 128, .size = 28, .quantized = true },
+    };
+
+    try std.testing.expectEqual(@typeInfo(ggml_type).@"enum".field_names.len - 1, cases.len);
+    inline for (cases) |c| {
+        try std.testing.expectEqual(c.blck, c.t.blck_size());
+        try std.testing.expectEqual(c.size, c.t.type_size());
+        try std.testing.expectEqual(c.quantized, c.t.is_quantized());
+        try std.testing.expectEqual(c.size, c.t.row_size(c.blck));
+    }
+}
+
 test "types: critical enum values remain stable" {
-    try std.testing.expectEqual(@as(i32, 1), @intFromEnum(ggml_tensor_flag.INPUT));
-    try std.testing.expectEqual(@as(i32, 2), @intFromEnum(ggml_tensor_flag.OUTPUT));
-    try std.testing.expectEqual(@as(i32, 4), @intFromEnum(ggml_tensor_flag.PARAM));
-    try std.testing.expectEqual(@as(i32, 10), @intFromEnum(ggml_unary_op.SILU));
-    try std.testing.expectEqual(@as(i32, 20), @intFromEnum(ggml_op.MUL_MAT));
-    try std.testing.expectEqual(@as(i32, 34), @intFromEnum(ggml_op.DIAG_MASK_INF));
-    try std.testing.expectEqual(@as(i32, 36), @intFromEnum(ggml_op.SOFT_MAX));
-    try std.testing.expectEqual(@as(i32, 76), @intFromEnum(ggml_op.SET_ROWS));
-    try std.testing.expectEqual(@as(i32, 77), @intFromEnum(ggml_op.FILL));
-    try std.testing.expectEqual(@as(i32, 78), @intFromEnum(ggml_op.COUNT));
+    try std.testing.expectEqual(@as(i32, 1), @backingInt(ggml_tensor_flag.INPUT));
+    try std.testing.expectEqual(@as(i32, 2), @backingInt(ggml_tensor_flag.OUTPUT));
+    try std.testing.expectEqual(@as(i32, 4), @backingInt(ggml_tensor_flag.PARAM));
+    try std.testing.expectEqual(@as(i32, 10), @backingInt(ggml_unary_op.SILU));
+    try std.testing.expectEqual(@as(i32, 20), @backingInt(ggml_op.MUL_MAT));
+    try std.testing.expectEqual(@as(i32, 34), @backingInt(ggml_op.DIAG_MASK_INF));
+    try std.testing.expectEqual(@as(i32, 36), @backingInt(ggml_op.SOFT_MAX));
+    try std.testing.expectEqual(@as(i32, 76), @backingInt(ggml_op.SET_ROWS));
+    try std.testing.expectEqual(@as(i32, 77), @backingInt(ggml_op.FILL));
+    try std.testing.expectEqual(@as(i32, 78), @backingInt(ggml_op.COUNT));
 }
