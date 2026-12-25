@@ -1,7 +1,6 @@
 // Binary Operation Implementations
 //
 // Element-wise binary operations: add, sub, mul, div
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 
 const std = @import("std");
 const h = @import("helpers.zig");
@@ -18,7 +17,6 @@ const OpError = h.OpError;
 // ============================================================================
 
 /// Dispatch add operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_add` (line 9366)
 pub fn dispatchAdd(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -54,12 +52,12 @@ pub fn dispatchAdd(
         const vkd = trace_dev.vkd orelse return;
         const compute_ctx = ctx.compute_ctx orelse return;
 
-        context_mod.ctx_end(compute_ctx, vkd) catch {};
+        context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("add.check.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx);
-        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch {};
-        vkd.deviceWaitIdle(trace_dev.device) catch {};
-        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch {};
-        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch {};
+        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("add.check.submit", err);
+        context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("add.check.deviceWaitIdle", err);
+        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("add.check.ctx_begin", err);
+        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("add.check.sync_buffers", err);
 
         if (buffer_context.getGlobalContext()) |buf_ctx| {
             const buf_s0 = buf_ctx.getTensorBuffer(s0) orelse return;
@@ -75,9 +73,9 @@ pub fn dispatchAdd(
             var host_y: [4]f32 = undefined;
             var host_d: [4]f32 = undefined;
 
-            buffer.bufferRead(buf_s0, base_s0, @ptrCast(&host_x), 16) catch return;
-            buffer.bufferRead(buf_s1, base_s1, @ptrCast(&host_y), 16) catch return;
-            buffer.bufferRead(buf_d, base_d, @ptrCast(&host_d), 16) catch return;
+            buffer.bufferRead(buf_s0, base_s0, @ptrCast(&host_x), 16) catch |err| return h.logAndMapSyncError("add.check.read_src0", err);
+            buffer.bufferRead(buf_s1, base_s1, @ptrCast(&host_y), 16) catch |err| return h.logAndMapSyncError("add.check.read_src1", err);
+            buffer.bufferRead(buf_d, base_d, @ptrCast(&host_d), 16) catch |err| return h.logAndMapSyncError("add.check.read_dst", err);
 
             // Simple element-wise add check for first 4 elements
             var max_diff: f32 = 0;
@@ -96,7 +94,6 @@ pub fn dispatchAdd(
 }
 
 /// Dispatch sub operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_sub` (line 9381)
 pub fn dispatchSub(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -119,7 +116,6 @@ pub fn dispatchSub(
 }
 
 /// Dispatch mul operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_mul` (line 9396)
 pub fn dispatchMul(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -137,12 +133,18 @@ pub fn dispatchMul(
         trace_mul_all.count += 1;
         const name_ptr = &dst.name;
         const name_slice = std.mem.sliceTo(name_ptr, 0);
-        std.debug.print("[MUL] #{d} dst='{s}' s0.dims=[{d},{d},{d},{d}] s1.dims=[{d},{d},{d},{d}]\n", .{
+        std.debug.print("[MUL] #{d} dst='{s}' types={s}/{s}->{s} s0.dims=[{d},{d},{d},{d}] s0.strides=[{d},{d},{d},{d}] s1.dims=[{d},{d},{d},{d}] s1.strides=[{d},{d},{d},{d}]\n", .{
             trace_mul_all.count, name_slice,
-            s0.dims[0],          s0.dims[1],
-            s0.dims[2],          s0.dims[3],
-            s1.dims[0],          s1.dims[1],
-            s1.dims[2],          s1.dims[3],
+            @tagName(s0.type_),  @tagName(s1.type_),
+            @tagName(dst.type_), s0.dims[0],
+            s0.dims[1],          s0.dims[2],
+            s0.dims[3],          s0.strides[0],
+            s0.strides[1],       s0.strides[2],
+            s0.strides[3],       s1.dims[0],
+            s1.dims[1],          s1.dims[2],
+            s1.dims[3],          s1.strides[0],
+            s1.strides[1],       s1.strides[2],
+            s1.strides[3],
         });
         // Extra detail for Q/K norm cases (broadcast on dim1)
         if (s0.dims[1] > 1 and s1.dims[1] == 1) {
@@ -194,8 +196,9 @@ pub fn dispatchMul(
                 if (buf_ctx.getTensorBuffer(@constCast(s1))) |buf| {
                     const offset = buf_ctx.getTensorOffset(@constCast(s1));
                     var readback: [16]u8 align(4) = undefined;
-                    buffer.bufferRead(buf, offset, &readback, 16) catch {
-                        std.debug.print("[PRE_MUL] Failed to read weight buffer\n", .{});
+                    buffer.bufferRead(buf, offset, &readback, 16) catch |err| {
+                        std.debug.print("[PRE_MUL] Failed to read weight buffer: {s}\n", .{@errorName(err)});
+                        return OpError.SyncFailed;
                     };
                     const floats: *const [4]f32 = @ptrCast(&readback);
                     std.debug.print("[PRE_MUL] '{s}' buffer contents BEFORE dispatch: [{d:.6}, {d:.6}, {d:.6}, {d:.6}]\n", .{
@@ -229,13 +232,13 @@ pub fn dispatchMul(
         const info1 = h.getBufferInfo(s1, dev);
         const info_dst = h.getBufferInfo(dst, dev);
         std.debug.print("[MUL_BUF] src0: handle={x} offset={d} range={d}\n", .{
-            @intFromEnum(info0.buffer), info0.offset, info0.range,
+            @backingInt(info0.buffer), info0.offset, info0.range,
         });
         std.debug.print("[MUL_BUF] src1: handle={x} offset={d} range={d}\n", .{
-            @intFromEnum(info1.buffer), info1.offset, info1.range,
+            @backingInt(info1.buffer), info1.offset, info1.range,
         });
         std.debug.print("[MUL_BUF] dst:  handle={x} offset={d} range={d}\n", .{
-            @intFromEnum(info_dst.buffer), info_dst.offset, info_dst.range,
+            @backingInt(info_dst.buffer), info_dst.offset, info_dst.range,
         });
         // Also dump tensor pointers so we can verify they match allocations
         std.debug.print("[MUL_PTR] src0={x} src1={x} dst={x}\n", .{
@@ -261,10 +264,10 @@ pub fn dispatchMul(
             const compute_ctx = ctx.compute_ctx orelse return;
 
             // Submit and wait to ensure MUL completes
-            context_mod.ctx_end(compute_ctx, vkd) catch return;
+            context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("mul.out.ctx_end", err);
             context_mod.execute_staging_inputs(compute_ctx);
-            context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch return;
-            vkd.deviceWaitIdle(trace_dev.device) catch return;
+            context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("mul.out.submit", err);
+            context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("mul.out.deviceWaitIdle", err);
 
             // Read back output columns 1 and 3
             if (buffer_context.getGlobalContext()) |buf_ctx| {
@@ -277,15 +280,19 @@ pub fn dispatchMul(
                     const col1_offset: u64 = out_offset + 1 * n_embd * 4;
                     const col3_offset: u64 = out_offset + 3 * n_embd * 4;
 
-                    buffer.bufferRead(out_buf, col1_offset, std.mem.asBytes(&col1_data).ptr, 8 * 4) catch {
-                        std.debug.print("[MUL_OUT] Failed to read column 1\n", .{});
-                        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch return;
-                        return;
+                    buffer.bufferRead(out_buf, col1_offset, std.mem.asBytes(&col1_data).ptr, 8 * 4) catch |err| {
+                        std.debug.print("[MUL_OUT] Failed to read column 1: {s}\n", .{@errorName(err)});
+                        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |begin_err| {
+                            std.log.err("[MUL_OUT] ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                        };
+                        return OpError.SyncFailed;
                     };
-                    buffer.bufferRead(out_buf, col3_offset, std.mem.asBytes(&col3_data).ptr, 8 * 4) catch {
-                        std.debug.print("[MUL_OUT] Failed to read column 3\n", .{});
-                        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch return;
-                        return;
+                    buffer.bufferRead(out_buf, col3_offset, std.mem.asBytes(&col3_data).ptr, 8 * 4) catch |err| {
+                        std.debug.print("[MUL_OUT] Failed to read column 3: {s}\n", .{@errorName(err)});
+                        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |begin_err| {
+                            std.log.err("[MUL_OUT] ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                        };
+                        return OpError.SyncFailed;
                     };
 
                     std.debug.print("[MUL_OUT] dims=[{},{},{},{}] Column 1 first 8: ", .{
@@ -305,7 +312,7 @@ pub fn dispatchMul(
                     }
 
                     // Restart context
-                    context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch return;
+                    context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("mul.out.ctx_begin", err);
                 }
             }
         }
@@ -322,12 +329,12 @@ pub fn dispatchMul(
         const vkd = trace_dev.vkd orelse return;
         const compute_ctx = ctx.compute_ctx orelse return;
 
-        context_mod.ctx_end(compute_ctx, vkd) catch {};
+        context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("mul.check.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx);
-        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch {};
-        vkd.deviceWaitIdle(trace_dev.device) catch {};
-        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch {};
-        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch {};
+        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("mul.check.submit", err);
+        context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("mul.check.deviceWaitIdle", err);
+        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("mul.check.ctx_begin", err);
+        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("mul.check.sync_buffers", err);
 
         if (buffer_context.getGlobalContext()) |buf_ctx| {
             const buf_s0 = buf_ctx.getTensorBuffer(s0) orelse return;
@@ -343,9 +350,9 @@ pub fn dispatchMul(
             var host_y: [4]f32 = undefined;
             var host_d: [4]f32 = undefined;
 
-            buffer.bufferRead(buf_s0, base_s0, @ptrCast(&host_x), 16) catch return;
-            buffer.bufferRead(buf_s1, base_s1, @ptrCast(&host_y), 16) catch return;
-            buffer.bufferRead(buf_d, base_d, @ptrCast(&host_d), 16) catch return;
+            buffer.bufferRead(buf_s0, base_s0, @ptrCast(&host_x), 16) catch |err| return h.logAndMapSyncError("mul.check.read_src0", err);
+            buffer.bufferRead(buf_s1, base_s1, @ptrCast(&host_y), 16) catch |err| return h.logAndMapSyncError("mul.check.read_src1", err);
+            buffer.bufferRead(buf_d, base_d, @ptrCast(&host_d), 16) catch |err| return h.logAndMapSyncError("mul.check.read_dst", err);
 
             // Simple element-wise mul check for first 4 elements
             // Note: This assumes contiguous layout and no broadcasting for the first 4 elements,
@@ -366,7 +373,6 @@ pub fn dispatchMul(
 }
 
 /// Dispatch div operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_div` (line 9411)
 pub fn dispatchDiv(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,

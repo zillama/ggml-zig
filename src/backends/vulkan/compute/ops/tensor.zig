@@ -1,7 +1,6 @@
 // Tensor & Shape Operation Implementations
 //
 // repeat, repeat_back, acc, concat, cpy, pad, upscale, roll
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 //
 // Refactor: moved tensor/shape dispatchers from `src/ggml/backends/vulkan/compute/op_impl.zig` -> `src/ggml/backends/vulkan/compute/ops/tensor.zig`
 // Reason: group tensor-shape ops and shrink `op_impl.zig` for incremental extraction.
@@ -183,7 +182,6 @@ fn dispatchCopyFromScratchBuffer(
 }
 
 /// Dispatch repeat operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_repeat` (line 9809)
 pub fn dispatchRepeat(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -246,12 +244,12 @@ pub fn dispatchRepeat(
             const compute_ctx = ctx.compute_ctx orelse return;
 
             // Flush recorded work so far so readbacks observe post-dispatch data.
-            context_mod.ctx_end(compute_ctx, vkd) catch {};
+            context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("repeat.check.ctx_end", err);
             context_mod.execute_staging_inputs(compute_ctx);
-            context_mod.submit(compute_ctx, .null_handle, vkd, dev.compute_queue.queue) catch {};
-            vkd.deviceWaitIdle(dev.device) catch {};
-            context_mod.ctx_begin(compute_ctx, dev.device, vkd) catch {};
-            context_mod.sync_buffers(null, compute_ctx, false, vkd) catch {};
+            context_mod.submit(compute_ctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("repeat.check.submit", err);
+            context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return h.logAndMapSyncError("repeat.check.deviceWaitIdle", err);
+            context_mod.ctx_begin(compute_ctx, dev.device, vkd) catch |err| return h.logAndMapSyncError("repeat.check.ctx_begin", err);
+            context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("repeat.check.sync_buffers", err);
 
             const buf_ctx = buffer_context.getGlobalContext() orelse return;
             const buf_a = buf_ctx.getTensorBuffer(s0) orelse return;
@@ -312,8 +310,8 @@ pub fn dispatchRepeat(
 
                 var va: f32 = 0;
                 var vd: f32 = 0;
-                buffer.bufferRead(buf_a, off_a, @ptrCast(&va), @sizeOf(f32)) catch return;
-                buffer.bufferRead(buf_d, off_d, @ptrCast(&vd), @sizeOf(f32)) catch return;
+                buffer.bufferRead(buf_a, off_a, @ptrCast(&va), @sizeOf(f32)) catch |err| return h.logAndMapSyncError("repeat.check.read_src", err);
+                buffer.bufferRead(buf_d, off_d, @ptrCast(&vd), @sizeOf(f32)) catch |err| return h.logAndMapSyncError("repeat.check.read_dst", err);
 
                 const diff = @abs(va - vd);
                 if (!(diff <= 1e-4 or (std.math.isNan(va) and std.math.isNan(vd)))) {
@@ -432,6 +430,7 @@ pub fn dispatchRepeat(
 
             context_mod.ctx_end(compute_check, vkd_check) catch |e| {
                 std.debug.print("[CHECK_REPEAT_SRC #{}] ctx_end error: {}\n", .{ check_count.n, e });
+                return OpError.SyncFailed;
             };
             context_mod.execute_staging_inputs(compute_check);
 
@@ -442,10 +441,11 @@ pub fn dispatchRepeat(
 
             context_mod.submit(compute_check, .null_handle, vkd_check, dev_check.compute_queue.queue) catch |e| {
                 std.debug.print("[CHECK_REPEAT_SRC #{}] submit error: {}\n", .{ check_count.n, e });
+                return OpError.SyncFailed;
             };
-            vkd_check.deviceWaitIdle(dev_check.device) catch {};
-            context_mod.ctx_begin(compute_check, dev_check.device, vkd_check) catch {};
-            context_mod.sync_buffers(null, compute_check, false, vkd_check) catch {};
+            context_mod.deviceWaitIdleSerialized(vkd_check, dev_check.device) catch |err| return h.logAndMapSyncError("repeat.src_check.deviceWaitIdle", err);
+            context_mod.ctx_begin(compute_check, dev_check.device, vkd_check) catch |err| return h.logAndMapSyncError("repeat.src_check.ctx_begin", err);
+            context_mod.sync_buffers(null, compute_check, false, vkd_check) catch |err| return h.logAndMapSyncError("repeat.src_check.sync_buffers", err);
 
             // Trace tensor hierarchy
             const src_name = std.mem.sliceTo(s0.name[0..], 0);
@@ -495,8 +495,9 @@ pub fn dispatchRepeat(
 
                 // Read position 0 (4 F16 values = 8 bytes)
                 var pos0_data: [4]f16 = undefined;
-                buffer.bufferRead(src_buf, total_off, std.mem.asBytes(&pos0_data), 8) catch {
-                    std.debug.print("[CHECK_REPEAT_SRC #{}] failed to read pos0\n", .{check_count.n});
+                buffer.bufferRead(src_buf, total_off, std.mem.asBytes(&pos0_data), 8) catch |err| {
+                    std.debug.print("[CHECK_REPEAT_SRC #{}] failed to read pos0: {s}\n", .{ check_count.n, @errorName(err) });
+                    return OpError.SyncFailed;
                 };
                 std.debug.print("[CHECK_REPEAT_SRC #{}] pos0 (off={}): [{d:.4}, {d:.4}, {d:.4}, {d:.4}]\n", .{
                     check_count.n, total_off, pos0_data[0], pos0_data[1], pos0_data[2], pos0_data[3],
@@ -505,8 +506,9 @@ pub fn dispatchRepeat(
                 // Position 1 depends on strides - for permuted tensor, use stride[1]
                 const pos1_off_bytes: u64 = @intCast(s0.strides[1]);
                 var pos1_data: [4]f16 = undefined;
-                buffer.bufferRead(src_buf, total_off + pos1_off_bytes, std.mem.asBytes(&pos1_data), 8) catch {
-                    std.debug.print("[CHECK_REPEAT_SRC #{}] failed to read pos1\n", .{check_count.n});
+                buffer.bufferRead(src_buf, total_off + pos1_off_bytes, std.mem.asBytes(&pos1_data), 8) catch |err| {
+                    std.debug.print("[CHECK_REPEAT_SRC #{}] failed to read pos1: {s}\n", .{ check_count.n, @errorName(err) });
+                    return OpError.SyncFailed;
                 };
                 std.debug.print("[CHECK_REPEAT_SRC #{}] pos1 (off={} = total+stride1={}): [{d:.4}, {d:.4}, {d:.4}, {d:.4}]\n", .{
                     check_count.n, total_off + pos1_off_bytes, pos1_off_bytes, pos1_data[0], pos1_data[1], pos1_data[2], pos1_data[3],
@@ -520,7 +522,7 @@ pub fn dispatchRepeat(
                             const gp_base = buf_ctx.getTensorOffset(mutable_gp);
                             const gp_view: u64 = @intCast(gp.view_offs);
                             var gp_pos1: [4]f16 = undefined;
-                            buffer.bufferRead(gp_buf, gp_base + gp_view + 512, std.mem.asBytes(&gp_pos1), 8) catch {};
+                            buffer.bufferRead(gp_buf, gp_base + gp_view + 512, std.mem.asBytes(&gp_pos1), 8) catch |err| return h.logAndMapSyncError("repeat.src_check.read_gp", err);
                             std.debug.print("[CHECK_REPEAT_SRC #{}] grandparent pos1 (off={}): [{d:.4}, {d:.4}, {d:.4}, {d:.4}] buf={x}\n", .{
                                 check_count.n,              gp_base + gp_view + 512, gp_pos1[0], gp_pos1[1], gp_pos1[2], gp_pos1[3],
                                 @backingInt(gp_buf.buffer),
@@ -553,7 +555,7 @@ pub fn dispatchRepeat(
     const tmp_dst_bytes: u64 = @intCast(tmp_dst_t.nbytes());
 
     if (ctx.prealloc_x_need_sync or ctx.prealloc_y_need_sync) {
-        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch return OpError.DispatchFailed;
+        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("repeat.scratch_sync", err);
         ctx.prealloc_x_need_sync = false;
         ctx.prealloc_y_need_sync = false;
     }
@@ -645,12 +647,12 @@ pub fn dispatchRepeat(
         const vkd2 = trace_dev2.vkd orelse return;
         const compute_ctx2 = ctx.compute_ctx orelse return;
 
-        context_mod.ctx_end(compute_ctx2, vkd2) catch {};
+        context_mod.ctx_end(compute_ctx2, vkd2) catch |err| return h.logAndMapSyncError("repeat.f16_check.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx2);
-        context_mod.submit(compute_ctx2, .null_handle, vkd2, trace_dev2.compute_queue.queue) catch {};
-        vkd2.deviceWaitIdle(trace_dev2.device) catch {};
-        context_mod.ctx_begin(compute_ctx2, trace_dev2.device, vkd2) catch {};
-        context_mod.sync_buffers(null, compute_ctx2, false, vkd2) catch {};
+        context_mod.submit(compute_ctx2, .null_handle, vkd2, trace_dev2.compute_queue.queue) catch |err| return h.logAndMapSyncError("repeat.f16_check.submit", err);
+        context_mod.deviceWaitIdleSerialized(vkd2, trace_dev2.device) catch |err| return h.logAndMapSyncError("repeat.f16_check.deviceWaitIdle", err);
+        context_mod.ctx_begin(compute_ctx2, trace_dev2.device, vkd2) catch |err| return h.logAndMapSyncError("repeat.f16_check.ctx_begin", err);
+        context_mod.sync_buffers(null, compute_ctx2, false, vkd2) catch |err| return h.logAndMapSyncError("repeat.f16_check.sync_buffers", err);
 
         const check_f16_out = struct {
             var n: u32 = 0;
@@ -664,15 +666,15 @@ pub fn dispatchRepeat(
 
                 // Read first 4 F16 values of head 0
                 var h0_vals: [4]u16 = .{ 0, 0, 0, 0 };
-                buffer.bufferRead(dst_buf, base_d, @ptrCast(&h0_vals), 8) catch {};
+                buffer.bufferRead(dst_buf, base_d, @ptrCast(&h0_vals), 8) catch |err| return h.logAndMapSyncError("repeat.f16_check.read_h0", err);
 
                 // Read first 4 F16 values of head 6 (should duplicate head 0)
                 var h6_vals: [4]u16 = .{ 0, 0, 0, 0 };
-                buffer.bufferRead(dst_buf, base_d + 6 * stride2, @ptrCast(&h6_vals), 8) catch {};
+                buffer.bufferRead(dst_buf, base_d + 6 * stride2, @ptrCast(&h6_vals), 8) catch |err| return h.logAndMapSyncError("repeat.f16_check.read_h6", err);
 
                 // Read first 4 F16 values of head 1
                 var h1_vals: [4]u16 = .{ 0, 0, 0, 0 };
-                buffer.bufferRead(dst_buf, base_d + 1 * stride2, @ptrCast(&h1_vals), 8) catch {};
+                buffer.bufferRead(dst_buf, base_d + 1 * stride2, @ptrCast(&h1_vals), 8) catch |err| return h.logAndMapSyncError("repeat.f16_check.read_h1", err);
 
                 const h0f: [4]f32 = .{
                     @as(f32, @floatCast(@as(f16, @bitCast(h0_vals[0])))),
@@ -712,7 +714,6 @@ pub fn dispatchRepeat(
 }
 
 /// Dispatch repeat_back operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_repeat_back` (line 9814)
 pub fn dispatchRepeatBack(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -738,7 +739,6 @@ pub fn dispatchRepeatBack(
 }
 
 /// Dispatch acc operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_acc` (line 9243)
 pub fn dispatchAcc(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -753,7 +753,6 @@ pub fn dispatchAcc(
     const dst_type_size = getTypeSize(toVkType(dst.type_));
 
     // Extract acc parameters from op_params
-    // Ported from vendor: nb1, nb2, offset from op_params
     const nb1: u32 = @intCast(@as(u32, @bitCast(dst.op_params[0])) / 4); // 4 bytes of float32
     const nb2: u32 = @intCast(@as(u32, @bitCast(dst.op_params[1])) / 4);
     // nb3 unused
@@ -802,7 +801,6 @@ pub fn dispatchAcc(
 }
 
 /// Dispatch concat operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_concat` (line 9645)
 pub fn dispatchConcat(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -900,7 +898,6 @@ pub fn dispatchRoll(
 }
 
 /// Dispatch cpy/cont/dup operations
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_cpy` (line 9819)
 pub fn dispatchCpy(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -912,7 +909,6 @@ pub fn dispatchCpy(
     var ne: u32 = @intCast(tensorNElements(s0));
 
     // For quantized-to-quantized copy, adjust element count
-    // Ported from vendor (line 9820-9828)
     if (toVkType(s0.type_).isQuantized() and toVkType(dst.type_).isQuantized()) {
         const blck_size = toVkType(s0.type_).blockSize();
         const type_size = getTypeSize(toVkType(s0.type_));

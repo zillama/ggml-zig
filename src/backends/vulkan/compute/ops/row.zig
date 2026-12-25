@@ -1,7 +1,6 @@
 // Row Operation Implementations
 //
 // get_rows, set_rows
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 //
 // Refactor: moved row dispatchers from `src/ggml/backends/vulkan/compute/op_impl.zig` -> `src/ggml/backends/vulkan/compute/ops/row.zig`
 // Reason: isolate row-based ops and shrink `op_impl.zig` for incremental extraction.
@@ -93,7 +92,6 @@ fn calcSetRowsDispatchElements(ne: u64) [3]u32 {
 }
 
 /// Dispatch get_rows operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_get_rows` (line 9224)
 pub fn dispatchGetRows(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -230,7 +228,6 @@ pub fn dispatchGetRows(
     };
 
     // Match vendor dispatch geometry:
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_op_f32` (GGML_OP_GET_ROWS case)
     // elements = { ne00, ne10, ne11*ne12 }
     const ne00: u64 = @intCast(s0.dims[0]);
     const ne10: u64 = @intCast(s1.dims[0]);
@@ -334,13 +331,13 @@ pub fn dispatchGetRows(
             if (s1.data != null) {
                 scratch_s1.data = s1.data;
                 recordGetRowsScratchS1HostUpload(s1_bytes);
-                scratch_s1_buf = buf_ctx.allocateAndUpload(&scratch_s1) catch return OpError.OutOfMemory;
+                scratch_s1_buf = buf_ctx.allocateAndUpload(&scratch_s1) catch |err| return h.logAndMapAllocError("get_rows.scratch_s1_upload", err);
             } else {
                 scratch_s1.data = null;
                 recordGetRowsScratchS1DeviceCopy(s1_bytes);
-                scratch_s1_buf = buf_ctx.allocateForTensor(&scratch_s1) catch return OpError.OutOfMemory;
+                scratch_s1_buf = buf_ctx.allocateForTensor(&scratch_s1) catch |err| return h.logAndMapAllocError("get_rows.scratch_s1_alloc", err);
                 const src1_buf = buf_ctx.getTensorBuffer(s1) orelse return OpError.InvalidTensor;
-                buffer.bufferCopy(scratch_s1_buf.?, 0, src1_buf, info1.offset, s1_bytes) catch return OpError.DispatchFailed;
+                buffer.bufferCopy(scratch_s1_buf.?, 0, src1_buf, info1.offset, s1_bytes) catch |err| return h.logAndMapSyncError("get_rows.copy_s1_scratch", err);
             }
             effective_s1 = &scratch_s1;
         }
@@ -353,7 +350,7 @@ pub fn dispatchGetRows(
             scratch_dst.buffer = null;
             scratch_dst.data = null;
 
-            scratch_dst_buf = buf_ctx.allocateForTensor(&scratch_dst) catch return OpError.OutOfMemory;
+            scratch_dst_buf = buf_ctx.allocateForTensor(&scratch_dst) catch |err| return h.logAndMapAllocError("get_rows.scratch_dst_alloc", err);
             effective_dst = &scratch_dst;
 
             dst_copy_back.buf = buf_ctx.getTensorBuffer(dst) orelse return OpError.InvalidTensor;
@@ -368,12 +365,12 @@ pub fn dispatchGetRows(
 
     // Copy-back and cleanup (after dispatch has completed).
     if (global_buf_ctx) |buf_ctx| {
-        if (scratch_dst_buf != null) {
-            buffer.bufferCopy(dst_copy_back.buf.?, dst_copy_back.offset, scratch_dst_buf.?, 0, dst_copy_back.size) catch {};
-            buf_ctx.deferFreeTensorBuffer(&scratch_dst);
+        defer {
+            if (scratch_dst_buf != null) buf_ctx.deferFreeTensorBuffer(&scratch_dst);
+            if (scratch_s1_buf != null) buf_ctx.deferFreeTensorBuffer(&scratch_s1);
         }
-        if (scratch_s1_buf != null) {
-            buf_ctx.deferFreeTensorBuffer(&scratch_s1);
+        if (scratch_dst_buf != null) {
+            buffer.bufferCopy(dst_copy_back.buf.?, dst_copy_back.offset, scratch_dst_buf.?, 0, dst_copy_back.size) catch |err| return h.logAndMapSyncError("get_rows.copy_dst_back", err);
         }
     }
 
@@ -386,19 +383,19 @@ pub fn dispatchGetRows(
         // IMPORTANT: opDispatchF32() records into the currently-active submission command buffer.
         // A bare deviceWaitIdle() does not cause recorded-but-unsubmitted work to execute.
         // For this debug-only trace, flush the current submission so the shader has run.
-        const trace_dev = ctx.device orelse unreachable;
-        const vkd = trace_dev.vkd orelse unreachable;
-        const compute_ctx = ctx.compute_ctx orelse unreachable;
-        context_mod.ctx_end(compute_ctx, vkd) catch {};
+        const trace_dev = ctx.device orelse return OpError.NoDevice;
+        const vkd = trace_dev.vkd orelse return OpError.NoDevice;
+        const compute_ctx = ctx.compute_ctx orelse return OpError.NoDevice;
+        context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("get_rows.trace.ctx_end", err);
         // Match the normal backend submit path: apply deferred staging memcpys/memsets
         // before submitting the command buffer.
         context_mod.execute_staging_inputs(compute_ctx);
-        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch {};
-        vkd.deviceWaitIdle(trace_dev.device) catch {};
+        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("get_rows.trace.submit", err);
+        context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("get_rows.trace.deviceWaitIdle", err);
 
         // Resume recording for subsequent ops.
-        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch {};
-        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch {};
+        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("get_rows.trace.ctx_begin", err);
+        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("get_rows.trace.sync_buffers", err);
 
         // First check src0 (embedding table) buffer
         if (buffer_context.getGlobalContext()) |buf_ctx| {
@@ -429,6 +426,7 @@ pub fn dispatchGetRows(
                 var readback_idx: [4]u8 align(4) = undefined;
                 buffer.bufferRead(buf, s1_offset, &readback_idx, 4) catch |err| {
                     std.debug.print("[POST_GET_ROWS] Failed to read src1 buffer: {}\n", .{err});
+                    return OpError.SyncFailed;
                 };
                 const token_idx: *const i32 = @ptrCast(&readback_idx);
                 std.debug.print("[POST_GET_ROWS] src1 token index from GPU: {d}\n", .{token_idx.*});
@@ -436,12 +434,7 @@ pub fn dispatchGetRows(
                 // CPU reference for the first few dst elements (Q4_K -> f32 embedding rows)
                 // using the same packed-16 dequant bit logic as the shader.
                 if (s0.type_ == .Q4_K and token_idx.* >= 0 and s0.data != null) {
-                    const BlockQ4K = extern struct {
-                        d: f16,
-                        dmin: f16,
-                        scales: [12]u8,
-                        qs: [128]u8,
-                    };
+                    const BlockQ4K = @import("../../../../types.zig").BlockQ4_K;
 
                     const Q4K = struct {
                         fn dequantElement(block: *const BlockQ4K, idx: u32) f32 {
@@ -507,9 +500,9 @@ pub fn dispatchGetRows(
                             const s0_off = getBufferInfo(s0, trace_dev).offset;
                             const row_off = s0_off + tid_u64 * row_bytes_u64;
                             var row_bytes: [16]u8 = undefined;
-                            buffer.bufferRead(buf0, row_off, &row_bytes, row_bytes.len) catch {
-                                std.debug.print("[POST_GET_ROWS] src0 row bytes (GPU) readback failed\n", .{});
-                                return;
+                            buffer.bufferRead(buf0, row_off, &row_bytes, row_bytes.len) catch |err| {
+                                std.debug.print("[POST_GET_ROWS] src0 row bytes (GPU) readback failed: {s}\n", .{@errorName(err)});
+                                return OpError.SyncFailed;
                             };
                             std.debug.print("[POST_GET_ROWS] src0 row bytes (GPU) tid={d} off={d}: {x} {x} {x} {x} {x} {x} {x} {x} {x} {x} {x} {x} {x} {x} {x} {x}\n", .{
                                 token_idx.*,   row_off,
@@ -552,8 +545,9 @@ pub fn dispatchGetRows(
             if (buf_ctx.getTensorBuffer(dst)) |buf| {
                 const offset = getBufferInfo(dst, trace_dev).offset;
                 var readback: [16]u8 align(4) = undefined;
-                buffer.bufferRead(buf, offset, &readback, 16) catch {
-                    std.debug.print("[POST_GET_ROWS] Failed to read dst buffer\n", .{});
+                buffer.bufferRead(buf, offset, &readback, 16) catch |err| {
+                    std.debug.print("[POST_GET_ROWS] Failed to read dst buffer: {s}\n", .{@errorName(err)});
+                    return OpError.SyncFailed;
                 };
                 const floats: *const [4]f32 = @ptrCast(&readback);
                 std.debug.print("[POST_GET_ROWS] dst output: [{d:.6}, {d:.6}, {d:.6}, {d:.6}]\n", .{
@@ -565,7 +559,6 @@ pub fn dispatchGetRows(
 }
 
 /// Dispatch set_rows operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_set_rows` (line 9834)
 pub fn dispatchSetRows(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -653,7 +646,7 @@ pub fn dispatchSetRows(
                             if (i > 0) std.debug.print(", ", .{});
                             var idx_val: i32 = -999;
                             const idx_offset = base_offset + i * 4;
-                            buffer.bufferRead(buf, idx_offset, @ptrCast(&idx_val), 4) catch {};
+                            buffer.bufferRead(buf, idx_offset, @ptrCast(&idx_val), 4) catch |err| return h.logAndMapSyncError("set_rows.detail.read_idx", err);
                             std.debug.print("{}", .{idx_val});
                         }
                         std.debug.print("]\n", .{});
@@ -737,12 +730,12 @@ pub fn dispatchSetRows(
         const compute_ctx2 = ctx.compute_ctx orelse return;
 
         // Flush recorded work so far so readbacks observe post-dispatch data.
-        context_mod.ctx_end(compute_ctx2, vkd2) catch {};
+        context_mod.ctx_end(compute_ctx2, vkd2) catch |err| return h.logAndMapSyncError("set_rows.trace.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx2);
-        context_mod.submit(compute_ctx2, .null_handle, vkd2, dev2.compute_queue.queue) catch {};
-        vkd2.deviceWaitIdle(dev2.device) catch {};
-        context_mod.ctx_begin(compute_ctx2, dev2.device, vkd2) catch {};
-        context_mod.sync_buffers(null, compute_ctx2, false, vkd2) catch {};
+        context_mod.submit(compute_ctx2, .null_handle, vkd2, dev2.compute_queue.queue) catch |err| return h.logAndMapSyncError("set_rows.trace.submit", err);
+        context_mod.deviceWaitIdleSerialized(vkd2, dev2.device) catch |err| return h.logAndMapSyncError("set_rows.trace.deviceWaitIdle", err);
+        context_mod.ctx_begin(compute_ctx2, dev2.device, vkd2) catch |err| return h.logAndMapSyncError("set_rows.trace.ctx_begin", err);
+        context_mod.sync_buffers(null, compute_ctx2, false, vkd2) catch |err| return h.logAndMapSyncError("set_rows.trace.sync_buffers", err);
 
         const buf_ctx = buffer_context.getGlobalContext() orelse return;
         const buf_idx = buf_ctx.getTensorBuffer(s1) orelse return;
@@ -751,10 +744,10 @@ pub fn dispatchSetRows(
         var pos_i64: i64 = 0;
         if (s1.type_ == .I32) {
             var tmp: i32 = 0;
-            buffer.bufferRead(buf_idx, base_idx, @ptrCast(&tmp), @sizeOf(i32)) catch return;
+            buffer.bufferRead(buf_idx, base_idx, @ptrCast(&tmp), @sizeOf(i32)) catch |err| return h.logAndMapSyncError("set_rows.trace.read_idx_i32", err);
             pos_i64 = tmp;
         } else if (s1.type_ == .I64) {
-            buffer.bufferRead(buf_idx, base_idx, @ptrCast(&pos_i64), @sizeOf(i64)) catch return;
+            buffer.bufferRead(buf_idx, base_idx, @ptrCast(&pos_i64), @sizeOf(i64)) catch |err| return h.logAndMapSyncError("set_rows.trace.read_idx_i64", err);
         } else {
             return;
         }
@@ -844,10 +837,13 @@ pub fn dispatchSetRows(
         const probe_k: usize = @min(k, 32);
 
         // src0 slice: token i=0, head h=0
-        const host_src0 = ctx.allocator.alloc(f32, probe_k) catch return;
+        const host_src0 = ctx.allocator.alloc(f32, probe_k) catch |err| {
+            std.log.debug("set_rows.trace: alloc host_src0 skipped: {s}", .{@errorName(err)});
+            return;
+        };
         defer ctx.allocator.free(host_src0);
         const src0_off = base_src0; // i=0,h=0 => +0*nb1 +0*nb2
-        buffer.bufferRead(buf_src0, src0_off, @ptrCast(host_src0.ptr), @as(u64, @intCast(probe_k * @sizeOf(f32)))) catch return;
+        buffer.bufferRead(buf_src0, src0_off, @ptrCast(host_src0.ptr), @as(u64, @intCast(probe_k * @sizeOf(f32)))) catch |err| return h.logAndMapSyncError("set_rows.trace.read_src0", err);
 
         var src0_norm1: f32 = 0;
         var src0_min: f32 = host_src0[0];
@@ -867,9 +863,12 @@ pub fn dispatchSetRows(
         const dst_off = base_dst + @as(u64, @intCast(pos)) * @as(u64, @intCast(dst.strides[1]));
 
         if (dst.type_ == .F16) {
-            const host_dst = ctx.allocator.alloc(f16, probe_k) catch return;
+            const host_dst = ctx.allocator.alloc(f16, probe_k) catch |err| {
+                std.log.debug("set_rows.trace: alloc host_dst f16 skipped: {s}", .{@errorName(err)});
+                return;
+            };
             defer ctx.allocator.free(host_dst);
-            buffer.bufferRead(buf_dst, dst_off, @ptrCast(host_dst.ptr), @as(u64, @intCast(probe_k * @sizeOf(f16)))) catch return;
+            buffer.bufferRead(buf_dst, dst_off, @ptrCast(host_dst.ptr), @as(u64, @intCast(probe_k * @sizeOf(f16)))) catch |err| return h.logAndMapSyncError("set_rows.trace.read_dst_f16", err);
             dst_min = @as(f32, host_dst[0]);
             dst_max = @as(f32, host_dst[0]);
             for (host_dst, 0..) |hv, i| {
@@ -880,9 +879,12 @@ pub fn dispatchSetRows(
                 if (i < 4) dst0[i] = fv;
             }
         } else if (dst.type_ == .F32) {
-            const host_dst = ctx.allocator.alloc(f32, probe_k) catch return;
+            const host_dst = ctx.allocator.alloc(f32, probe_k) catch |err| {
+                std.log.debug("set_rows.trace: alloc host_dst f32 skipped: {s}", .{@errorName(err)});
+                return;
+            };
             defer ctx.allocator.free(host_dst);
-            buffer.bufferRead(buf_dst, dst_off, @ptrCast(host_dst.ptr), @as(u64, @intCast(probe_k * @sizeOf(f32)))) catch return;
+            buffer.bufferRead(buf_dst, dst_off, @ptrCast(host_dst.ptr), @as(u64, @intCast(probe_k * @sizeOf(f32)))) catch |err| return h.logAndMapSyncError("set_rows.trace.read_dst_f32", err);
             dst_min = host_dst[0];
             dst_max = host_dst[0];
             for (host_dst, 0..) |fv, i| {
@@ -1015,6 +1017,16 @@ const TestContext = struct {
         return result;
     }
 
+    fn readI32(self: *TestContext, tensor: *ggml.ggml_tensor_struct) ![]i32 {
+        const buf = self.buf_ctx.getTensorBuffer(tensor) orelse return error.BufferNotFound;
+        const n = @as(usize, @intCast(tensor.dims[0] * tensor.dims[1] * tensor.dims[2] * tensor.dims[3]));
+        const result = try self.allocator.alloc(i32, n);
+        errdefer self.allocator.free(result);
+        const base: u64 = self.buf_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs));
+        buffer.bufferRead(buf, base, @ptrCast(result.ptr), @intCast(n * @sizeOf(i32))) catch return error.ReadFailed;
+        return result;
+    }
+
     fn readF16AsF32(self: *TestContext, tensor: *ggml.ggml_tensor_struct) ![]f32 {
         const buf = self.buf_ctx.getTensorBuffer(tensor) orelse return error.BufferNotFound;
         const n = @as(usize, @intCast(tensor.dims[0] * tensor.dims[1] * tensor.dims[2] * tensor.dims[3]));
@@ -1077,6 +1089,41 @@ test "dispatchGetRows basic" {
             return error.TestFailed;
         }
     }
+}
+
+test "dispatchGetRows I32 table preserves selected rows" {
+    const allocator = testing.allocator;
+    var ctx = TestContext.init(allocator) catch |err| {
+        if (err == error.VulkanUnavailable or err == error.GgmlInitFailed) return;
+        return err;
+    };
+    defer ctx.deinit();
+
+    const table = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .I32, 4, 3);
+    var table_host = [_]i32{ 10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33 };
+    table.data = @ptrCast(table_host[0..].ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(table);
+
+    const indices = ggml.ggml_new_tensor_1d(ctx.ggml_ctx, .I32, 4);
+    var indices_host = [_]i32{ 2, 0, 2, 1 };
+    indices.data = @ptrCast(indices_host[0..].ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(indices);
+
+    const output = ggml.ggml_get_rows(ctx.ggml_ctx, table, indices);
+    try testing.expectEqual(ggml.ggml_type.I32, output.type_);
+    _ = try ctx.buf_ctx.allocateForTensor(output);
+    try ctx.executeGraph(output);
+
+    const result = try ctx.readI32(output);
+    defer allocator.free(result);
+
+    const expected = [_]i32{
+        30, 31, 32, 33,
+        10, 11, 12, 13,
+        30, 31, 32, 33,
+        20, 21, 22, 23,
+    };
+    try testing.expectEqualSlices(i32, &expected, result);
 }
 
 // Test get_rows with single index

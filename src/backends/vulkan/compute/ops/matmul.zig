@@ -50,6 +50,17 @@ const getBufferInfo = h.getBufferInfo;
 const minStorageAlignBytes = h.minStorageAlignBytes;
 const dispatchPipeline = h.dispatchPipeline;
 
+fn q8_1X4SupportsElements(ne: u64) bool {
+    return ne > 0 and ne % 128 == 0;
+}
+
+fn pipelineHasFullOutputTiles(p: ?*pipeline.VkPipeline, m: u32, n: u32) bool {
+    const matmul_pipeline = p orelse return false;
+    const tile_m = matmul_pipeline.wg_denoms[0];
+    const tile_n = matmul_pipeline.wg_denoms[1];
+    return tile_m > 0 and tile_n > 0 and m % tile_m == 0 and n % tile_n == 0;
+}
+
 // Limit verbose p021 tracing to keep logs readable.
 var g_p021_trace_counter = std.atomic.Value(u32).init(0);
 // Limit p021 selection tracing (can otherwise spam heavily during decode).
@@ -522,8 +533,6 @@ fn selectMatVecFallbackChunkCols(
 }
 
 fn isDim01ContiguousTensor(t: *const graph.GgmlTensor) bool {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
-    // `ggml_vk_dim01_contiguous`.
     const ts: usize = t.type_.type_size();
     const bs: i64 = t.type_.blck_size();
 
@@ -574,8 +583,6 @@ fn shouldUseMatVecNcPath(
     src1_type: ops.GgmlType,
     dst_type: ops.GgmlType,
 ) bool {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
-    // `ggml_vk_mul_mat` -> `ggml_vk_mul_mat_vec_nc_f16_f32` selection.
     return src0_type == .f16 and
         src1_type == .f32 and
         dst_type == .f32 and
@@ -587,7 +594,6 @@ fn shouldUseMatVecNcPath(
 }
 
 fn matVecNcDispatchElements(ne01: i64, ne03: i64, ne12: i64) [3]u32 {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_mul_mat_vec_nc_f16_f32`
     // Shader contract:
     // - X = batch/i3 (`gl_WorkGroupID.x`)
     // - Y = output row (`gl_GlobalInvocationID.y`)
@@ -679,7 +685,6 @@ fn shouldUseMulMatVecIdPath(
     _ = src1;
     _ = fused_ops;
 
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
     // `ggml_vk_use_mul_mat_vec_id` plus the current Zig-supported runtime subset.
     const supports_q8_1_src0 = supportsQ8_1MatVecSrcType(src0_type);
     const supported_src1 = src1_type == .f32 or (src1_type == .q8_1 and supports_q8_1_src0);
@@ -698,7 +703,6 @@ fn shouldUseMulMatIdQuantizeY(
     src1_type: ops.GgmlType,
     dst_type: ops.GgmlType,
 ) bool {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
     // `ggml_vk_mul_mat_id_q_f16` quantize_y gate, with an extra row-alignment
     // guard so the current contiguous Q8_1 scratch layout stays well-defined.
     const q8_1_block_size: i64 = @intCast(ops.GgmlType.q8_1.blockSize());
@@ -711,7 +715,8 @@ fn shouldUseMulMatIdQuantizeY(
         @constCast(src1).is_contiguous() and
         isDim01ContiguousTensor(src1) and
         @mod(src1.dims[0], q8_1_block_size) == 0 and
-        @mod(src1.dims[0] * src1.dims[1], 4) == 0;
+        @mod(src1.dims[0] * src1.dims[1], 4) == 0 and
+        q8_1X4SupportsElements(tensorNElements(src1));
 }
 
 fn shouldUseMulMatVecIdQuantizeY(
@@ -721,7 +726,6 @@ fn shouldUseMulMatVecIdQuantizeY(
     src1: *const graph.GgmlTensor,
     src1_type: ops.GgmlType,
 ) bool {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
     // `ggml_vk_mul_mat_vec_id_q_f16` quantize_y gate.
     return src1_type == .f32 and
         supportsQ8_1MatVecSrcType(src0_type) and
@@ -729,6 +733,7 @@ fn shouldUseMulMatVecIdQuantizeY(
         @constCast(src1).is_contiguous() and
         isDim01ContiguousTensor(src1) and
         @mod(src1.dims[0] * src1.dims[1], 4) == 0 and
+        q8_1X4SupportsElements(tensorNElements(src1)) and
         shouldUseMmvq(dev, m, @intCast(src1.dims[2]), @intCast(src1.dims[0]), src0_type);
 }
 
@@ -739,7 +744,6 @@ fn shouldStageMulMatIdSrc1ToF16(
     direct_pipeline_available: bool,
     staged_f16_pipeline_available: bool,
 ) bool {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
     // local subset of `ggml_vk_mul_mat_id_q_f16` y_non_contig / qy_needs_dequant
     // fallback, limited to the currently implemented F16 staging routes.
     if (src0_type == .bf16) return false;
@@ -760,7 +764,6 @@ fn shouldStageMulMatIdSrc1ToBf16(
     src1_type: ops.GgmlType,
     staged_bf16_pipeline_available: bool,
 ) bool {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
     // current local subset of `ggml_vk_mul_mat_id_q_f16` where BF16 weights
     // normalize an F32 RHS through a padded BF16 scratch before matrix-id dispatch.
     return src0_type == .bf16 and
@@ -854,6 +857,7 @@ fn canDispatchMulMatIdSingleSlot(
     if (global_buf_ctx != null and
         shouldUseMulMatIdQuantizeY(dev, src0_type, @intCast(src0.dims[1]), &slot_src1, src1_type, dst_type) and
         quantized_pipeline != null and
+        pipelineHasFullOutputTiles(quantized_pipeline, @intCast(src0.dims[1]), @intCast(slot_ids.dims[1])) and
         getPipelineForQuantizeQ8_1(ctx) != null)
     {
         return true;
@@ -934,7 +938,6 @@ fn dispatchMulMatIdPerExpertSlot(
 }
 
 fn paddedMulMatIdN(ne11: i64, wg_denom_y: u32) u32 {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
     // `ROUNDUP_POW2(ne11, pipeline->wg_denoms[1])` for the staged Y path.
     const denom: usize = if (wg_denom_y <= 1) 1 else @as(usize, wg_denom_y);
     return @intCast(utils.roundup_pow2(@as(usize, @intCast(ne11)), denom));
@@ -970,7 +973,6 @@ fn dispatchMulMatFallbackChunks(
 }
 
 fn selectMulMatSplitRows(max_storage_buffer_range: u64, src0_row_stride_bytes: usize) u32 {
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
     // `ggml_vk_mul_mat` large-M split. Keep half the range available for
     // offsets and conservative headroom, and clamp to at least one row.
     if (max_storage_buffer_range == 0 or src0_row_stride_bytes == 0) return 0;
@@ -1014,7 +1016,6 @@ fn dispatchMulMatImpl(
 }
 
 /// Dispatch matrix multiplication
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_mul_mat` (line 7368)
 ///
 /// This handles both mat-mat (GEMM) and mat-vec cases. The vendor uses different
 /// code paths based on matrix dimensions and types:
@@ -1084,7 +1085,6 @@ fn dispatchMulMatNoMSplit(
     const dst_type = toVkType(dst.type_);
 
     // Calculate strides (in elements, not bytes)
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp line ~6868
     //
     // CRITICAL: For mul_mat_vec, the shader expects strides in ELEMENT counts,
     // not in byte strides divided by type size. The shader divides by QUANT_K
@@ -1101,7 +1101,6 @@ fn dispatchMulMatNoMSplit(
     const batch_stride_d_mat = strideInElements(dst.strides[2], dst_type_size);
 
     // For src0 (weights), use element counts for contiguous tensors
-    // Ported from vendor: stride_batch_x = ne00*ne01
     // The shader expects element counts, which it then divides by QUANT_K for quantized types
     //
     // IMPORTANT: For F32/F16 mat-mat, use actual tensor stride, not ne00!
@@ -1134,7 +1133,6 @@ fn dispatchMulMatNoMSplit(
     }
 
     // Determine if this is mul_mat_vec or mat-mat.
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
     // `mul_mat_vec_max_cols` and ggml_vk_mul_mat() branching.
     //
     // Vendor behavior:
@@ -1162,7 +1160,6 @@ fn dispatchMulMatNoMSplit(
 
         // Vendor `batch_n` mode: when computing multiple vectors (N>1) with no extra
         // batch dims, the shader expects `batch_stride_b/d` to act as per-column strides.
-        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_mul_mat_vec_q_f16`.
         // GGML_DISABLE_BATCH_N: Force disable batching for testing
         const batch_n = (env.getString("GGML_DISABLE_BATCH_N") == null) and (ne11 > 1);
 
@@ -1228,7 +1225,6 @@ fn dispatchMulMatNoMSplit(
         const isPermuted0213 = p021_check.isPermuted0213;
 
         // Permuted-0213 mat-vec fastpath.
-        // Ported from vendor: ggml_vk_mul_mat_vec_p021_f16_f32.
         const p021_shape_ok = (ne11 == 1 and ne03 == 1 and ne13 == 1 and @mod(ne12, ne02) == 0);
 
         if (trace_p021_verbose) {
@@ -1363,16 +1359,21 @@ fn dispatchMulMatNoMSplit(
                 const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
 
                 // Force sync
-                context_mod.ctx_end(subctx, vkd) catch return OpError.DispatchFailed;
-                context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch return OpError.DispatchFailed;
-                vkd.deviceWaitIdle(dev.device) catch return OpError.DispatchFailed;
+                context_mod.ctx_end(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.p021_out.ctx_end", err);
+                context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("matmul.p021_out.submit", err);
+                context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return h.logAndMapSyncError("matmul.p021_out.deviceWaitIdle", err);
 
                 if (global_buf_ctx) |buf_ctx| {
                     if (buf_ctx.getTensorBuffer(dst)) |dst_gpu_buf| {
                         const dst_offset = buf_ctx.getTensorOffset(dst);
                         var output_sample: [8]f32 = undefined;
 
-                        buffer.bufferRead(dst_gpu_buf, dst_offset, std.mem.asBytes(&output_sample).ptr, 8 * 4) catch {};
+                        buffer.bufferRead(dst_gpu_buf, dst_offset, std.mem.asBytes(&output_sample).ptr, 8 * 4) catch |err| {
+                            context_mod.ctx_begin(subctx, dev.device, vkd) catch |begin_err| {
+                                std.log.err("[P021_OUT] ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                            };
+                            return h.logAndMapSyncError("matmul.p021_out.read", err);
+                        };
 
                         std.debug.print("[P021_OUT] First 8 values: ", .{});
                         for (output_sample) |val| std.debug.print("{d:.6} ", .{val});
@@ -1387,7 +1388,7 @@ fn dispatchMulMatNoMSplit(
                         }
 
                         // Restart context
-                        context_mod.ctx_begin(subctx, dev.device, vkd) catch return OpError.DispatchFailed;
+                        context_mod.ctx_begin(subctx, dev.device, vkd) catch |err| return h.logAndMapSyncError("matmul.p021_out.ctx_begin", err);
                     }
                 }
             }
@@ -1410,16 +1411,16 @@ fn dispatchMulMatNoMSplit(
                 // the buffer is submitted later by the graph runner. For readback-based
                 // spot-checks we must explicitly end+submit+sync here, otherwise we will
                 // read stale/undefined contents (often all zeros) and misdiagnose.
-                const trace_dev2 = ctx.device orelse return;
-                const vkd2 = trace_dev2.vkd orelse return;
-                const compute_ctx2 = ctx.compute_ctx orelse return;
+                const trace_dev2 = ctx.device orelse return OpError.NoDevice;
+                const vkd2 = trace_dev2.vkd orelse return OpError.NoDevice;
+                const compute_ctx2 = ctx.compute_ctx orelse return OpError.NoDevice;
 
-                context_mod.ctx_end(compute_ctx2, vkd2) catch {};
+                context_mod.ctx_end(compute_ctx2, vkd2) catch |err| return h.logAndMapSyncError("matmul.p021_check.ctx_end", err);
                 context_mod.execute_staging_inputs(compute_ctx2);
-                context_mod.submit(compute_ctx2, .null_handle, vkd2, trace_dev2.compute_queue.queue) catch {};
-                vkd2.deviceWaitIdle(trace_dev2.device) catch {};
-                context_mod.ctx_begin(compute_ctx2, trace_dev2.device, vkd2) catch {};
-                context_mod.sync_buffers(null, compute_ctx2, false, vkd2) catch {};
+                context_mod.submit(compute_ctx2, .null_handle, vkd2, trace_dev2.compute_queue.queue) catch |err| return h.logAndMapSyncError("matmul.p021_check.submit", err);
+                context_mod.deviceWaitIdleSerialized(vkd2, trace_dev2.device) catch |err| return h.logAndMapSyncError("matmul.p021_check.deviceWaitIdle", err);
+                context_mod.ctx_begin(compute_ctx2, trace_dev2.device, vkd2) catch |err| return h.logAndMapSyncError("matmul.p021_check.ctx_begin", err);
+                context_mod.sync_buffers(null, compute_ctx2, false, vkd2) catch |err| return h.logAndMapSyncError("matmul.p021_check.sync_buffers", err);
 
                 if (buffer_context.getGlobalContext()) |buf_ctx| {
                     const buf_a = buf_ctx.getTensorBuffer(s0) orelse return;
@@ -1449,9 +1450,15 @@ fn dispatchMulMatNoMSplit(
                     var picked_a_norm1: f32 = 0;
 
                     // Scratch buffers reused across probes.
-                    const host_b = ctx.allocator.alloc(f32, K) catch return;
+                    const host_b = ctx.allocator.alloc(f32, K) catch |err| {
+                        std.log.debug("matmul.p021_check: alloc host_b skipped: {s}", .{@errorName(err)});
+                        return;
+                    };
                     defer ctx.allocator.free(host_b);
-                    const host_a = ctx.allocator.alloc(f16, K) catch return;
+                    const host_a = ctx.allocator.alloc(f16, K) catch |err| {
+                        std.log.debug("matmul.p021_check: alloc host_a skipped: {s}", .{@errorName(err)});
+                        return;
+                    };
                     defer ctx.allocator.free(host_a);
 
                     for (0..cy_limit) |cy_probe| {
@@ -1459,7 +1466,7 @@ fn dispatchMulMatNoMSplit(
                         if (cx_probe >= channels_x) continue;
 
                         const b_off = base_b + @as(u64, @intCast(cy_probe)) * @as(u64, @intCast(s1.strides[2]));
-                        buffer.bufferRead(buf_b, b_off, @ptrCast(host_b.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch continue;
+                        buffer.bufferRead(buf_b, b_off, @ptrCast(host_b.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch |err| return h.logAndMapSyncError("matmul.p021_check.read_b", err);
 
                         var b_norm1: f32 = 0;
                         var b_min: f32 = host_b[0];
@@ -1484,7 +1491,7 @@ fn dispatchMulMatNoMSplit(
                             const a_off = base_a +
                                 @as(u64, @intCast(m_probe)) * @as(u64, @intCast(s0.strides[1])) +
                                 @as(u64, @intCast(cx_probe)) * @as(u64, @intCast(s0.strides[2]));
-                            buffer.bufferRead(buf_a, a_off, @ptrCast(host_a.ptr), @as(u64, @intCast(K * @sizeOf(f16)))) catch continue;
+                            buffer.bufferRead(buf_a, a_off, @ptrCast(host_a.ptr), @as(u64, @intCast(K * @sizeOf(f16)))) catch |err| return h.logAndMapSyncError("matmul.p021_check.read_a", err);
 
                             var a_norm1: f32 = 0;
                             for (host_a) |v| a_norm1 += @abs(@as(f32, v));
@@ -1504,7 +1511,7 @@ fn dispatchMulMatNoMSplit(
                                 std.debug.print(
                                     "p021-check dbg: A(K) near-zero? op0={} base_a={} view_offs={} stride1={} stride2={} a_off={} a_norm1={d:.6} a_min={d:.6} a_max={d:.6} a0=[{d:.6},{d:.6},{d:.6},{d:.6}] (cy={} cx={} m={}) | buf_a={x} buf_b={x} buf_d={x} | s0_ptr={x} s0_view_src={x} s0_view_src2={x}\n",
                                     .{
-                                        @intFromEnum(s0.op),
+                                        @backingInt(s0.op),
                                         base_a,
                                         s0.view_offs,
                                         s0.strides[1],
@@ -1520,9 +1527,9 @@ fn dispatchMulMatNoMSplit(
                                         cy_probe,
                                         cx_probe,
                                         m_probe,
-                                        @intFromEnum(buf_a.buffer),
-                                        @intFromEnum(buf_b.buffer),
-                                        @intFromEnum(buf_d.buffer),
+                                        @backingInt(buf_a.buffer),
+                                        @backingInt(buf_b.buffer),
+                                        @backingInt(buf_d.buffer),
                                         @intFromPtr(s0),
                                         s0_view_src_ptr,
                                         s0_view_src2_ptr,
@@ -1563,7 +1570,7 @@ fn dispatchMulMatNoMSplit(
                         @as(u64, @intCast(m)) * @as(u64, @intCast(dst.strides[0])) +
                         @as(u64, @intCast(cy)) * @as(u64, @intCast(dst.strides[1]));
                     var out_gpu: f32 = 0;
-                    buffer.bufferRead(buf_d, dst_off, @ptrCast(&out_gpu), @sizeOf(f32)) catch return;
+                    buffer.bufferRead(buf_d, dst_off, @ptrCast(&out_gpu), @sizeOf(f32)) catch |err| return h.logAndMapSyncError("matmul.p021_check.read_d", err);
 
                     const diff = @abs(out_gpu - out_cpu);
                     std.debug.print(
@@ -1646,6 +1653,7 @@ fn dispatchMulMatNoMSplit(
                             var gpu_bytes: [8]u8 = undefined;
                             buffer.bufferRead(gpu_buf, offset, &gpu_bytes, 8) catch |err| {
                                 std.debug.print("DEBUG_GPU_READ: Failed to read GPU buffer: {}\n", .{err});
+                                return OpError.SyncFailed;
                             };
                             std.debug.print("DEBUG_GPU_VERIFY: GPU data first 8 bytes: {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2} {x:0>2}\n", .{
                                 gpu_bytes[0], gpu_bytes[1], gpu_bytes[2], gpu_bytes[3],
@@ -1695,6 +1703,7 @@ fn dispatchMulMatNoMSplit(
                         const byte_slice = std.mem.sliceAsBytes(gpu_input_f32[0..read_count]);
                         buffer.bufferRead(gpu_input_buf, input_offset, byte_slice.ptr, read_count * @sizeOf(f32)) catch |err| {
                             std.debug.print("DEBUG_GPU_INPUT_READ: Failed to read GPU input buffer: {}\n", .{err});
+                            return OpError.SyncFailed;
                         };
                         std.debug.print("DEBUG_GPU_INPUT: buffer={x} offset={} tensor_ptr={x} First {} f32: ", .{ @intFromPtr(gpu_input_buf), input_offset, @intFromPtr(s1), read_count });
                         for (0..read_count) |i| {
@@ -1719,7 +1728,6 @@ fn dispatchMulMatNoMSplit(
         const cols: u32 = @intCast(ne11);
 
         // For NC path: compute strides in vendor format (elements for f16, bytes/sizeof for others)
-        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_mul_mat_vec_nc_f16_f32
         // NOTE: These will be recalculated later if using scratch buffers
         var row_stride_x = if (use_nc_path) @as(u32, @intCast(s0.strides[1] / @sizeOf(f16))) else 0;
         var channel_stride_x = if (use_nc_path) @as(u32, @intCast(s0.strides[2] / @sizeOf(f16))) else 0;
@@ -1775,6 +1783,7 @@ fn dispatchMulMatNoMSplit(
             dst_type == .f32 and
             s1.is_contiguous() and
             dev.integer_dot_product and
+            q8_1X4SupportsElements(tensorNElements(s1)) and
             @mod(ne11 * ne10, 4) == 0 and
             shouldUseMmvq(dev, @intCast(ne01), @intCast(ne11), @intCast(ne10), src0_type);
         if (can_try_mmvq and
@@ -1844,22 +1853,22 @@ fn dispatchMulMatNoMSplit(
                 dst_temp.buffer = null;
 
                 if (s0_temp.dims[0] > 0) {
-                    _ = buf_ctx.allocateForTensor(&s0_temp) catch return OpError.OutOfMemory;
+                    _ = buf_ctx.allocateForTensor(&s0_temp) catch |err| return h.logAndMapAllocError("mul_mat.s0_temp_alloc", err);
                     have_s0_temp = true;
                     if (s0.data != null) {
                         // Upload data for source tensors only.
-                        _ = buf_ctx.allocateAndUpload(&s0_temp) catch return OpError.OutOfMemory;
+                        _ = buf_ctx.allocateAndUpload(&s0_temp) catch |err| return h.logAndMapAllocError("mul_mat.s0_temp_upload", err);
                     }
                 }
                 if (s1_temp.dims[0] > 0) {
-                    _ = buf_ctx.allocateForTensor(&s1_temp) catch return OpError.OutOfMemory;
+                    _ = buf_ctx.allocateForTensor(&s1_temp) catch |err| return h.logAndMapAllocError("mul_mat.s1_temp_alloc", err);
                     have_s1_temp = true;
                     if (s1.data != null) {
-                        _ = buf_ctx.allocateAndUpload(&s1_temp) catch return OpError.OutOfMemory;
+                        _ = buf_ctx.allocateAndUpload(&s1_temp) catch |err| return h.logAndMapAllocError("mul_mat.s1_temp_upload", err);
                     }
                 }
                 if (dst_temp.dims[0] > 0) {
-                    _ = buf_ctx.allocateForTensor(&dst_temp) catch return OpError.OutOfMemory;
+                    _ = buf_ctx.allocateForTensor(&dst_temp) catch |err| return h.logAndMapAllocError("mul_mat.dst_temp_alloc", err);
                     have_dst_temp = true;
                 }
 
@@ -1877,7 +1886,6 @@ fn dispatchMulMatNoMSplit(
                 nb23 = @as(u32, @intCast(dst_temp.strides[3] / @sizeOf(f32)));
             }
         } else if (!use_nc_path and global_buf_ctx != null and (!s0_contig or !s1_contig or !dst_contig)) {
-            // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_mul_mat_vec_q_f16`
             // Non-contiguous decode-style views should be copied into contiguous scratch buffers
             // before using the regular mat-vec kernel. The NC kernel is not a generic fallback
             // for permuted tensors.
@@ -1964,7 +1972,7 @@ fn dispatchMulMatNoMSplit(
 
         if (!use_nc_path and need_regular_pre_dispatch_sync) {
             const sync_timer = startMatVecScratchStatsTimer();
-            context_mod.sync_buffers(null, ctx.compute_ctx orelse return OpError.NoDevice, false, dev.vkd orelse return OpError.NoDevice) catch return OpError.DispatchFailed;
+            context_mod.sync_buffers(null, ctx.compute_ctx orelse return OpError.NoDevice, false, dev.vkd orelse return OpError.NoDevice) catch |err| return h.logAndMapSyncError("matmul.regular_pre_sync", err);
             const sync_elapsed_ns = if (sync_timer) |t| t.read() else 0;
             recordMatVecRegularPreDispatchSyncTime(null);
             matvec_scratch_stats.regular_pre_dispatch_sync_ns += sync_elapsed_ns;
@@ -1990,7 +1998,6 @@ fn dispatchMulMatNoMSplit(
         if (use_nc_path) {
             recordMatVecNcDirectRoute();
             // NC path: use MatVecNcPushConstants with row/channel strides
-            // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_mul_mat_vec_nc_f16_f32
             const pc = push_constants.MatVecNcPushConstants{
                 .ncols_x = @intCast(K),
                 .nrows_x = @intCast(ne01),
@@ -2086,9 +2093,9 @@ fn dispatchMulMatNoMSplit(
                 const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
 
                 // Force sync
-                context_mod.ctx_end(subctx, vkd) catch return OpError.DispatchFailed;
-                context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch return OpError.DispatchFailed;
-                vkd.deviceWaitIdle(dev.device) catch return OpError.DispatchFailed;
+                context_mod.ctx_end(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.kq_nc.ctx_end", err);
+                context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("matmul.kq_nc.submit", err);
+                context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return h.logAndMapSyncError("matmul.kq_nc.deviceWaitIdle", err);
 
                 // Read KQ scores for tokens 1 and 3 (head 0)
                 // KQ tensor: [5, 5, 32, 1] with strides=[4, 20, 100, 3200]
@@ -2103,8 +2110,18 @@ fn dispatchMulMatNoMSplit(
                         const tok1_offset: u64 = dst_offset + 20; // stride[1] * 1
                         const tok3_offset: u64 = dst_offset + 60; // stride[1] * 3
 
-                        buffer.bufferRead(dst_gpu_buf, tok1_offset, std.mem.asBytes(&tok1_scores).ptr, 5 * 4) catch {};
-                        buffer.bufferRead(dst_gpu_buf, tok3_offset, std.mem.asBytes(&tok3_scores).ptr, 5 * 4) catch {};
+                        buffer.bufferRead(dst_gpu_buf, tok1_offset, std.mem.asBytes(&tok1_scores).ptr, 5 * 4) catch |err| {
+                            context_mod.ctx_begin(subctx, dev.device, vkd) catch |begin_err| {
+                                std.log.err("[KQ_SCORES_NC] ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                            };
+                            return h.logAndMapSyncError("matmul.kq_nc.read_tok1", err);
+                        };
+                        buffer.bufferRead(dst_gpu_buf, tok3_offset, std.mem.asBytes(&tok3_scores).ptr, 5 * 4) catch |err| {
+                            context_mod.ctx_begin(subctx, dev.device, vkd) catch |begin_err| {
+                                std.log.err("[KQ_SCORES_NC] ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                            };
+                            return h.logAndMapSyncError("matmul.kq_nc.read_tok3", err);
+                        };
 
                         std.debug.print("[KQ_SCORES_NC] Token 1 scores (head 0): ", .{});
                         for (tok1_scores) |val| std.debug.print("{d:.6} ", .{val});
@@ -2121,7 +2138,7 @@ fn dispatchMulMatNoMSplit(
                         }
 
                         // Restart context for subsequent operations
-                        context_mod.ctx_begin(subctx, dev.device, vkd) catch return OpError.DispatchFailed;
+                        context_mod.ctx_begin(subctx, dev.device, vkd) catch |err| return h.logAndMapSyncError("matmul.kq_nc.ctx_begin", err);
                     }
                 }
             }
@@ -2218,7 +2235,7 @@ fn dispatchMulMatNoMSplit(
                         const s1_offset = buf_ctx.getTensorOffset(s1);
                         var input_sample: [16]f32 = undefined;
 
-                        buffer.bufferRead(s1_vk_buf, s1_offset, std.mem.asBytes(&input_sample).ptr, 16 * 4) catch {};
+                        buffer.bufferRead(s1_vk_buf, s1_offset, std.mem.asBytes(&input_sample).ptr, 16 * 4) catch |err| return h.logAndMapSyncError("matmul.logits_input.read", err);
 
                         std.debug.print("DEBUG_LOGITS_INPUT: First 16 values: ", .{});
                         for (input_sample) |v| std.debug.print("{d:.4} ", .{v});
@@ -2244,8 +2261,8 @@ fn dispatchMulMatNoMSplit(
                         const col1_offset: u64 = s1_offset + 1 * ne10_u64 * 4; // Column 1 starts at ne10 elements
                         const col3_offset: u64 = s1_offset + 3 * ne10_u64 * 4; // Column 3 starts at 3*ne10 elements
 
-                        buffer.bufferRead(s1_vk_buf, col1_offset, std.mem.asBytes(&col1_data).ptr, 8 * 4) catch {};
-                        buffer.bufferRead(s1_vk_buf, col3_offset, std.mem.asBytes(&col3_data).ptr, 8 * 4) catch {};
+                        buffer.bufferRead(s1_vk_buf, col1_offset, std.mem.asBytes(&col1_data).ptr, 8 * 4) catch |err| return h.logAndMapSyncError("matmul.input_buf.read_col1", err);
+                        buffer.bufferRead(s1_vk_buf, col3_offset, std.mem.asBytes(&col3_data).ptr, 8 * 4) catch |err| return h.logAndMapSyncError("matmul.input_buf.read_col3", err);
 
                         std.debug.print("DEBUG_INPUT_BUFFER: Column 1 first 8: ", .{});
                         for (col1_data) |v| std.debug.print("{d:.4} ", .{v});
@@ -2357,16 +2374,21 @@ fn dispatchMulMatNoMSplit(
             const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
 
             // Force sync
-            context_mod.ctx_end(subctx, vkd) catch return OpError.DispatchFailed;
-            context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch return OpError.DispatchFailed;
-            vkd.deviceWaitIdle(dev.device) catch return OpError.DispatchFailed;
+            context_mod.ctx_end(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.logits_out.ctx_end", err);
+            context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("matmul.logits_out.submit", err);
+            context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return h.logAndMapSyncError("matmul.logits_out.deviceWaitIdle", err);
 
             if (global_buf_ctx) |buf_ctx| {
                 if (buf_ctx.getTensorBuffer(dst)) |dst_gpu_buf| {
                     const dst_offset = buf_ctx.getTensorOffset(dst);
                     var logits_sample: [16]f32 = undefined;
 
-                    buffer.bufferRead(dst_gpu_buf, dst_offset, std.mem.asBytes(&logits_sample).ptr, 16 * 4) catch {};
+                    buffer.bufferRead(dst_gpu_buf, dst_offset, std.mem.asBytes(&logits_sample).ptr, 16 * 4) catch |err| {
+                        context_mod.ctx_begin(subctx, dev.device, vkd) catch |begin_err| {
+                            std.log.err("DEBUG_LOGITS_OUTPUT: ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                        };
+                        return h.logAndMapSyncError("matmul.logits_out.read", err);
+                    };
 
                     std.debug.print("DEBUG_LOGITS_OUTPUT: First 16 logits: ", .{});
                     for (logits_sample) |v| std.debug.print("{d:.4} ", .{v});
@@ -2381,7 +2403,7 @@ fn dispatchMulMatNoMSplit(
                     }
 
                     // Restart context
-                    context_mod.ctx_begin(subctx, dev.device, vkd) catch return OpError.DispatchFailed;
+                    context_mod.ctx_begin(subctx, dev.device, vkd) catch |err| return h.logAndMapSyncError("matmul.logits_out.ctx_begin", err);
                 }
             }
         }
@@ -2401,9 +2423,9 @@ fn dispatchMulMatNoMSplit(
             const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
 
             // Force sync
-            context_mod.ctx_end(subctx, vkd) catch return OpError.DispatchFailed;
-            context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch return OpError.DispatchFailed;
-            vkd.deviceWaitIdle(dev.device) catch return OpError.DispatchFailed;
+            context_mod.ctx_end(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.kq.ctx_end", err);
+            context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("matmul.kq.submit", err);
+            context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return h.logAndMapSyncError("matmul.kq.deviceWaitIdle", err);
 
             // Read KQ scores for tokens 1 and 3 (head 0)
             // KQ tensor: [5, 5, 32, 1] with strides=[4, 20, 100, 3200]
@@ -2418,18 +2440,22 @@ fn dispatchMulMatNoMSplit(
 
                     // Read token 1 scores: offset = 1 * stride[1] = 1 * 20 = 20 bytes
                     const tok1_offset = dst_offset + 20;
-                    buffer.bufferRead(dst_gpu_buf, tok1_offset, std.mem.asBytes(&tok1_scores).ptr, 20) catch {
-                        std.debug.print("[KQ_MATMUL] Failed to read token 1 scores\n", .{});
-                        context_mod.ctx_begin(subctx, dev.device, vkd) catch return;
-                        return;
+                    buffer.bufferRead(dst_gpu_buf, tok1_offset, std.mem.asBytes(&tok1_scores).ptr, 20) catch |err| {
+                        std.debug.print("[KQ_MATMUL] Failed to read token 1 scores: {s}\n", .{@errorName(err)});
+                        context_mod.ctx_begin(subctx, dev.device, vkd) catch |begin_err| {
+                            std.log.err("[KQ_MATMUL] ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                        };
+                        return OpError.SyncFailed;
                     };
 
                     // Read token 3 scores: offset = 3 * stride[1] = 3 * 20 = 60 bytes
                     const tok3_offset = dst_offset + 60;
-                    buffer.bufferRead(dst_gpu_buf, tok3_offset, std.mem.asBytes(&tok3_scores).ptr, 20) catch {
-                        std.debug.print("[KQ_MATMUL] Failed to read token 3 scores\n", .{});
-                        context_mod.ctx_begin(subctx, dev.device, vkd) catch return;
-                        return;
+                    buffer.bufferRead(dst_gpu_buf, tok3_offset, std.mem.asBytes(&tok3_scores).ptr, 20) catch |err| {
+                        std.debug.print("[KQ_MATMUL] Failed to read token 3 scores: {s}\n", .{@errorName(err)});
+                        context_mod.ctx_begin(subctx, dev.device, vkd) catch |begin_err| {
+                            std.log.err("[KQ_MATMUL] ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                        };
+                        return OpError.SyncFailed;
                     };
 
                     std.debug.print("[KQ_MATMUL] Token 1 attention scores (head 0, 5 keys): ", .{});
@@ -2444,7 +2470,7 @@ fn dispatchMulMatNoMSplit(
                         std.debug.print("[KQ_MATMUL] Attention scores are DIFFERENT (correct!)\n", .{});
                     }
 
-                    context_mod.ctx_begin(subctx, dev.device, vkd) catch return;
+                    context_mod.ctx_begin(subctx, dev.device, vkd) catch |err| return h.logAndMapSyncError("matmul.kq.ctx_begin", err);
                 }
             }
         }
@@ -2455,9 +2481,9 @@ fn dispatchMulMatNoMSplit(
             const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
 
             // Force sync to ensure shader completes
-            context_mod.ctx_end(subctx, vkd) catch return OpError.DispatchFailed;
-            context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch return OpError.DispatchFailed;
-            vkd.deviceWaitIdle(dev.device) catch return OpError.DispatchFailed;
+            context_mod.ctx_end(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.shader_out.ctx_end", err);
+            context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("matmul.shader_out.submit", err);
+            context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return h.logAndMapSyncError("matmul.shader_out.deviceWaitIdle", err);
 
             // Read back first 10 elements from each column
             if (global_buf_ctx) |buf_ctx| {
@@ -2468,7 +2494,12 @@ fn dispatchMulMatNoMSplit(
                     std.debug.print("SHADER_OUTPUT_CHECK (5 columns):\n", .{});
                     for (0..5) |col| {
                         const col_offset = dst_offset + col * 151936 * 4; // 151936 f32 per column
-                        buffer.bufferRead(dst_gpu_buf, col_offset, std.mem.sliceAsBytes(output_samples[0..]).ptr, 10 * @sizeOf(f32)) catch continue;
+                        buffer.bufferRead(dst_gpu_buf, col_offset, std.mem.sliceAsBytes(output_samples[0..]).ptr, 10 * @sizeOf(f32)) catch |err| {
+                            context_mod.ctx_begin(subctx, dev.device, vkd) catch |begin_err| {
+                                std.log.err("SHADER_OUTPUT_CHECK: ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                            };
+                            return h.logAndMapSyncError("matmul.shader_out.read", err);
+                        };
 
                         std.debug.print("  Column {}: ", .{col});
                         for (0..10) |i| {
@@ -2480,7 +2511,7 @@ fn dispatchMulMatNoMSplit(
             }
 
             // Restart context for next operations
-            context_mod.ctx_begin(subctx, dev.device, vkd) catch return OpError.DispatchFailed;
+            context_mod.ctx_begin(subctx, dev.device, vkd) catch |err| return h.logAndMapSyncError("matmul.shader_out.ctx_begin", err);
         }
 
         if (do_vsoftmax_trace) {
@@ -2542,6 +2573,60 @@ fn dispatchMulMatNoMSplit(
     var scratch_s0: graph.GgmlTensor = undefined;
     var scratch_s1: graph.GgmlTensor = undefined;
 
+    // Vendor parity: BF16 matmul kernels are BF16 x BF16 with F32 accumulate.
+    // BF16 weights in Qwen4 (indexer/head projections) multiply F32 activations,
+    // so convert the RHS to a contiguous BF16 scratch buffer first. Passing the
+    // F32 activation bytes directly to the BF16 shader produced huge/NaN values.
+    if (src0_type == .bf16 and dst_type == .f32) {
+        effective_src0_type = .bf16;
+        if (src1_type != .bf16 or !mat_s1_contig) {
+            if (getPipelineForMulMat(ctx, .bf16, .bf16, @intCast(ne01), @intCast(ne11), @intCast(ne00)) == null) {
+                return dispatchMulMatFallbackChunks(ctx, s0, s1, dst);
+            }
+            _ = global_buf_ctx orelse return OpError.NoDevice;
+            const vkd = dev.vkd orelse return OpError.NoDevice;
+            const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
+            if (getPipelineForCopy(ctx, src1_type, .bf16) == null) {
+                return OpError.NoPipeline;
+            }
+            scratch_s1 = makeContigScratchAsType(s1, .BF16);
+            const scratch_size: u64 = @intCast(scratch_s1.nbytes());
+            const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
+            if (ctx.prealloc_y_need_sync) {
+                context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+                ctx.prealloc_y_need_sync = false;
+            }
+            try dispatchCopyToScratchBuffer(ctx, s1, &scratch_s1, scratch_buf, scratch_size);
+            effective_s1 = &scratch_s1;
+            effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
+            effective_src1_type = .bf16;
+            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+            if (env.getString("GGML_TRACE_MATMUL_STAGE") != null) {
+                std.debug.print(
+                    "matmul-stage: staged_bf16_rhs A({s}, contig={}) -> {s}, B({s}, contig={}) -> {s}, dims A=({},{},{},{}), B=({},{},{},{})\n",
+                    .{
+                        @tagName(src0_type),
+                        mat_s0_contig,
+                        @tagName(effective_src0_type),
+                        @tagName(src1_type),
+                        mat_s1_contig,
+                        @tagName(effective_src1_type),
+                        ne00,
+                        ne01,
+                        ne02,
+                        ne03,
+                        ne10,
+                        ne11,
+                        ne12,
+                        ne13,
+                    },
+                );
+            }
+        } else {
+            effective_src1_type = .bf16;
+        }
+    }
+
     if (can_stage_float_matmat and (!mat_s0_contig or !mat_s1_contig or src0_type != .f32 or src1_type != .f32)) {
         _ = global_buf_ctx orelse return OpError.NoDevice;
         const vkd = dev.vkd orelse return OpError.NoDevice;
@@ -2554,7 +2639,7 @@ fn dispatchMulMatNoMSplit(
             const scratch_buf = try ensureMulMatXScratchBuffer(ctx, scratch_size);
 
             if (ctx.prealloc_x_need_sync) {
-                context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+                context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
                 ctx.prealloc_x_need_sync = false;
             }
 
@@ -2571,7 +2656,7 @@ fn dispatchMulMatNoMSplit(
             const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
 
             if (ctx.prealloc_y_need_sync) {
-                context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+                context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
                 ctx.prealloc_y_need_sync = false;
             }
 
@@ -2583,7 +2668,7 @@ fn dispatchMulMatNoMSplit(
         }
 
         if (staged_any) {
-            context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
 
             if (env.getString("GGML_TRACE_MATMUL_STAGE") != null) {
                 std.debug.print(
@@ -2624,15 +2709,43 @@ fn dispatchMulMatNoMSplit(
     }
 
     const p = p_mat.?;
+    if (ctx.trace_ops) {
+        const s0_name = std.mem.sliceTo(&s0.name, 0);
+        const s1_name = std.mem.sliceTo(&s1.name, 0);
+        const dst_name = std.mem.sliceTo(&dst.name, 0);
+        std.log.debug(
+            "vk matmul dispatch: shader={s} types={s}/{s}->{s} A='{s}' dims={any} strides={any} B='{s}' dims={any} strides={any} D='{s}' dims={any} dispatch=[{},{},{}]",
+            .{
+                p.name,
+                @tagName(effective_src0_type),
+                @tagName(effective_src1_type),
+                @tagName(dst_type),
+                s0_name,
+                s0.dims,
+                s0.strides,
+                s1_name,
+                s1.dims,
+                s1.strides,
+                dst_name,
+                dst.dims,
+                ne0,
+                ne1,
+                ne12 * ne13,
+            },
+        );
+    }
 
     const effective_src0_type_size = getTypeSize(effective_src0_type);
     const effective_src1_type_size = getTypeSize(effective_src1_type);
-    const effective_stride_a: u32 = if (effective_src0_type == .f32 or effective_src0_type == .f16)
+    const effective_stride_a: u32 = if (effective_src0_type == .f32 or effective_src0_type == .f16 or effective_src0_type == .bf16)
         strideInElements(effective_s0.strides[1], effective_src0_type_size)
     else
-        @intCast(ne00);
+        std.math.cast(u32, ne00) orelse return OpError.InvalidTensor;
     const effective_stride_b: u32 = strideInElements(effective_s1.strides[1], effective_src1_type_size);
-    const effective_batch_stride_a: u32 = strideInElements(effective_s0.strides[2], effective_src0_type_size);
+    const effective_batch_stride_a: u32 = if (effective_src0_type == .f32 or effective_src0_type == .f16 or effective_src0_type == .bf16)
+        strideInElements(effective_s0.strides[2], effective_src0_type_size)
+    else
+        std.math.cast(u32, std.math.mul(i64, ne00, ne01) catch return OpError.InvalidTensor) orelse return OpError.InvalidTensor; // quantized rows are block-packed: stride is in logical elements
     const effective_batch_stride_b: u32 = strideInElements(effective_s1.strides[2], effective_src1_type_size);
 
     // Initialize push constants
@@ -2684,7 +2797,6 @@ fn dispatchMulMatNoMSplit(
 }
 
 /// Dispatch matrix multiplication with expert routing (MoE)
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_mul_mat_id` (line 7543)
 ///
 /// This is used for Mixture of Experts (MoE) models where different tokens
 /// are routed to different expert matrices based on routing indices.
@@ -2805,6 +2917,7 @@ pub fn dispatchMulMatId(
     const quantize_y_available = global_buf_ctx != null and
         shouldUseMulMatIdQuantizeY(dev, src0_type, @intCast(ne01), s1, src1_type, dst_type) and
         quantized_pipeline != null and
+        pipelineHasFullOutputTiles(quantized_pipeline, @intCast(ne01), @intCast(nei1)) and
         getPipelineForQuantizeQ8_1(ctx) != null;
 
     const dispatch_per_expert_slot = shouldDispatchMulMatIdPerExpertSlot(
@@ -2859,18 +2972,17 @@ pub fn dispatchMulMatId(
     var selected_pipeline: ?*pipeline.VkPipeline = direct_pipeline;
 
     if (quantize_y_available) {
-        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
         // `ggml_vk_mul_mat_id_q_f16` quantize_y path for the current local
         // Q8_1-backed matrix-id family.
         scratch_s1 = makeContigScratchAsType(s1, .Q8_1);
         const scratch_size: u64 = @intCast(scratch_s1.nbytes());
         const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
         if (ctx.prealloc_y_need_sync) {
-            context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
             ctx.prealloc_y_need_sync = false;
         }
         try dispatchQuantizeQ8_1ToScratchBuffer(ctx, s1, scratch_buf, scratch_size);
-        context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+        context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
         effective_s1 = &scratch_s1;
         effective_src1_type = .q8_1;
         effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
@@ -2881,7 +2993,6 @@ pub fn dispatchMulMatId(
         src1_type,
         staged_bf16_pipeline != null,
     )) {
-        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
         // current local `y_non_contig` / `qy_needs_dequant` subset for
         // BF16-weight matrix-id when the RHS is F32 and must be normalized
         // into a padded BF16 scratch before dispatch.
@@ -2891,11 +3002,11 @@ pub fn dispatchMulMatId(
         const scratch_size: u64 = @intCast(scratch_s1.nbytes());
         const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
         if (ctx.prealloc_y_need_sync) {
-            context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
             ctx.prealloc_y_need_sync = false;
         }
         try dispatchCopyToScratchBuffer(ctx, s1, &scratch_s1, scratch_buf, scratch_size);
-        context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+        context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
         effective_s1 = &scratch_s1;
         effective_src1_type = .bf16;
         effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
@@ -2908,7 +3019,6 @@ pub fn dispatchMulMatId(
         direct_pipeline != null,
         staged_f16_pipeline != null,
     )) {
-        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
         // local `qy_needs_dequant` subset for matrix-id, using the existing
         // F16 copy path and padded-N scratch allocation.
         const staged_pipeline = staged_f16_pipeline orelse return OpError.NoPipeline;
@@ -2917,11 +3027,11 @@ pub fn dispatchMulMatId(
         const scratch_size: u64 = @intCast(scratch_s1.nbytes());
         const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
         if (ctx.prealloc_y_need_sync) {
-            context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
             ctx.prealloc_y_need_sync = false;
         }
         try dispatchCopyToScratchBuffer(ctx, s1, &scratch_s1, scratch_buf, scratch_size);
-        context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+        context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
         effective_s1 = &scratch_s1;
         effective_src1_type = .f16;
         effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
@@ -2935,13 +3045,29 @@ pub fn dispatchMulMatId(
     const src0_type_size = getTypeSize(src0_type);
     const effective_src1_type_size = getTypeSize(effective_src1_type);
     const dst_type_size = getTypeSize(dst_type);
-    const stride_a_id = strideInElements(s0.strides[1], src0_type_size);
-    const stride_b_id = strideInElements(effective_s1.strides[1], effective_src1_type_size);
+    const src0_is_quantized = src0_type.isQuantized();
+    const effective_src1_is_quantized = effective_src1_type.isQuantized();
+    // Vendor matmul-id shaders address A/B in logical elements even for
+    // block-quantized types (Q8_1 RHS after quantize_y, quantized expert weights).
+    // Dividing a block-packed stride by the block type_size yields blocks instead
+    // of elements, so use the logical row/batch strides for quantized operands.
+    const stride_a_id: u32 = if (src0_is_quantized)
+        std.math.cast(u32, ne10) orelse return OpError.InvalidTensor
+    else
+        strideInElements(s0.strides[1], src0_type_size);
+    const stride_b_id: u32 = if (effective_src1_is_quantized)
+        std.math.cast(u32, ne10) orelse return OpError.InvalidTensor
+    else
+        strideInElements(effective_s1.strides[1], effective_src1_type_size);
     const stride_d_id = strideInElements(dst.strides[1], dst_type_size);
-    const batch_stride_b_id: u32 = if (staged_src1_to_lowp)
-        @intCast(ne10 * ne11)
+    const batch_stride_b_id: u32 = if (staged_src1_to_lowp or effective_src1_is_quantized)
+        std.math.cast(u32, std.math.mul(i64, ne10, ne11) catch return OpError.InvalidTensor) orelse return OpError.InvalidTensor
     else
         strideInElements(effective_s1.strides[2], effective_src1_type_size);
+    const batch_stride_a_id: u32 = if (src0_is_quantized)
+        std.math.cast(u32, std.math.mul(i64, ne10, ne01) catch return OpError.InvalidTensor) orelse return OpError.InvalidTensor
+    else
+        strideInElements(s0.strides[2], src0_type_size);
 
     // Get pipeline for MoE matmul
     const p = selected_pipeline orelse
@@ -2981,7 +3107,6 @@ pub fn dispatchMulMatId(
     }
 
     // Initialize push constants for mul_mat_id
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_matmul_id
     // Vendor dispatch: { m, nei1, n_as } where n_as = ne02 (expert count)
     // Vendor pc: { M, N, K, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, nei0, nei1, nbi1, ne11, padded_N }
     const pc = push_constants.MatMatIdPushConstants{
@@ -2991,7 +3116,7 @@ pub fn dispatchMulMatId(
         .stride_a = stride_a_id,
         .stride_b = stride_b_id,
         .stride_d = stride_d_id,
-        .batch_stride_a = strideInElements(s0.strides[2], src0_type_size), // Per-expert stride
+        .batch_stride_a = batch_stride_a_id, // Per-expert stride (logical elements)
         .batch_stride_b = batch_stride_b_id,
         .batch_stride_d = strideInElements(dst.strides[2], dst_type_size),
         .nei0 = @intCast(nei0),
@@ -3143,12 +3268,12 @@ fn dispatchMulMatVecId(
         const scratch_buf = try ensureMulMatXScratchBuffer(ctx, scratch_size);
 
         if (ctx.prealloc_x_need_sync) {
-            context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
             ctx.prealloc_x_need_sync = false;
         }
 
         try dispatchCopyToScratchBuffer(ctx, s0, &scratch_s0, scratch_buf, scratch_size);
-        context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+        context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
         effective_s0 = &scratch_s0;
         effective_src0_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
     }
@@ -3161,12 +3286,12 @@ fn dispatchMulMatVecId(
         const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
 
         if (ctx.prealloc_y_need_sync) {
-            context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
             ctx.prealloc_y_need_sync = false;
         }
 
         try dispatchQuantizeQ8_1ToScratchBuffer(ctx, s1, scratch_buf, scratch_size);
-        context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+        context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
         effective_s1 = &scratch_s1;
         effective_src1_type = .q8_1;
         effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
@@ -3277,7 +3402,7 @@ fn dispatchQuantizeQ8_1(
     };
 
     try dispatchPipeline(ctx, p, &descriptor_infos, std.mem.asBytes(&pc), .{ pc.ne, 1, 1 });
-    context_mod.sync_buffers(null, subctx, false, vkd) catch return OpError.DispatchFailed;
+    context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("quantize_q8_1.sync_buffers", err);
 }
 
 // ============================================================================
@@ -3361,6 +3486,28 @@ test "shouldUseMatVecNcPath rejects unrelated permuted source0" {
 test "matVecNcDispatchElements matches vendor contract" {
     try testing.expectEqual(@as([3]u32, .{ 1, 5, 1 }), matVecNcDispatchElements(5, 1, 1));
     try testing.expectEqual(@as([3]u32, .{ 3, 64, 8 }), matVecNcDispatchElements(64, 3, 8));
+}
+
+test "Q8_1 x4 quantization only accepts complete 128-element packs" {
+    try std.testing.expect(q8_1X4SupportsElements(128));
+    try std.testing.expect(q8_1X4SupportsElements(256));
+    try std.testing.expect(!q8_1X4SupportsElements(160));
+    try std.testing.expect(!q8_1X4SupportsElements(0));
+}
+
+test "Q8_1 matrix routes require complete output tiles" {
+    var quantized_pipeline = pipeline.VkPipeline{
+        .name = "matmul_q5_k_q8_1",
+        .push_constant_size = 0,
+        .parameter_count = 0,
+        .wg_denoms = .{ 32, 32, 1 },
+        .alignment = 1,
+    };
+
+    try std.testing.expect(pipelineHasFullOutputTiles(&quantized_pipeline, 8192, 32));
+    try std.testing.expect(!pipelineHasFullOutputTiles(&quantized_pipeline, 8192, 12));
+    try std.testing.expect(!pipelineHasFullOutputTiles(&quantized_pipeline, 8193, 32));
+    try std.testing.expect(!pipelineHasFullOutputTiles(null, 8192, 32));
 }
 
 test "selectMatVecFallbackChunkCols honors alignment and batch gating" {
@@ -3589,7 +3736,9 @@ test "shouldUseMulMatIdQuantizeY matches vendor base restrictions" {
     const ctx = try ggml.ggml_init(allocator, .{ .mem_size = 1024 * 1024, .no_alloc = false, .pool_allocator = null });
     defer ggml.ggml_free(ctx);
 
-    const src1 = ggml.ggml_new_tensor_3d(ctx, .F32, 32, 2, 1);
+    // 128 elements keeps the local Q8_1 X4 scratch constraint (ne % 128 == 0) satisfied so
+    // this test exercises only the vendor base restrictions.
+    const src1 = ggml.ggml_new_tensor_3d(ctx, .F32, 32, 4, 1);
     var dev: device_mod.VkDevice = undefined;
     dev.mmvq_mode = 1;
     dev.integer_dot_product = true;
@@ -4260,12 +4409,7 @@ test "dispatchMulMat mat-mat q6_kxf32" {
         }
     }
 
-    const BlockQ6K = extern struct {
-        ql: [128]u8,
-        qh: [64]u8,
-        scales: [16]i8,
-        d: f16,
-    };
+    const BlockQ6K = @import("../../../../types.zig").BlockQ6_K;
 
     for (0..M) |m| {
         const row = host_w[m * row_bytes ..][0..row_bytes];

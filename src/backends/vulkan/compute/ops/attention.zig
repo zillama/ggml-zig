@@ -1,7 +1,6 @@
 // Attention Operation Implementations
 //
 // diag_mask_inf, softmax, rope, flash_attn
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 //
 // Refactor: moved attention dispatchers from `src/ggml/backends/vulkan/compute/op_impl.zig` -> `src/ggml/backends/vulkan/compute/ops/attention.zig`
 // Reason: isolate attention-related ops and shrink `op_impl.zig` for incremental extraction.
@@ -35,7 +34,6 @@ const dispatchPipeline = h.dispatchPipeline;
 const opDispatchF32 = h.opDispatchF32;
 
 /// Dispatch diagonal mask operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_diag_mask_inf` (line 10087)
 pub fn dispatchDiagMaskInf(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -161,12 +159,12 @@ pub fn dispatchDiagMaskInf(
             const vkd = trace_dev.vkd orelse return OpError.NoDevice;
             const compute_ctx = ctx.compute_ctx orelse return OpError.NoDevice;
 
-            context_mod.ctx_end(compute_ctx, vkd) catch {};
+            context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("diagmask.ctx_end", err);
             context_mod.execute_staging_inputs(compute_ctx);
-            context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch {};
-            vkd.deviceWaitIdle(trace_dev.device) catch {};
-            context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch {};
-            context_mod.sync_buffers(null, compute_ctx, false, vkd) catch {};
+            context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("diagmask.submit", err);
+            context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("diagmask.deviceWaitIdle", err);
+            context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("diagmask.ctx_begin", err);
+            context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("diagmask.sync_buffers", err);
 
             const dst_type = toVkType(dst.type_);
             if (!(dst_type == .f32 or dst_type == .f16)) return;
@@ -178,12 +176,18 @@ pub fn dispatchDiagMaskInf(
                 const K: usize = @intCast(dst.dims[0]);
                 if (K == 0) return;
 
-                var host = ctx.allocator.alloc(f32, K) catch return;
+                var host = ctx.allocator.alloc(f32, K) catch |err| {
+                    std.log.debug("diagmask.trace: alloc host skipped: {s}", .{@errorName(err)});
+                    return;
+                };
                 defer ctx.allocator.free(host);
 
                 // Check all heads for position 0 value
                 const n_heads: u64 = @intCast(dst.dims[2]);
-                var pos0_vals = ctx.allocator.alloc(f32, @intCast(n_heads)) catch return;
+                var pos0_vals = ctx.allocator.alloc(f32, @intCast(n_heads)) catch |err| {
+                    std.log.debug("diagmask.trace: alloc pos0_vals skipped: {s}", .{@errorName(err)});
+                    return;
+                };
                 defer ctx.allocator.free(pos0_vals);
 
                 for (0..@intCast(n_heads)) |head_idx| {
@@ -191,10 +195,10 @@ pub fn dispatchDiagMaskInf(
                     const dst_elem: u64 = if (dst_type == .f16) 2 else 4;
                     if (@as(u64, @intCast(dst.strides[0])) == dst_elem) {
                         if (dst_type == .f32) {
-                            buffer.bufferRead(buf_d, head_base, @ptrCast(&pos0_vals[head_idx]), @sizeOf(f32)) catch continue;
+                            buffer.bufferRead(buf_d, head_base, @ptrCast(&pos0_vals[head_idx]), @sizeOf(f32)) catch |err| return h.logAndMapSyncError("diagmask.read_pos0_f32", err);
                         } else {
                             var hv: u16 = 0;
-                            buffer.bufferRead(buf_d, head_base, @ptrCast(&hv), @sizeOf(u16)) catch continue;
+                            buffer.bufferRead(buf_d, head_base, @ptrCast(&hv), @sizeOf(u16)) catch |err| return h.logAndMapSyncError("diagmask.read_pos0_f16", err);
                             pos0_vals[head_idx] = @as(f32, @floatCast(@as(f16, @bitCast(hv))));
                         }
                     }
@@ -215,11 +219,14 @@ pub fn dispatchDiagMaskInf(
                 const dst_elem: u64 = if (dst_type == .f16) 2 else 4;
                 if (@as(u64, @intCast(dst.strides[0])) == dst_elem) {
                     if (dst_type == .f32) {
-                        buffer.bufferRead(buf_d, row_base, @ptrCast(host.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch return;
+                        buffer.bufferRead(buf_d, row_base, @ptrCast(host.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch |err| return h.logAndMapSyncError("diagmask.read_row_f32", err);
                     } else {
-                        const tmp = ctx.allocator.alloc(u16, K) catch return;
+                        const tmp = ctx.allocator.alloc(u16, K) catch |err| {
+                            std.log.debug("diagmask.trace: alloc tmp skipped: {s}", .{@errorName(err)});
+                            return;
+                        };
                         defer ctx.allocator.free(tmp);
-                        buffer.bufferRead(buf_d, row_base, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch return;
+                        buffer.bufferRead(buf_d, row_base, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch |err| return h.logAndMapSyncError("diagmask.read_row_f16", err);
                         for (tmp, 0..) |hval, i| host[i] = @as(f32, @floatCast(@as(f16, @bitCast(hval))));
                     }
                 } else {
@@ -227,10 +234,10 @@ pub fn dispatchDiagMaskInf(
                     while (i < K) : (i += 1) {
                         const off = row_base + @as(u64, @intCast(i)) * @as(u64, @intCast(dst.strides[0]));
                         if (dst_type == .f32) {
-                            buffer.bufferRead(buf_d, off, @ptrCast(&host[i]), @sizeOf(f32)) catch return;
+                            buffer.bufferRead(buf_d, off, @ptrCast(&host[i]), @sizeOf(f32)) catch |err| return h.logAndMapSyncError("diagmask.read_strided_f32", err);
                         } else {
                             var hval: u16 = 0;
-                            buffer.bufferRead(buf_d, off, @ptrCast(&hval), @sizeOf(u16)) catch return;
+                            buffer.bufferRead(buf_d, off, @ptrCast(&hval), @sizeOf(u16)) catch |err| return h.logAndMapSyncError("diagmask.read_strided_f16", err);
                             host[i] = @as(f32, @floatCast(@as(f16, @bitCast(hval))));
                         }
                     }
@@ -263,7 +270,6 @@ pub fn dispatchDiagMaskInf(
 }
 
 /// Dispatch softmax operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_soft_max` (line 10091)
 pub fn dispatchSoftMax(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -297,8 +303,8 @@ pub fn dispatchSoftMax(
                     align_b,
                     s0_info.offset,
                     if (align_b == 0) 0 else (s0_info.offset % align_b),
-                    @intFromEnum(s1_info.buffer) == 0,
-                    @intFromEnum(s2_info.buffer) == 0,
+                    @backingInt(s1_info.buffer) == 0,
+                    @backingInt(s2_info.buffer) == 0,
                     d_info.offset,
                     if (align_b == 0) 0 else (d_info.offset % align_b),
                     s0.view_offs,
@@ -381,7 +387,6 @@ pub fn dispatchSoftMax(
 
     // Vendor parity: softmax uses the generic row-dispatch tiling logic
     // (x/y/z decomposition) rather than a simple {nrows,1,1} dispatch.
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_op_f32` row-ops case.
     const elements = calcRowElements(@intCast(nrows_x));
 
     const pip = getPipelineForAttention(ctx, .soft_max, toVkType(s0.type_)) orelse {
@@ -391,7 +396,6 @@ pub fn dispatchSoftMax(
     // IMPORTANT: softmax shaders use fixed descriptor bindings (src0, src1, src2, dst).
     // If we compress bindings when src1/src2 are null, we shift `dst` into the wrong
     // binding slot and the shader will write to the wrong buffer.
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_op_f32`.
     const dev = ctx.device orelse return OpError.NoDevice;
     const src0_info = getBufferInfo(s0, dev);
     const src1_info = if (src1) |s1| getBufferInfo(s1, dev) else src0_info;
@@ -416,12 +420,12 @@ pub fn dispatchSoftMax(
         const vkd = trace_dev.vkd orelse return;
         const compute_ctx = ctx.compute_ctx orelse return;
 
-        context_mod.ctx_end(compute_ctx, vkd) catch {};
+        context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("softmax.check.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx);
-        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch {};
-        vkd.deviceWaitIdle(trace_dev.device) catch {};
-        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch {};
-        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch {};
+        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("softmax.check.submit", err);
+        context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("softmax.check.deviceWaitIdle", err);
+        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("softmax.check.ctx_begin", err);
+        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("softmax.check.sync_buffers", err);
 
         const src_type = toVkType(s0.type_);
         const dst_type = toVkType(dst.type_);
@@ -436,9 +440,15 @@ pub fn dispatchSoftMax(
             const K: usize = @intCast(dst.dims[0]);
             if (K == 0) return;
 
-            var host_x = ctx.allocator.alloc(f32, K) catch return;
+            var host_x = ctx.allocator.alloc(f32, K) catch |err| {
+                std.log.debug("softmax.check: alloc host_x skipped: {s}", .{@errorName(err)});
+                return;
+            };
             defer ctx.allocator.free(host_x);
-            var host_y = ctx.allocator.alloc(f32, K) catch return;
+            var host_y = ctx.allocator.alloc(f32, K) catch |err| {
+                std.log.debug("softmax.check: alloc host_y skipped: {s}", .{@errorName(err)});
+                return;
+            };
             defer ctx.allocator.free(host_y);
 
             const src_elem: u64 = if (src_type == .f16) 2 else 4;
@@ -468,11 +478,14 @@ pub fn dispatchSoftMax(
 
             if (@as(u64, @intCast(s0.strides[0])) == src_elem) {
                 if (src_type == .f32) {
-                    buffer.bufferRead(buf_s, row_base_s, @ptrCast(host_x.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch return;
+                    buffer.bufferRead(buf_s, row_base_s, @ptrCast(host_x.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch |err| return h.logAndMapSyncError("softmax.check.read_src_f32", err);
                 } else {
-                    const tmp = ctx.allocator.alloc(u16, K) catch return;
+                    const tmp = ctx.allocator.alloc(u16, K) catch |err| {
+                        std.log.debug("softmax.check: alloc src tmp skipped: {s}", .{@errorName(err)});
+                        return;
+                    };
                     defer ctx.allocator.free(tmp);
-                    buffer.bufferRead(buf_s, row_base_s, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch return;
+                    buffer.bufferRead(buf_s, row_base_s, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch |err| return h.logAndMapSyncError("softmax.check.read_src_f16", err);
                     for (tmp, 0..) |hval, i| host_x[i] = @as(f32, @floatCast(@as(f16, @bitCast(hval))));
                 }
             } else {
@@ -480,10 +493,10 @@ pub fn dispatchSoftMax(
                 while (i < K) : (i += 1) {
                     const off = row_base_s + @as(u64, @intCast(i)) * @as(u64, @intCast(s0.strides[0]));
                     if (src_type == .f32) {
-                        buffer.bufferRead(buf_s, off, @ptrCast(&host_x[i]), @sizeOf(f32)) catch return;
+                        buffer.bufferRead(buf_s, off, @ptrCast(&host_x[i]), @sizeOf(f32)) catch |err| return h.logAndMapSyncError("softmax.check.read_src_strided_f32", err);
                     } else {
                         var hval: u16 = 0;
-                        buffer.bufferRead(buf_s, off, @ptrCast(&hval), @sizeOf(u16)) catch return;
+                        buffer.bufferRead(buf_s, off, @ptrCast(&hval), @sizeOf(u16)) catch |err| return h.logAndMapSyncError("softmax.check.read_src_strided_f16", err);
                         host_x[i] = @as(f32, @floatCast(@as(f16, @bitCast(hval))));
                     }
                 }
@@ -491,11 +504,14 @@ pub fn dispatchSoftMax(
 
             if (@as(u64, @intCast(dst.strides[0])) == dst_elem) {
                 if (dst_type == .f32) {
-                    buffer.bufferRead(buf_d, row_base_d, @ptrCast(host_y.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch return;
+                    buffer.bufferRead(buf_d, row_base_d, @ptrCast(host_y.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch |err| return h.logAndMapSyncError("softmax.check.read_dst_f32", err);
                 } else {
-                    const tmp = ctx.allocator.alloc(u16, K) catch return;
+                    const tmp = ctx.allocator.alloc(u16, K) catch |err| {
+                        std.log.debug("softmax.check: alloc dst tmp skipped: {s}", .{@errorName(err)});
+                        return;
+                    };
                     defer ctx.allocator.free(tmp);
-                    buffer.bufferRead(buf_d, row_base_d, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch return;
+                    buffer.bufferRead(buf_d, row_base_d, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch |err| return h.logAndMapSyncError("softmax.check.read_dst_f16", err);
                     for (tmp, 0..) |hval, i| host_y[i] = @as(f32, @floatCast(@as(f16, @bitCast(hval))));
                 }
             } else {
@@ -503,10 +519,10 @@ pub fn dispatchSoftMax(
                 while (i < K) : (i += 1) {
                     const off = row_base_d + @as(u64, @intCast(i)) * @as(u64, @intCast(dst.strides[0]));
                     if (dst_type == .f32) {
-                        buffer.bufferRead(buf_d, off, @ptrCast(&host_y[i]), @sizeOf(f32)) catch return;
+                        buffer.bufferRead(buf_d, off, @ptrCast(&host_y[i]), @sizeOf(f32)) catch |err| return h.logAndMapSyncError("softmax.check.read_dst_strided_f32", err);
                     } else {
                         var hval: u16 = 0;
-                        buffer.bufferRead(buf_d, off, @ptrCast(&hval), @sizeOf(u16)) catch return;
+                        buffer.bufferRead(buf_d, off, @ptrCast(&hval), @sizeOf(u16)) catch |err| return h.logAndMapSyncError("softmax.check.read_dst_strided_f16", err);
                         host_y[i] = @as(f32, @floatCast(@as(f16, @bitCast(hval))));
                     }
                 }
@@ -575,7 +591,6 @@ pub fn dispatchSoftMax(
 }
 
 /// Dispatch RoPE operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_rope` (line 10176)
 pub fn dispatchRope(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -587,7 +602,6 @@ pub fn dispatchRope(
     const s1 = src1 orelse return OpError.InvalidTensor; // positions tensor
 
     // Extract rope parameters from op_params
-    // Ported from vendor (line 10182-10189)
     const n_dims: i32 = @intCast(dst.op_params[1]);
     const mode: i32 = @intCast(dst.op_params[2]);
     const n_ctx_orig: i32 = @intCast(dst.op_params[4]);
@@ -632,20 +646,17 @@ pub fn dispatchRope(
     }
 
     // Calculate correction dimensions for YaRN
-    // Ported from vendor: ggml_rope_yarn_corr_dims
     const corr_dims = calcRopeYarnCorrDims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow);
 
     // Calculate theta_scale from freq_base
     const n_dims_u: u32 = @intCast(n_dims);
     const theta_scale: f32 = std.math.pow(f32, freq_base, -2.0 / @as(f32, @floatFromInt(n_dims)));
 
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
-    // `ggml_vk_make_rope_constants` (around line 9891)
     const type_size: u32 = getTypeSize(toVkType(s0.type_));
     const nb01: u32 = @intCast(strideInElements(s0.strides[1], type_size));
     const nb02: u32 = @intCast(strideInElements(s0.strides[2], type_size));
 
-    const GGML_ROPE_TYPE_IMROPE: i32 = 40; // Ported from vendor/llama.cpp/ggml/include/ggml.h
+    const GGML_ROPE_TYPE_IMROPE: i32 = 40;
 
     // Use OpRopePushConstants which matches the shader layout
     var pc = push_constants.OpRopePushConstants{
@@ -681,7 +692,6 @@ pub fn dispatchRope(
 
     // Dispatch dimensions must match vendor (and shader indexing):
     // elements = { ggml_nrows(src0), ne00, 1 }.
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_op_f32` ROPE case.
     const nrows_u64: u64 = @intCast(s0.dims[1] * s0.dims[2] * s0.dims[3]);
     const ncols_u64: u64 = @intCast(s0.dims[0]);
     const elements: [3]u32 = .{ @intCast(nrows_u64), @intCast(ncols_u64), 1 };
@@ -699,7 +709,6 @@ pub fn dispatchRope(
 
     // Vendor rope pipelines use 5 bindings:
     //   0=data, 1=pos, 2=ff, 3=dst, 4=indices (set_rows)
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders/rope_head.glsl
     const src0_info = getBufferInfo(s0, ctx.device.?);
     const src1_info = getBufferInfo(s1, ctx.device.?);
     const src2_info = if (src2) |s2| getBufferInfo(s2, ctx.device.?) else src0_info;
@@ -723,10 +732,10 @@ pub fn dispatchRope(
         const compute_ctx = ctx.compute_ctx orelse return;
 
         // Sync GPU
-        context_mod.ctx_end(compute_ctx, vkd) catch return;
+        context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("rope.out.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx);
-        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch return;
-        vkd.deviceWaitIdle(trace_dev.device) catch return;
+        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("rope.out.submit", err);
+        context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("rope.out.deviceWaitIdle", err);
 
         if (buffer_context.getGlobalContext()) |buf_ctx| {
             if (buf_ctx.getTensorBuffer(dst)) |out_buf| {
@@ -741,15 +750,19 @@ pub fn dispatchRope(
                 var tok1_data: [4]u16 = undefined; // f16 as u16
                 var tok3_data: [4]u16 = undefined;
 
-                buffer.bufferRead(out_buf, row1_offset, std.mem.asBytes(&tok1_data).ptr, 8) catch {
-                    std.debug.print("[ROPE_OUTPUT] Failed to read token 1\n", .{});
-                    context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch return;
-                    return;
+                buffer.bufferRead(out_buf, row1_offset, std.mem.asBytes(&tok1_data).ptr, 8) catch |err| {
+                    std.log.err("[ROPE_OUTPUT] Failed to read token 1: {s}", .{@errorName(err)});
+                    context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |begin_err| {
+                        std.log.err("[ROPE_OUTPUT] ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                    };
+                    return OpError.SyncFailed;
                 };
-                buffer.bufferRead(out_buf, row3_offset, std.mem.asBytes(&tok3_data).ptr, 8) catch {
-                    std.debug.print("[ROPE_OUTPUT] Failed to read token 3\n", .{});
-                    context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch return;
-                    return;
+                buffer.bufferRead(out_buf, row3_offset, std.mem.asBytes(&tok3_data).ptr, 8) catch |err| {
+                    std.log.err("[ROPE_OUTPUT] Failed to read token 3: {s}", .{@errorName(err)});
+                    context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |begin_err| {
+                        std.log.err("[ROPE_OUTPUT] ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                    };
+                    return OpError.SyncFailed;
                 };
 
                 std.debug.print("[ROPE_OUTPUT] Token 1 (head 0, row 8) first 4 f16: ", .{});
@@ -764,7 +777,7 @@ pub fn dispatchRope(
                     std.debug.print("[ROPE_OUTPUT] ROPE outputs are DIFFERENT for tokens 1 and 3 (correct!)\n", .{});
                 }
 
-                context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch return;
+                context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("rope.out.ctx_begin", err);
             }
         }
     }
@@ -789,12 +802,12 @@ pub fn dispatchRope(
         const compute_ctx = ctx.compute_ctx orelse return;
 
         // Flush recorded work so we can read back src/dst buffers.
-        context_mod.ctx_end(compute_ctx, vkd) catch {};
+        context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("rope.ref.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx);
-        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch {};
-        vkd.deviceWaitIdle(trace_dev.device) catch {};
-        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch {};
-        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch {};
+        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("rope.ref.submit", err);
+        context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("rope.ref.deviceWaitIdle", err);
+        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("rope.ref.ctx_begin", err);
+        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("rope.ref.sync_buffers", err);
 
         const src_type = toVkType(s0.type_);
         const dst_type = toVkType(dst.type_);
@@ -812,7 +825,7 @@ pub fn dispatchRope(
             var tmp: [4]u8 align(4) = undefined;
             const pos_idx: usize = if (pos_count == 0) 0 else (pos_count - 1);
             const pos_off: u64 = src1_info.offset + @as(u64, @intCast(pos_idx)) * @as(u64, @intCast(s1.strides[0]));
-            buffer.bufferRead(buf_pos, pos_off, &tmp, 4) catch return;
+            buffer.bufferRead(buf_pos, pos_off, &tmp, 4) catch |err| return h.logAndMapSyncError("rope.ref.read_pos", err);
             pos_i32 = (@as(*const i32, @ptrCast(&tmp))).*;
         }
 
@@ -847,9 +860,15 @@ pub fn dispatchRope(
                 base_d += tok_idx * @as(u64, @intCast(dst.strides[2]));
             }
 
-            var host_x = ctx.allocator.alloc(f32, K) catch return;
+            var host_x = ctx.allocator.alloc(f32, K) catch |err| {
+                std.log.debug("rope.check: alloc host_x skipped: {s}", .{@errorName(err)});
+                return;
+            };
             defer ctx.allocator.free(host_x);
-            var host_y = ctx.allocator.alloc(f32, K) catch return;
+            var host_y = ctx.allocator.alloc(f32, K) catch |err| {
+                std.log.debug("rope.check: alloc host_y skipped: {s}", .{@errorName(err)});
+                return;
+            };
             defer ctx.allocator.free(host_y);
 
             const src_elem: u64 = if (src_type == .f16) 2 else 4;
@@ -857,11 +876,14 @@ pub fn dispatchRope(
 
             if (@as(u64, @intCast(s0.strides[0])) == src_elem) {
                 if (src_type == .f32) {
-                    buffer.bufferRead(buf_s, base_s, @ptrCast(host_x.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch return;
+                    buffer.bufferRead(buf_s, base_s, @ptrCast(host_x.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch |err| return h.logAndMapSyncError("rope.check.read_src_f32", err);
                 } else {
-                    const tmp = ctx.allocator.alloc(u16, K) catch return;
+                    const tmp = ctx.allocator.alloc(u16, K) catch |err| {
+                        std.log.debug("rope.check: alloc src tmp skipped: {s}", .{@errorName(err)});
+                        return;
+                    };
                     defer ctx.allocator.free(tmp);
-                    buffer.bufferRead(buf_s, base_s, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch return;
+                    buffer.bufferRead(buf_s, base_s, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch |err| return h.logAndMapSyncError("rope.check.read_src_f16", err);
                     for (tmp, 0..) |hval, i| host_x[i] = @as(f32, @floatCast(@as(f16, @bitCast(hval))));
                 }
             } else {
@@ -869,10 +891,10 @@ pub fn dispatchRope(
                 while (i < K) : (i += 1) {
                     const off = base_s + @as(u64, @intCast(i)) * @as(u64, @intCast(s0.strides[0]));
                     if (src_type == .f32) {
-                        buffer.bufferRead(buf_s, off, @ptrCast(&host_x[i]), @sizeOf(f32)) catch return;
+                        buffer.bufferRead(buf_s, off, @ptrCast(&host_x[i]), @sizeOf(f32)) catch |err| return h.logAndMapSyncError("rope.check.read_src_strided_f32", err);
                     } else {
                         var hval: u16 = 0;
-                        buffer.bufferRead(buf_s, off, @ptrCast(&hval), @sizeOf(u16)) catch return;
+                        buffer.bufferRead(buf_s, off, @ptrCast(&hval), @sizeOf(u16)) catch |err| return h.logAndMapSyncError("rope.check.read_src_strided_f16", err);
                         host_x[i] = @as(f32, @floatCast(@as(f16, @bitCast(hval))));
                     }
                 }
@@ -880,11 +902,14 @@ pub fn dispatchRope(
 
             if (@as(u64, @intCast(dst.strides[0])) == dst_elem) {
                 if (dst_type == .f32) {
-                    buffer.bufferRead(buf_d, base_d, @ptrCast(host_y.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch return;
+                    buffer.bufferRead(buf_d, base_d, @ptrCast(host_y.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch |err| return h.logAndMapSyncError("rope.check.read_dst_f32", err);
                 } else {
-                    const tmp = ctx.allocator.alloc(u16, K) catch return;
+                    const tmp = ctx.allocator.alloc(u16, K) catch |err| {
+                        std.log.debug("rope.check: alloc dst tmp skipped: {s}", .{@errorName(err)});
+                        return;
+                    };
                     defer ctx.allocator.free(tmp);
-                    buffer.bufferRead(buf_d, base_d, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch return;
+                    buffer.bufferRead(buf_d, base_d, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch |err| return h.logAndMapSyncError("rope.check.read_dst_f16", err);
                     for (tmp, 0..) |hval, i| host_y[i] = @as(f32, @floatCast(@as(f16, @bitCast(hval))));
                 }
             } else {
@@ -892,10 +917,10 @@ pub fn dispatchRope(
                 while (i < K) : (i += 1) {
                     const off = base_d + @as(u64, @intCast(i)) * @as(u64, @intCast(dst.strides[0]));
                     if (dst_type == .f32) {
-                        buffer.bufferRead(buf_d, off, @ptrCast(&host_y[i]), @sizeOf(f32)) catch return;
+                        buffer.bufferRead(buf_d, off, @ptrCast(&host_y[i]), @sizeOf(f32)) catch |err| return h.logAndMapSyncError("rope.check.read_dst_strided_f32", err);
                     } else {
                         var hval: u16 = 0;
-                        buffer.bufferRead(buf_d, off, @ptrCast(&hval), @sizeOf(u16)) catch return;
+                        buffer.bufferRead(buf_d, off, @ptrCast(&hval), @sizeOf(u16)) catch |err| return h.logAndMapSyncError("rope.check.read_dst_strided_f16", err);
                         host_y[i] = @as(f32, @floatCast(@as(f16, @bitCast(hval))));
                     }
                 }
@@ -989,12 +1014,12 @@ pub fn dispatchRope(
         const vkd = trace_dev.vkd orelse return;
         const compute_ctx = ctx.compute_ctx orelse return;
 
-        context_mod.ctx_end(compute_ctx, vkd) catch {};
+        context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("rope.inv.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx);
-        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch {};
-        vkd.deviceWaitIdle(trace_dev.device) catch {};
-        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch {};
-        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch {};
+        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("rope.inv.submit", err);
+        context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("rope.inv.deviceWaitIdle", err);
+        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("rope.inv.ctx_begin", err);
+        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("rope.inv.sync_buffers", err);
 
         const src_type = toVkType(s0.type_);
         const dst_type = toVkType(dst.type_);
@@ -1010,9 +1035,15 @@ pub fn dispatchRope(
             const K: usize = @intCast(s0.dims[0]);
             if (K == 0) return;
 
-            var host_x = ctx.allocator.alloc(f32, K) catch return;
+            var host_x = ctx.allocator.alloc(f32, K) catch |err| {
+                std.log.debug("rope.check: alloc host_x skipped: {s}", .{@errorName(err)});
+                return;
+            };
             defer ctx.allocator.free(host_x);
-            var host_y = ctx.allocator.alloc(f32, K) catch return;
+            var host_y = ctx.allocator.alloc(f32, K) catch |err| {
+                std.log.debug("rope.check: alloc host_y skipped: {s}", .{@errorName(err)});
+                return;
+            };
             defer ctx.allocator.free(host_y);
 
             const src_elem: u64 = if (src_type == .f16) 2 else 4;
@@ -1020,11 +1051,14 @@ pub fn dispatchRope(
 
             if (@as(u64, @intCast(s0.strides[0])) == src_elem) {
                 if (src_type == .f32) {
-                    buffer.bufferRead(buf_s, base_s, @ptrCast(host_x.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch return;
+                    buffer.bufferRead(buf_s, base_s, @ptrCast(host_x.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch |err| return h.logAndMapSyncError("rope.check.read_src_f32", err);
                 } else {
-                    const tmp = ctx.allocator.alloc(u16, K) catch return;
+                    const tmp = ctx.allocator.alloc(u16, K) catch |err| {
+                        std.log.debug("rope.check: alloc src tmp skipped: {s}", .{@errorName(err)});
+                        return;
+                    };
                     defer ctx.allocator.free(tmp);
-                    buffer.bufferRead(buf_s, base_s, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch return;
+                    buffer.bufferRead(buf_s, base_s, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch |err| return h.logAndMapSyncError("rope.check.read_src_f16", err);
                     for (tmp, 0..) |hval, i| host_x[i] = @as(f32, @floatCast(@as(f16, @bitCast(hval))));
                 }
             } else {
@@ -1032,10 +1066,10 @@ pub fn dispatchRope(
                 while (i < K) : (i += 1) {
                     const off = base_s + @as(u64, @intCast(i)) * @as(u64, @intCast(s0.strides[0]));
                     if (src_type == .f32) {
-                        buffer.bufferRead(buf_s, off, @ptrCast(&host_x[i]), @sizeOf(f32)) catch return;
+                        buffer.bufferRead(buf_s, off, @ptrCast(&host_x[i]), @sizeOf(f32)) catch |err| return h.logAndMapSyncError("rope.check.read_src_strided_f32", err);
                     } else {
                         var hval: u16 = 0;
-                        buffer.bufferRead(buf_s, off, @ptrCast(&hval), @sizeOf(u16)) catch return;
+                        buffer.bufferRead(buf_s, off, @ptrCast(&hval), @sizeOf(u16)) catch |err| return h.logAndMapSyncError("rope.check.read_src_strided_f16", err);
                         host_x[i] = @as(f32, @floatCast(@as(f16, @bitCast(hval))));
                     }
                 }
@@ -1043,11 +1077,14 @@ pub fn dispatchRope(
 
             if (@as(u64, @intCast(dst.strides[0])) == dst_elem) {
                 if (dst_type == .f32) {
-                    buffer.bufferRead(buf_d, base_d, @ptrCast(host_y.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch return;
+                    buffer.bufferRead(buf_d, base_d, @ptrCast(host_y.ptr), @as(u64, @intCast(K * @sizeOf(f32)))) catch |err| return h.logAndMapSyncError("rope.check.read_dst_f32", err);
                 } else {
-                    const tmp = ctx.allocator.alloc(u16, K) catch return;
+                    const tmp = ctx.allocator.alloc(u16, K) catch |err| {
+                        std.log.debug("rope.check: alloc dst tmp skipped: {s}", .{@errorName(err)});
+                        return;
+                    };
                     defer ctx.allocator.free(tmp);
-                    buffer.bufferRead(buf_d, base_d, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch return;
+                    buffer.bufferRead(buf_d, base_d, @ptrCast(tmp.ptr), @as(u64, @intCast(K * @sizeOf(u16)))) catch |err| return h.logAndMapSyncError("rope.check.read_dst_f16", err);
                     for (tmp, 0..) |hval, i| host_y[i] = @as(f32, @floatCast(@as(f16, @bitCast(hval))));
                 }
             } else {
@@ -1055,10 +1092,10 @@ pub fn dispatchRope(
                 while (i < K) : (i += 1) {
                     const off = base_d + @as(u64, @intCast(i)) * @as(u64, @intCast(dst.strides[0]));
                     if (dst_type == .f32) {
-                        buffer.bufferRead(buf_d, off, @ptrCast(&host_y[i]), @sizeOf(f32)) catch return;
+                        buffer.bufferRead(buf_d, off, @ptrCast(&host_y[i]), @sizeOf(f32)) catch |err| return h.logAndMapSyncError("rope.check.read_dst_strided_f32", err);
                     } else {
                         var hval: u16 = 0;
-                        buffer.bufferRead(buf_d, off, @ptrCast(&hval), @sizeOf(u16)) catch return;
+                        buffer.bufferRead(buf_d, off, @ptrCast(&hval), @sizeOf(u16)) catch |err| return h.logAndMapSyncError("rope.check.read_dst_strided_f16", err);
                         host_y[i] = @as(f32, @floatCast(@as(f16, @bitCast(hval))));
                     }
                 }
@@ -1100,8 +1137,6 @@ pub fn dispatchRope(
 }
 
 /// Calculate YaRN correction dimensions
-/// Ported from vendor/llama.cpp/include/ggml.h: `ggml_rope_yarn_corr_dims`
-// Ported from vendor/llama.cpp/include/ggml.h: `ggml_rope_yarn_corr_dims`
 pub fn calcRopeYarnCorrDims(n_dims: i32, n_ctx_orig: i32, freq_base: f32, beta_fast: f32, beta_slow: f32) [2]f32 {
     const n_dims_f: f32 = @floatFromInt(n_dims);
     const n_ctx_orig_f: f32 = @floatFromInt(n_ctx_orig);
@@ -1117,10 +1152,6 @@ pub fn calcRopeYarnCorrDims(n_dims: i32, n_ctx_orig: i32, freq_base: f32, beta_f
 }
 
 /// Build ROPE push constants matching vendor packing and shader expectations.
-///
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:
-/// - `ggml_vk_make_rope_constants`
-/// - `ggml_vk_rope`
 pub fn makeRopePushConstants(
     src0: *graph.GgmlTensor,
     rope_node: *graph.GgmlTensor,
@@ -1155,7 +1186,7 @@ pub fn makeRopePushConstants(
     const nb01: u32 = @intCast(strideInElements(src0.strides[1], type_size));
     const nb02: u32 = @intCast(strideInElements(src0.strides[2], type_size));
 
-    const GGML_ROPE_TYPE_IMROPE: i32 = 16;
+    const GGML_ROPE_TYPE_IMROPE: i32 = 40;
 
     return push_constants.OpRopePushConstants{
         .rope_mode = @as(u32, @bitCast(mode)),
@@ -1180,7 +1211,6 @@ pub fn makeRopePushConstants(
 }
 
 /// Dispatch flash attention
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_flash_attn`
 // Refactor: simplified path selection vs vendor (no coopmat/split-k variants yet)
 // Reason: current Zig Vulkan pipeline registry only exposes a single flash-attn pipeline per kv type
 // Diff: omits vendor's split-k prealloc + reduce pipeline and coopmat path selection
@@ -1378,10 +1408,10 @@ pub fn dispatchFlashAttn(
         const compute_ctx = ctx.compute_ctx orelse return;
 
         // Sync GPU
-        context_mod.ctx_end(compute_ctx, vkd) catch return;
+        context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("attn.out.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx);
-        context_mod.submit(compute_ctx, .null_handle, vkd, dev.compute_queue.queue) catch return;
-        vkd.deviceWaitIdle(dev.device) catch return;
+        context_mod.submit(compute_ctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("attn.out.submit", err);
+        context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return h.logAndMapSyncError("attn.out.deviceWaitIdle", err);
 
         if (buffer_context.getGlobalContext()) |buf_ctx| {
             if (buf_ctx.getTensorBuffer(dst)) |out_buf| {
@@ -1396,15 +1426,19 @@ pub fn dispatchFlashAttn(
                 var tok1_data: [4]f32 = undefined;
                 var tok3_data: [4]f32 = undefined;
 
-                buffer.bufferRead(out_buf, tok1_offset, std.mem.asBytes(&tok1_data).ptr, 16) catch {
-                    std.debug.print("[ATTN_OUTPUT] Failed to read token 1\n", .{});
-                    context_mod.ctx_begin(compute_ctx, dev.device, vkd) catch return;
-                    return;
+                buffer.bufferRead(out_buf, tok1_offset, std.mem.asBytes(&tok1_data).ptr, 16) catch |err| {
+                    std.log.err("[ATTN_OUTPUT] Failed to read token 1: {s}", .{@errorName(err)});
+                    context_mod.ctx_begin(compute_ctx, dev.device, vkd) catch |begin_err| {
+                        std.log.err("[ATTN_OUTPUT] ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                    };
+                    return OpError.SyncFailed;
                 };
-                buffer.bufferRead(out_buf, tok3_offset, std.mem.asBytes(&tok3_data).ptr, 16) catch {
-                    std.debug.print("[ATTN_OUTPUT] Failed to read token 3\n", .{});
-                    context_mod.ctx_begin(compute_ctx, dev.device, vkd) catch return;
-                    return;
+                buffer.bufferRead(out_buf, tok3_offset, std.mem.asBytes(&tok3_data).ptr, 16) catch |err| {
+                    std.log.err("[ATTN_OUTPUT] Failed to read token 3: {s}", .{@errorName(err)});
+                    context_mod.ctx_begin(compute_ctx, dev.device, vkd) catch |begin_err| {
+                        std.log.err("[ATTN_OUTPUT] ctx_begin failed after read error: {s}", .{@errorName(begin_err)});
+                    };
+                    return OpError.SyncFailed;
                 };
 
                 std.debug.print("[ATTN_OUTPUT] Token 1 (head 0) first 4 f32: ", .{});
@@ -1419,7 +1453,7 @@ pub fn dispatchFlashAttn(
                     std.debug.print("[ATTN_OUTPUT] Attention outputs are DIFFERENT (correct!)\n", .{});
                 }
 
-                context_mod.ctx_begin(compute_ctx, dev.device, vkd) catch return;
+                context_mod.ctx_begin(compute_ctx, dev.device, vkd) catch |err| return h.logAndMapSyncError("attn.out.ctx_begin", err);
             }
         }
     }

@@ -1,7 +1,6 @@
 // Unary Operation Implementations
 //
 // Element-wise unary operations: sqr, sqrt, sin, cos, log, scale, clamp, and general unary ops
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 
 const std = @import("std");
 const h = @import("helpers.zig");
@@ -20,7 +19,6 @@ const OpError = h.OpError;
 // ============================================================================
 
 /// Dispatch sqr operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_sqr` (line 9697)
 pub fn dispatchSqr(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -40,7 +38,6 @@ pub fn dispatchSqr(
 }
 
 /// Dispatch sqrt operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_sqrt` (line 9701)
 pub fn dispatchSqrt(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -60,7 +57,6 @@ pub fn dispatchSqrt(
 }
 
 /// Dispatch sin operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_sin` (line 9762)
 pub fn dispatchSin(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -80,7 +76,6 @@ pub fn dispatchSin(
 }
 
 /// Dispatch cos operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_cos` (line 9766)
 pub fn dispatchCos(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -100,7 +95,6 @@ pub fn dispatchCos(
 }
 
 /// Dispatch log operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_log` (line 9770)
 pub fn dispatchLog(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -120,7 +114,6 @@ pub fn dispatchLog(
 }
 
 /// Dispatch scale operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_scale` (line 9689)
 pub fn dispatchScale(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -147,7 +140,6 @@ pub fn dispatchScale(
 }
 
 /// Dispatch clamp operation
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_clamp` (line 9780)
 pub fn dispatchClamp(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -178,7 +170,6 @@ pub fn dispatchClamp(
 // ============================================================================
 
 /// Dispatch unary operation (abs, neg, relu, gelu, silu, etc.)
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_unary` (line 10052)
 pub fn dispatchUnary(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -187,7 +178,6 @@ pub fn dispatchUnary(
     const s0 = src0 orelse return OpError.InvalidTensor;
 
     // Get unary op type from dst.op_params[0]
-    // Ported from vendor: ggml_get_unary_op(dst) returns op_params[0]
     const unary_op: u32 = @intCast(dst.op_params[0]);
 
     // Map unary op to GGML op enum
@@ -245,12 +235,12 @@ pub fn dispatchUnary(
         const vkd = trace_dev.vkd orelse return;
         const compute_ctx = ctx.compute_ctx orelse return;
 
-        context_mod.ctx_end(compute_ctx, vkd) catch {};
+        context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("unary.check.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx);
-        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch {};
-        vkd.deviceWaitIdle(trace_dev.device) catch {};
-        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch {};
-        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch {};
+        context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("unary.check.submit", err);
+        context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("unary.check.deviceWaitIdle", err);
+        context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("unary.check.ctx_begin", err);
+        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("unary.check.sync_buffers", err);
 
         const src_type = h.toVkType(s0.type_);
         const dst_type = h.toVkType(dst.type_);
@@ -266,15 +256,21 @@ pub fn dispatchUnary(
             const n_check: usize = @min(ne_dst, 1024);
             if (n_check == 0) return;
 
-            const host_x = ctx.allocator.alloc(f32, n_check) catch return;
+            const host_x = ctx.allocator.alloc(f32, n_check) catch |err| {
+                std.log.debug("unary.check: alloc host_x skipped: {s}", .{@errorName(err)});
+                return;
+            };
             defer ctx.allocator.free(host_x);
-            const host_y = ctx.allocator.alloc(f32, n_check) catch return;
+            const host_y = ctx.allocator.alloc(f32, n_check) catch |err| {
+                std.log.debug("unary.check: alloc host_y skipped: {s}", .{@errorName(err)});
+                return;
+            };
             defer ctx.allocator.free(host_y);
 
             // For elementwise ops we only validate the first logical chunk.
             // This assumes a contiguous flattened layout for the first `n_check` items.
-            buffer.bufferRead(buf_s, base_s, @ptrCast(host_x.ptr), @as(u64, @intCast(n_check * @sizeOf(f32)))) catch return;
-            buffer.bufferRead(buf_d, base_d, @ptrCast(host_y.ptr), @as(u64, @intCast(n_check * @sizeOf(f32)))) catch return;
+            buffer.bufferRead(buf_s, base_s, @ptrCast(host_x.ptr), @as(u64, @intCast(n_check * @sizeOf(f32)))) catch |err| return h.logAndMapSyncError("unary.check.read_src", err);
+            buffer.bufferRead(buf_d, base_d, @ptrCast(host_y.ptr), @as(u64, @intCast(n_check * @sizeOf(f32)))) catch |err| return h.logAndMapSyncError("unary.check.read_dst", err);
 
             var max_abs: f32 = 0;
             var max_i: usize = 0;
@@ -308,7 +304,6 @@ pub fn dispatchUnary(
 // ============================================================================
 
 /// Dispatch GLU operation (geglu, reglu, swiglu)
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_glu` (line 10056)
 pub fn dispatchGlu(
     ctx: *graph.GraphComputeContext,
     src0: ?*graph.GgmlTensor,
@@ -947,7 +942,7 @@ test "dispatchUnary: missing source returns InvalidTensor" {
     defer compute_ctx.deinit();
 
     const dst = ggml.ggml_new_tensor_1d(ctx.ggml_ctx, .F32, 4);
-    dst.op_params[0] = @intCast(@intFromEnum(ops.GgmlUnaryOp.relu));
+    dst.op_params[0] = @intCast(@backingInt(ops.GgmlUnaryOp.relu));
 
     try testing.expectError(OpError.InvalidTensor, dispatchUnary(&compute_ctx, null, dst));
 }
