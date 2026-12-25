@@ -1,5 +1,4 @@
 // Vulkan buffer allocation and management
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 // Refactor: Now uses vk.zig types instead of ?*anyopaque
 
 const std = @import("std");
@@ -49,10 +48,7 @@ fn cmdBarrierBeforeTransferRead(vkd: vk.DeviceWrapper, cmd_buf: vk.CommandBuffer
 fn cmdBarrierBeforeTransferWrite(vkd: vk.DeviceWrapper, cmd_buf: vk.CommandBuffer) void {
     // Ensure prior shader/transfer operations are complete before transfer writes.
     // Vendor parity: ggml_vk_sync_buffers is called before every copy operation.
-    const barrier = vk.MemoryBarrier{
-        .src_access_mask = .{ .shader_write = true, .shader_read = true, .transfer_write = true, .transfer_read = true },
-        .dst_access_mask = .{ .transfer_write = true },
-    };
+    const barrier = transferWriteBarrier();
     vkd.cmdPipelineBarrier(
         cmd_buf,
         .{ .compute_shader = true, .transfer = true }, // srcStageMask
@@ -62,6 +58,13 @@ fn cmdBarrierBeforeTransferWrite(vkd: vk.DeviceWrapper, cmd_buf: vk.CommandBuffe
         null,
         null,
     );
+}
+
+fn transferWriteBarrier() vk.MemoryBarrier {
+    return .{
+        .src_access_mask = .{ .shader_write = true, .shader_read = true, .transfer_write = true, .transfer_read = true },
+        .dst_access_mask = .{ .transfer_write = true },
+    };
 }
 
 fn cmdBarrierAfterTransferWrite(vkd: vk.DeviceWrapper, cmd_buf: vk.CommandBuffer) void {
@@ -138,13 +141,19 @@ const SyncStagingCache = struct {
             _ = self.map.remove(key);
 
             const new_buf = try createStagingBuffer(dev.allocator, dev, alloc_size);
-            try self.map.put(key, new_buf);
+            self.map.put(key, new_buf) catch |err| {
+                destroyBuffer(dev.allocator, new_buf);
+                return err;
+            };
             return new_buf;
         }
 
         const alloc_size = std.mem.alignForward(u64, size, 4096);
         const new_buf = try createStagingBuffer(dev.allocator, dev, alloc_size);
-        try self.map.put(key, new_buf);
+        self.map.put(key, new_buf) catch |err| {
+            destroyBuffer(dev.allocator, new_buf);
+            return err;
+        };
         return new_buf;
     }
 };
@@ -174,7 +183,72 @@ const SyncTransferResources = struct {
     cmd_pool: vk.CommandPool,
     cmd_buf: vk.CommandBuffer,
     fence: vk.Fence,
+    fence_pending: bool = false,
+    device_lost: bool = false,
+    resources_released: bool = false,
+
+    fn mapError(self: *SyncTransferResources, err: anyerror) anyerror {
+        if (err == error.DeviceLost) self.device_lost = true;
+        return mapSyncTransferError(err);
+    }
+
+    fn wait(self: *SyncTransferResources, vkd: vk.DeviceWrapper) !void {
+        if (!self.fence_pending) return;
+        _ = vkd.waitForFences(self.dev.device, &.{self.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch |err| {
+            if (err == error.DeviceLost) {
+                self.fence_pending = false;
+                self.device_lost = true;
+            }
+            return err;
+        };
+        self.fence_pending = false;
+    }
+
+    fn submitAndWait(self: *SyncTransferResources, vkd: vk.DeviceWrapper, queue: vk.Queue, submit_info: vk.SubmitInfo) !void {
+        if (self.device_lost) return error.DeviceLost;
+        try self.wait(vkd);
+
+        vkd.resetFences(self.dev.device, &.{self.fence}) catch |err| {
+            if (err == error.DeviceLost) self.device_lost = true;
+            return self.mapError(err);
+        };
+        queue_mod.submitSerialized(vkd, queue, &.{submit_info}, self.fence) catch |err| {
+            if (err == error.DeviceLost) {
+                // A device-lost submit is treated as submitted for resource lifetime.
+                self.device_lost = true;
+                self.fence_pending = true;
+                self.wait(vkd) catch |wait_err| {
+                    std.log.debug("vk sync transfer wait after DeviceLost failed: {s}", .{@errorName(wait_err)});
+                };
+                return error.DeviceLost;
+            }
+            return self.mapError(err);
+        };
+        self.fence_pending = true;
+        self.wait(vkd) catch |err| return self.mapError(err);
+    }
 };
+
+fn mapVulkanTransferError(err: anyerror) anyerror {
+    return switch (err) {
+        error.DeviceLost => error.DeviceLost,
+        error.OutOfHostMemory, error.OutOfMemory => error.OutOfHostMemory,
+        error.OutOfDeviceMemory, error.AllocationFailed => error.OutOfDeviceMemory,
+        error.VulkanError => error.VulkanError,
+        else => blk: {
+            std.log.warn("vk transfer error mapped to VulkanError: {s}", .{@errorName(err)});
+            break :blk error.VulkanError;
+        },
+    };
+}
+
+fn mapSyncTransferError(err: anyerror) anyerror {
+    return mapVulkanTransferError(err);
+}
+
+fn mapPipelinedTransferError(err: anyerror) anyerror {
+    return mapVulkanTransferError(err);
+}
 
 const SyncTransferCache = struct {
     allocator: std.mem.Allocator,
@@ -188,17 +262,42 @@ const SyncTransferCache = struct {
         };
     }
 
-    fn deinit(self: *SyncTransferCache) void {
+    fn deinit(self: *SyncTransferCache) bool {
+        var can_release_cache = true;
         var it = self.map.valueIterator();
         while (it.next()) |res_ptr| {
-            const res = res_ptr.*;
+            const res = res_ptr;
+            if (res.resources_released) continue;
 
             // Skip if vkd is not available or device handle is null
-            const vkd = res.dev.vkd orelse continue;
-            if (res.dev.device == .null_handle) continue;
-            vkd.destroyFence(res.dev.device, res.fence, null);
+            const vkd = res.dev.vkd orelse {
+                can_release_cache = false;
+                continue;
+            };
+            if (res.dev.device == .null_handle) {
+                can_release_cache = false;
+                continue;
+            }
+            res.wait(vkd) catch |err| {
+                if (res.fence_pending) {
+                    std.log.err("vk transfer: retaining sync transfer resources device={} after fence wait error={s}", .{ res.dev.idx, @errorName(err) });
+                    can_release_cache = false;
+                    continue;
+                }
+            };
+            if (res.cmd_buf != .null_handle and res.cmd_pool != .null_handle) {
+                vkd.freeCommandBuffers(res.dev.device, res.cmd_pool, &.{res.cmd_buf});
+                res.cmd_buf = .null_handle;
+            }
+            if (res.fence != .null_handle) {
+                vkd.destroyFence(res.dev.device, res.fence, null);
+                res.fence = .null_handle;
+            }
+            res.resources_released = true;
         }
+        if (!can_release_cache) return false;
         self.map.deinit();
+        return true;
     }
 
     fn getOrCreate(self: *SyncTransferCache, dev: *device_mod.VkDevice) !*SyncTransferResources {
@@ -211,9 +310,12 @@ const SyncTransferCache = struct {
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
 
         if (self.map.getPtr(key)) |existing| {
+            if (existing.device_lost) return error.DeviceLost;
+            existing.wait(dev.vkd orelse return error.NoDeviceWrapper) catch |err| return mapSyncTransferError(err);
             return existing;
         }
 
+        try self.map.ensureUnusedCapacity(1);
         const vkd = dev.vkd orelse return error.NoDeviceWrapper;
         const cmd_pool = syncQueue(dev).cmd_pool.pool_handle orelse return error.NoCommandPool;
 
@@ -224,16 +326,16 @@ const SyncTransferCache = struct {
         };
 
         var cmd_buf: vk.CommandBuffer = undefined;
-        vkd.allocateCommandBuffers(dev.device, &alloc_info, @ptrCast(&cmd_buf)) catch return error.VulkanError;
+        vkd.allocateCommandBuffers(dev.device, &alloc_info, @ptrCast(&cmd_buf)) catch |err| return mapSyncTransferError(err);
 
-        const fence = vkd.createFence(dev.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch {
+        const fence = vkd.createFence(dev.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch |err| {
             if (dev.device != .null_handle) {
                 vkd.freeCommandBuffers(dev.device, cmd_pool, &.{cmd_buf});
             }
-            return error.VulkanError;
+            return mapSyncTransferError(err);
         };
 
-        try self.map.put(key, .{
+        self.map.putAssumeCapacity(key, .{
             .dev = dev,
             .cmd_pool = cmd_pool,
             .cmd_buf = cmd_buf,
@@ -253,16 +355,23 @@ fn getGlobalSyncTransferCache(allocator: std.mem.Allocator) *SyncTransferCache {
     return &global_sync_transfer_cache.?;
 }
 
-pub fn deinitGlobalSyncTransferCache() void {
+pub fn deinitGlobalSyncTransferCache() bool {
     if (global_sync_transfer_cache) |*cache| {
-        cache.deinit();
+        if (!cache.deinit()) return false;
         global_sync_transfer_cache = null;
     }
+    return true;
 }
 
 // =============================================================================
 // Pipelined Sync Transfer Cache (double-buffered staging + fences)
 // =============================================================================
+
+fn transferStagingSize(max_batch_bytes: u64, regions: anytype) u64 {
+    var total_bytes: u64 = 0;
+    for (regions) |region| total_bytes +|= region.size;
+    return @min(max_batch_bytes, total_bytes);
+}
 
 const PipelinedLane = struct {
     dev: *device_mod.VkDevice,
@@ -278,13 +387,22 @@ const PipelinedWriteResources = struct {
     staging_size: u64,
     lanes: std.ArrayList(PipelinedLane),
     next_lane: usize = 0,
+    resources_released: bool = false,
+    device_lost: bool = false,
 
     fn init(allocator: std.mem.Allocator, dev: *device_mod.VkDevice, staging_size: u64, lane_count: usize) !PipelinedWriteResources {
         const vkd = dev.vkd orelse return error.NoDeviceWrapper;
         const cmd_pool = syncQueue(dev).cmd_pool.pool_handle orelse return error.NoCommandPool;
 
         var lanes = std.ArrayList(PipelinedLane).empty;
-        errdefer lanes.deinit(allocator);
+        errdefer {
+            for (lanes.items) |lane| {
+                destroyBuffer(dev.allocator, lane.staging);
+                vkd.freeCommandBuffers(dev.device, cmd_pool, &.{lane.cmd_buf});
+                vkd.destroyFence(dev.device, lane.fence, null);
+            }
+            lanes.deinit(allocator);
+        }
         try lanes.ensureTotalCapacity(allocator, lane_count);
 
         const alloc_info = vk.CommandBufferAllocateInfo{
@@ -299,10 +417,10 @@ const PipelinedWriteResources = struct {
             errdefer destroyBuffer(dev.allocator, staging);
 
             var cmd_buf: vk.CommandBuffer = undefined;
-            vkd.allocateCommandBuffers(dev.device, &alloc_info, @ptrCast(&cmd_buf)) catch return error.VulkanError;
+            vkd.allocateCommandBuffers(dev.device, &alloc_info, @ptrCast(&cmd_buf)) catch |err| return mapPipelinedTransferError(err);
             errdefer vkd.freeCommandBuffers(dev.device, cmd_pool, &.{cmd_buf});
 
-            const fence = vkd.createFence(dev.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch return error.VulkanError;
+            const fence = vkd.createFence(dev.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch |err| return mapPipelinedTransferError(err);
             errdefer vkd.destroyFence(dev.device, fence, null);
 
             lanes.appendAssumeCapacity(.{
@@ -320,19 +438,37 @@ const PipelinedWriteResources = struct {
             .staging_size = staging_size,
             .lanes = lanes,
             .next_lane = 0,
+            .resources_released = false,
         };
     }
 
-    fn deinit(self: *PipelinedWriteResources) void {
-        const vkd = self.dev.vkd orelse return;
-        const cmd_pool = syncQueue(self.dev).cmd_pool.pool_handle orelse return;
+    fn deinit(self: *PipelinedWriteResources) bool {
+        if (self.resources_released) return true;
+        if (self.lanes.items.len == 0) {
+            self.lanes.deinit(self.allocator);
+            self.lanes = .empty;
+            self.resources_released = true;
+            return true;
+        }
+        const vkd = self.dev.vkd orelse return false;
+        const cmd_pool = syncQueue(self.dev).cmd_pool.pool_handle orelse return false;
 
         // Drain in-flight work (best-effort).
+        var can_destroy = true;
         for (self.lanes.items) |*lane| {
             if (!lane.fence_pending) continue;
-            _ = vkd.waitForFences(self.dev.device, &.{lane.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch {};
+            _ = vkd.waitForFences(self.dev.device, &.{lane.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch |err| {
+                if (err == error.DeviceLost) {
+                    lane.fence_pending = false;
+                } else {
+                    std.log.err("vk transfer: retaining write lane after drain failure device={} error={s}", .{ self.dev.idx, @errorName(err) });
+                    can_destroy = false;
+                }
+                continue;
+            };
             lane.fence_pending = false;
         }
+        if (!can_destroy) return false;
 
         for (self.lanes.items) |lane| {
             destroyBuffer(self.dev.allocator, lane.staging);
@@ -340,9 +476,13 @@ const PipelinedWriteResources = struct {
             vkd.destroyFence(self.dev.device, lane.fence, null);
         }
         self.lanes.deinit(self.allocator);
+        self.lanes = .empty;
+        self.resources_released = true;
+        return true;
     }
 
     fn ensureStagingSize(self: *PipelinedWriteResources, staging_size: u64) !void {
+        if (self.device_lost) return error.DeviceLost;
         if (staging_size <= self.staging_size) return;
 
         const vkd = self.dev.vkd orelse return error.NoDeviceWrapper;
@@ -350,18 +490,32 @@ const PipelinedWriteResources = struct {
         // Drain before resizing.
         for (self.lanes.items) |*lane| {
             if (!lane.fence_pending) continue;
-            _ = vkd.waitForFences(self.dev.device, &.{lane.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+            _ = vkd.waitForFences(self.dev.device, &.{lane.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch |err| {
+                if (err == error.DeviceLost) self.device_lost = true;
+                return mapPipelinedTransferError(err);
+            };
             lane.fence_pending = false;
         }
 
-        for (self.lanes.items) |*lane| {
+        const replacements = try self.allocator.alloc(*VkBuffer, self.lanes.items.len);
+        defer self.allocator.free(replacements);
+        var created: usize = 0;
+        errdefer for (replacements[0..created]) |staging| destroyBuffer(self.dev.allocator, staging);
+
+        for (replacements) |*staging| {
+            staging.* = try createStagingBuffer(self.dev.allocator, self.dev, staging_size);
+            created += 1;
+        }
+
+        for (self.lanes.items, 0..) |*lane, i| {
             destroyBuffer(self.dev.allocator, lane.staging);
-            lane.staging = try createStagingBuffer(self.dev.allocator, self.dev, staging_size);
+            lane.staging = replacements[i];
         }
         self.staging_size = staging_size;
     }
 
     fn acquireLane(self: *PipelinedWriteResources) !*PipelinedLane {
+        if (self.device_lost) return error.DeviceLost;
         if (self.lanes.items.len == 0) return error.NoCommandPool;
         const idx = self.next_lane % self.lanes.items.len;
         self.next_lane = (idx + 1) % self.lanes.items.len;
@@ -369,13 +523,18 @@ const PipelinedWriteResources = struct {
 
         const vkd = self.dev.vkd orelse return error.NoDeviceWrapper;
         if (lane.fence_pending) {
-            _ = vkd.waitForFences(self.dev.device, &.{lane.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+            _ = vkd.waitForFences(self.dev.device, &.{lane.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch |err| {
+                if (err == error.DeviceLost) self.device_lost = true;
+                std.log.err("vk transfer: write-lane fence wait failed device={} error={s}", .{ self.dev.idx, @errorName(err) });
+                return mapPipelinedTransferError(err);
+            };
             lane.fence_pending = false;
         }
         return lane;
     }
 
     fn submitLane(self: *PipelinedWriteResources, lane: *PipelinedLane) !void {
+        if (self.device_lost) return error.DeviceLost;
         const vkd = self.dev.vkd orelse return error.NoDeviceWrapper;
         const queue = syncQueue(self.dev).queue;
         if (queue == .null_handle) return error.NoQueue;
@@ -390,16 +549,32 @@ const PipelinedWriteResources = struct {
             .p_signal_semaphores = null,
         };
 
-        vkd.resetFences(self.dev.device, &.{lane.fence}) catch return error.VulkanError;
-        vkd.queueSubmit(queue, &.{submit_info}, lane.fence) catch return error.VulkanError;
+        vkd.resetFences(self.dev.device, &.{lane.fence}) catch |err| {
+            std.log.err("vk transfer: write-lane fence reset failed device={} error={s}", .{ self.dev.idx, @errorName(err) });
+            if (err == error.DeviceLost) self.device_lost = true;
+            return mapPipelinedTransferError(err);
+        };
+        queue_mod.submitSerialized(vkd, queue, &.{submit_info}, lane.fence) catch |err| {
+            if (err == error.DeviceLost) {
+                self.device_lost = true;
+                lane.fence_pending = true;
+            }
+            std.log.err("vk transfer: write-lane queue submit failed device={} error={s}", .{ self.dev.idx, @errorName(err) });
+            return mapPipelinedTransferError(err);
+        };
         lane.fence_pending = true;
     }
 
     fn drain(self: *PipelinedWriteResources) !void {
+        if (self.device_lost) return error.DeviceLost;
         const vkd = self.dev.vkd orelse return error.NoDeviceWrapper;
         for (self.lanes.items) |*lane| {
             if (!lane.fence_pending) continue;
-            _ = vkd.waitForFences(self.dev.device, &.{lane.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+            _ = vkd.waitForFences(self.dev.device, &.{lane.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch |err| {
+                if (err == error.DeviceLost) self.device_lost = true;
+                std.log.err("vk transfer: write-lane drain failed device={} error={s}", .{ self.dev.idx, @errorName(err) });
+                return mapPipelinedTransferError(err);
+            };
             lane.fence_pending = false;
         }
     }
@@ -417,12 +592,15 @@ const PipelinedWriteCache = struct {
         };
     }
 
-    fn deinit(self: *PipelinedWriteCache) void {
+    fn deinit(self: *PipelinedWriteCache) bool {
+        var can_release_cache = true;
         var it = self.map.valueIterator();
         while (it.next()) |res| {
-            res.deinit();
+            if (!res.deinit()) can_release_cache = false;
         }
+        if (!can_release_cache) return false;
         self.map.deinit();
+        return true;
     }
 
     fn getOrCreate(self: *PipelinedWriteCache, dev: *device_mod.VkDevice, staging_size: u64, lane_count: usize) !*PipelinedWriteResources {
@@ -439,8 +617,9 @@ const PipelinedWriteCache = struct {
             return existing;
         }
 
+        try self.map.ensureUnusedCapacity(1);
         const resources = try PipelinedWriteResources.init(self.allocator, dev, staging_size, lane_count);
-        try self.map.put(key, resources);
+        self.map.putAssumeCapacity(key, resources);
         return self.map.getPtr(key).?;
     }
 };
@@ -454,11 +633,12 @@ fn getGlobalPipelinedWriteCache(allocator: std.mem.Allocator) *PipelinedWriteCac
     return &global_pipelined_write_cache.?;
 }
 
-pub fn deinitGlobalPipelinedWriteCache() void {
+pub fn deinitGlobalPipelinedWriteCache() bool {
     if (global_pipelined_write_cache) |*cache| {
-        cache.deinit();
+        if (!cache.deinit()) return false;
         global_pipelined_write_cache = null;
     }
+    return true;
 }
 
 // =============================================================================
@@ -494,6 +674,9 @@ const PipelinedCopyResources = struct {
     dst_dev: *device_mod.VkDevice,
     staging_size: u64,
     lanes: std.ArrayList(PipelinedCopyLane),
+    resources_released: bool = false,
+    src_device_lost: bool = false,
+    dst_device_lost: bool = false,
 
     fn init(
         allocator: std.mem.Allocator,
@@ -520,7 +703,17 @@ const PipelinedCopyResources = struct {
         };
 
         var lanes = std.ArrayList(PipelinedCopyLane).empty;
-        errdefer lanes.deinit(allocator);
+        errdefer {
+            for (lanes.items) |lane| {
+                destroyBuffer(src_dev.allocator, lane.src_staging);
+                destroyBuffer(dst_dev.allocator, lane.dst_staging);
+                src_vkd.freeCommandBuffers(src_dev.device, src_pool, &.{lane.src_cmd});
+                dst_vkd.freeCommandBuffers(dst_dev.device, dst_pool, &.{lane.dst_cmd});
+                src_vkd.destroyFence(src_dev.device, lane.src_fence, null);
+                dst_vkd.destroyFence(dst_dev.device, lane.dst_fence, null);
+            }
+            lanes.deinit(allocator);
+        }
         try lanes.ensureTotalCapacity(allocator, lane_count);
 
         var i: usize = 0;
@@ -531,16 +724,16 @@ const PipelinedCopyResources = struct {
             errdefer destroyBuffer(dst_dev.allocator, dst_staging);
 
             var src_cmd: vk.CommandBuffer = undefined;
-            src_vkd.allocateCommandBuffers(src_dev.device, &alloc_info_src, @ptrCast(&src_cmd)) catch return error.VulkanError;
+            src_vkd.allocateCommandBuffers(src_dev.device, &alloc_info_src, @ptrCast(&src_cmd)) catch |err| return mapPipelinedTransferError(err);
             errdefer src_vkd.freeCommandBuffers(src_dev.device, src_pool, &.{src_cmd});
 
             var dst_cmd: vk.CommandBuffer = undefined;
-            dst_vkd.allocateCommandBuffers(dst_dev.device, &alloc_info_dst, @ptrCast(&dst_cmd)) catch return error.VulkanError;
+            dst_vkd.allocateCommandBuffers(dst_dev.device, &alloc_info_dst, @ptrCast(&dst_cmd)) catch |err| return mapPipelinedTransferError(err);
             errdefer dst_vkd.freeCommandBuffers(dst_dev.device, dst_pool, &.{dst_cmd});
 
-            const src_fence = src_vkd.createFence(src_dev.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch return error.VulkanError;
+            const src_fence = src_vkd.createFence(src_dev.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch |err| return mapPipelinedTransferError(err);
             errdefer src_vkd.destroyFence(src_dev.device, src_fence, null);
-            const dst_fence = dst_vkd.createFence(dst_dev.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch return error.VulkanError;
+            const dst_fence = dst_vkd.createFence(dst_dev.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch |err| return mapPipelinedTransferError(err);
             errdefer dst_vkd.destroyFence(dst_dev.device, dst_fence, null);
 
             lanes.appendAssumeCapacity(.{
@@ -563,26 +756,52 @@ const PipelinedCopyResources = struct {
             .dst_dev = dst_dev,
             .staging_size = staging_size,
             .lanes = lanes,
+            .resources_released = false,
         };
     }
 
-    fn deinit(self: *PipelinedCopyResources) void {
-        const src_vkd = self.src_dev.vkd orelse return;
-        const dst_vkd = self.dst_dev.vkd orelse return;
-        const src_pool = syncQueue(self.src_dev).cmd_pool.pool_handle orelse return;
-        const dst_pool = syncQueue(self.dst_dev).cmd_pool.pool_handle orelse return;
+    fn deinit(self: *PipelinedCopyResources) bool {
+        if (self.resources_released) return true;
+        if (self.lanes.items.len == 0) {
+            self.lanes.deinit(self.allocator);
+            self.lanes = .empty;
+            self.resources_released = true;
+            return true;
+        }
+        const src_vkd = self.src_dev.vkd orelse return false;
+        const dst_vkd = self.dst_dev.vkd orelse return false;
+        const src_pool = syncQueue(self.src_dev).cmd_pool.pool_handle orelse return false;
+        const dst_pool = syncQueue(self.dst_dev).cmd_pool.pool_handle orelse return false;
 
         // Drain (best-effort).
+        var can_destroy = true;
         for (self.lanes.items) |*lane| {
             if (lane.src_pending) {
-                _ = src_vkd.waitForFences(self.src_dev.device, &.{lane.src_fence}, vk.Bool32.true, std.math.maxInt(u64)) catch {};
+                _ = src_vkd.waitForFences(self.src_dev.device, &.{lane.src_fence}, vk.Bool32.true, std.math.maxInt(u64)) catch |err| {
+                    if (err == error.DeviceLost) {
+                        lane.src_pending = false;
+                    } else {
+                        std.log.err("vk transfer: retaining migration source lane after drain failure device={} error={s}", .{ self.src_dev.idx, @errorName(err) });
+                        can_destroy = false;
+                        continue;
+                    }
+                };
                 lane.src_pending = false;
             }
             if (lane.dst_pending) {
-                _ = dst_vkd.waitForFences(self.dst_dev.device, &.{lane.dst_fence}, vk.Bool32.true, std.math.maxInt(u64)) catch {};
+                _ = dst_vkd.waitForFences(self.dst_dev.device, &.{lane.dst_fence}, vk.Bool32.true, std.math.maxInt(u64)) catch |err| {
+                    if (err == error.DeviceLost) {
+                        lane.dst_pending = false;
+                    } else {
+                        std.log.err("vk transfer: retaining migration destination lane after drain failure device={} error={s}", .{ self.dst_dev.idx, @errorName(err) });
+                        can_destroy = false;
+                        continue;
+                    }
+                };
                 lane.dst_pending = false;
             }
         }
+        if (!can_destroy) return false;
 
         for (self.lanes.items) |lane| {
             destroyBuffer(self.src_dev.allocator, lane.src_staging);
@@ -593,9 +812,13 @@ const PipelinedCopyResources = struct {
             dst_vkd.destroyFence(self.dst_dev.device, lane.dst_fence, null);
         }
         self.lanes.deinit(self.allocator);
+        self.lanes = .empty;
+        self.resources_released = true;
+        return true;
     }
 
     fn ensureStagingSize(self: *PipelinedCopyResources, staging_size: u64) !void {
+        if (self.src_device_lost or self.dst_device_lost) return error.DeviceLost;
         if (staging_size <= self.staging_size) return;
 
         const src_vkd = self.src_dev.vkd orelse return error.NoDeviceWrapper;
@@ -604,35 +827,64 @@ const PipelinedCopyResources = struct {
         // Drain before resizing.
         for (self.lanes.items) |*lane| {
             if (lane.src_pending) {
-                _ = src_vkd.waitForFences(self.src_dev.device, &.{lane.src_fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+                _ = src_vkd.waitForFences(self.src_dev.device, &.{lane.src_fence}, vk.Bool32.true, std.math.maxInt(u64)) catch |err| {
+                    if (err == error.DeviceLost) self.src_device_lost = true;
+                    return mapPipelinedTransferError(err);
+                };
                 lane.src_pending = false;
             }
             if (lane.dst_pending) {
-                _ = dst_vkd.waitForFences(self.dst_dev.device, &.{lane.dst_fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+                _ = dst_vkd.waitForFences(self.dst_dev.device, &.{lane.dst_fence}, vk.Bool32.true, std.math.maxInt(u64)) catch |err| {
+                    if (err == error.DeviceLost) self.dst_device_lost = true;
+                    return mapPipelinedTransferError(err);
+                };
                 lane.dst_pending = false;
             }
         }
 
-        for (self.lanes.items) |*lane| {
+        const replacements = try self.allocator.alloc(struct { src: ?*VkBuffer = null, dst: ?*VkBuffer = null }, self.lanes.items.len);
+        defer self.allocator.free(replacements);
+        @memset(replacements, .{});
+        errdefer for (replacements) |replacement| {
+            if (replacement.src) |staging| destroyBuffer(self.src_dev.allocator, staging);
+            if (replacement.dst) |staging| destroyBuffer(self.dst_dev.allocator, staging);
+        };
+
+        for (self.lanes.items, 0..) |_, i| {
+            replacements[i].src = try createStagingBuffer(self.src_dev.allocator, self.src_dev, staging_size);
+            replacements[i].dst = try createStagingBuffer(self.dst_dev.allocator, self.dst_dev, staging_size);
+        }
+
+        for (self.lanes.items, 0..) |*lane, i| {
             destroyBuffer(self.src_dev.allocator, lane.src_staging);
             destroyBuffer(self.dst_dev.allocator, lane.dst_staging);
-            lane.src_staging = try createStagingBuffer(self.src_dev.allocator, self.src_dev, staging_size);
-            lane.dst_staging = try createStagingBuffer(self.dst_dev.allocator, self.dst_dev, staging_size);
+            lane.src_staging = replacements[i].src.?;
+            lane.dst_staging = replacements[i].dst.?;
         }
         self.staging_size = staging_size;
     }
 
     fn waitLaneSrc(self: *PipelinedCopyResources, lane: *PipelinedCopyLane) !void {
+        if (self.src_device_lost) return error.DeviceLost;
         if (!lane.src_pending) return;
         const vkd = self.src_dev.vkd orelse return error.NoDeviceWrapper;
-        _ = vkd.waitForFences(self.src_dev.device, &.{lane.src_fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+        _ = vkd.waitForFences(self.src_dev.device, &.{lane.src_fence}, vk.Bool32.true, std.math.maxInt(u64)) catch |err| {
+            if (err == error.DeviceLost) self.src_device_lost = true;
+            std.log.err("vk transfer: migration source-fence wait failed device={} error={s}", .{ self.src_dev.idx, @errorName(err) });
+            return mapPipelinedTransferError(err);
+        };
         lane.src_pending = false;
     }
 
     fn waitLaneDst(self: *PipelinedCopyResources, lane: *PipelinedCopyLane) !void {
+        if (self.dst_device_lost) return error.DeviceLost;
         if (!lane.dst_pending) return;
         const vkd = self.dst_dev.vkd orelse return error.NoDeviceWrapper;
-        _ = vkd.waitForFences(self.dst_dev.device, &.{lane.dst_fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+        _ = vkd.waitForFences(self.dst_dev.device, &.{lane.dst_fence}, vk.Bool32.true, std.math.maxInt(u64)) catch |err| {
+            if (err == error.DeviceLost) self.dst_device_lost = true;
+            std.log.err("vk transfer: migration destination-fence wait failed device={} error={s}", .{ self.dst_dev.idx, @errorName(err) });
+            return mapPipelinedTransferError(err);
+        };
         lane.dst_pending = false;
     }
 
@@ -655,12 +907,15 @@ const PipelinedCopyCache = struct {
         };
     }
 
-    fn deinit(self: *PipelinedCopyCache) void {
+    fn deinit(self: *PipelinedCopyCache) bool {
+        var can_release_cache = true;
         var it = self.map.valueIterator();
         while (it.next()) |res| {
-            res.deinit();
+            if (!res.deinit()) can_release_cache = false;
         }
+        if (!can_release_cache) return false;
         self.map.deinit();
+        return true;
     }
 
     fn getOrCreate(
@@ -684,8 +939,9 @@ const PipelinedCopyCache = struct {
             return existing;
         }
 
+        try self.map.ensureUnusedCapacity(1);
         const resources = try PipelinedCopyResources.init(self.allocator, src_dev, dst_dev, staging_size, lane_count);
-        try self.map.put(key, resources);
+        self.map.putAssumeCapacity(key, resources);
         return self.map.getPtr(key).?;
     }
 };
@@ -699,18 +955,18 @@ fn getGlobalPipelinedCopyCache(allocator: std.mem.Allocator) *PipelinedCopyCache
     return &global_pipelined_copy_cache.?;
 }
 
-pub fn deinitGlobalPipelinedCopyCache() void {
+pub fn deinitGlobalPipelinedCopyCache() bool {
     if (global_pipelined_copy_cache) |*cache| {
-        cache.deinit();
+        if (!cache.deinit()) return false;
         global_pipelined_copy_cache = null;
     }
+    return true;
 }
 
 // =============================================================================
 // Buffer Structure
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: struct vk_buffer_struct (line 820)
 // Represents an allocated GPU buffer with optional host-visible mapping.
 // Refactor: Uses typed vk.Buffer and vk.DeviceMemory instead of ?*anyopaque
 // Refactor: Renamed from VkBufferStruct, removed pointer alias VkBuffer (was = *VkBuffer)
@@ -733,6 +989,9 @@ pub const VkBuffer = struct {
 
     // Reference to parent device
     device: ?*device_mod.VkDevice = null,
+
+    /// Intrusive link used only while BufferContext retains this buffer for deferred destruction.
+    deferred_destroy_next: ?*VkBuffer = null,
 
     // Check if buffer is host visible
     pub fn isHostVisible(self: *const VkBuffer) bool {
@@ -773,14 +1032,14 @@ pub const VkBuffer = struct {
         return .{ .off = off_aligned, .size = clamped_end - off_aligned };
     }
 
-    fn flushIfNeeded(self: *const VkBuffer, offset: u64, size: u64) void {
+    fn flushIfNeeded(self: *const VkBuffer, offset: u64, size: u64) !void {
         if (self.ptr == null) return;
         if (self.isHostCoherent()) return;
 
-        const dev = self.device orelse return;
-        const vkd = dev.vkd orelse return;
-        if (dev.device == .null_handle) return;
-        if (self.device_memory == .null_handle) return;
+        const dev = self.device orelse return error.NoDevice;
+        const vkd = dev.vkd orelse return error.NoDeviceWrapper;
+        if (dev.device == .null_handle) return error.NoDevice;
+        if (self.device_memory == .null_handle) return error.NoDeviceMemory;
 
         const r = self.alignedNonCoherentRange(offset, size) orelse return;
         const range = vk.MappedMemoryRange{
@@ -788,17 +1047,17 @@ pub const VkBuffer = struct {
             .offset = r.off,
             .size = r.size,
         };
-        _ = vkd.flushMappedMemoryRanges(dev.device, &.{range}) catch {};
+        _ = try vkd.flushMappedMemoryRanges(dev.device, &.{range});
     }
 
-    fn invalidateIfNeeded(self: *const VkBuffer, offset: u64, size: u64) void {
+    fn invalidateIfNeeded(self: *const VkBuffer, offset: u64, size: u64) !void {
         if (self.ptr == null) return;
         if (self.isHostCoherent()) return;
 
-        const dev = self.device orelse return;
-        const vkd = dev.vkd orelse return;
-        if (dev.device == .null_handle) return;
-        if (self.device_memory == .null_handle) return;
+        const dev = self.device orelse return error.NoDevice;
+        const vkd = dev.vkd orelse return error.NoDeviceWrapper;
+        if (dev.device == .null_handle) return error.NoDevice;
+        if (self.device_memory == .null_handle) return error.NoDeviceMemory;
 
         const r = self.alignedNonCoherentRange(offset, size) orelse return;
         const range = vk.MappedMemoryRange{
@@ -806,37 +1065,38 @@ pub const VkBuffer = struct {
             .offset = r.off,
             .size = r.size,
         };
-        _ = vkd.invalidateMappedMemoryRanges(dev.device, &.{range}) catch {};
+        _ = try vkd.invalidateMappedMemoryRanges(dev.device, &.{range});
     }
 
     // Write data to mapped buffer
-    pub fn write(self: *VkBuffer, offset: u64, data: []const u8) bool {
-        if (self.ptr == null) return false;
-        if (offset + data.len > self.size) return false;
+    pub fn write(self: *VkBuffer, offset: u64, data: []const u8) !void {
+        if (self.ptr == null) return error.NotMapped;
+        if (offset + data.len > self.size) return error.OutOfBounds;
 
         const dst = self.ptr.?[@intCast(offset)..@intCast(offset + data.len)];
         @memcpy(dst, data);
-        self.flushIfNeeded(offset, @as(u64, @intCast(data.len)));
-        return true;
+        try self.flushIfNeeded(offset, @as(u64, @intCast(data.len)));
     }
 
     // Read data from mapped buffer
-    pub fn read(self: *const VkBuffer, offset: u64, data: []u8) bool {
-        if (self.ptr == null) return false;
-        if (offset + data.len > self.size) return false;
+    pub fn read(self: *const VkBuffer, offset: u64, data: []u8) !void {
+        if (self.ptr == null) return error.NotMapped;
+        if (offset + data.len > self.size) return error.OutOfBounds;
 
-        self.invalidateIfNeeded(offset, @as(u64, @intCast(data.len)));
+        try self.invalidateIfNeeded(offset, @as(u64, @intCast(data.len)));
         const src = self.ptr.?[@intCast(offset)..@intCast(offset + data.len)];
         @memcpy(data, src);
-        return true;
     }
 };
+
+fn mappedPtrOrError(buf: *const VkBuffer) ![*]u8 {
+    return buf.ptr orelse error.NotMapped;
+}
 
 // =============================================================================
 // Subbuffer View
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: struct vk_subbuffer (line 841)
 // Represents a contiguous view into a larger buffer.
 // Used for descriptor buffer info (VkDescriptorBufferInfo).
 pub const VkSubbuffer = struct {
@@ -867,7 +1127,6 @@ pub const VkSubbuffer = struct {
 pub const BufferUsageFlags = vk.BufferUsageFlags;
 
 // Common presets for ggml-vulkan buffers
-// Ported from vendor usage in ggml_vk_create_buffer (line 2333)
 pub const BufferUsagePresets = struct {
     pub const StorageTransfer = BufferUsageFlags{
         .storage_buffer = true,
@@ -893,14 +1152,31 @@ pub const BufferError = error{
     NoSuitableMemoryType,
     AllocationFailed,
     OutOfMemory,
+    DeviceLost,
     VulkanError,
 };
+
+test "buffer: synchronous transfer error mapping preserves device loss" {
+    try std.testing.expect(mapSyncTransferError(error.DeviceLost) == error.DeviceLost);
+    try std.testing.expect(mapSyncTransferError(error.OutOfDeviceMemory) == error.OutOfDeviceMemory);
+    try std.testing.expect(mapSyncTransferError(error.OutOfMemory) == error.OutOfHostMemory);
+    try std.testing.expect(mapSyncTransferError(error.AllocationFailed) == error.OutOfDeviceMemory);
+    try std.testing.expect(mapSyncTransferError(error.VulkanError) == error.VulkanError);
+}
+
+test "buffer: pipelined transfer errors preserve device loss and allocation failures" {
+    try std.testing.expect(mapPipelinedTransferError(error.DeviceLost) == error.DeviceLost);
+    try std.testing.expect(mapPipelinedTransferError(error.OutOfHostMemory) == error.OutOfHostMemory);
+    try std.testing.expect(mapPipelinedTransferError(error.OutOfMemory) == error.OutOfHostMemory);
+    try std.testing.expect(mapPipelinedTransferError(error.OutOfDeviceMemory) == error.OutOfDeviceMemory);
+    try std.testing.expect(mapPipelinedTransferError(error.AllocationFailed) == error.OutOfDeviceMemory);
+    try std.testing.expect(mapPipelinedTransferError(error.VulkanError) == error.VulkanError);
+}
 
 // =============================================================================
 // Buffer Creation
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_create_buffer (line 2319)
 // Allocates GPU memory and creates a buffer with specified memory property preferences.
 // Tries memory types in order until successful allocation.
 //
@@ -962,7 +1238,8 @@ pub fn createBuffer(
         .p_queue_family_indices = null,
     };
 
-    const buffer_handle = vkd.createBuffer(dev.device, &buffer_create_info, null) catch {
+    const buffer_handle = vkd.createBuffer(dev.device, &buffer_create_info, null) catch |err| {
+        if (err == error.DeviceLost) return BufferError.DeviceLost;
         return BufferError.VulkanError;
     };
     var keep_buffer = false;
@@ -991,6 +1268,9 @@ pub fn createBuffer(
     };
 
     var saw_allocation_failure = false;
+    var last_allocation_error: ?[]const u8 = null;
+    var last_allocation_type: ?u32 = null;
+    var attempted_memory_types: u32 = 0;
 
     // Try each flag set in strategy
     for (strategy.slice()) |flags| {
@@ -1000,17 +1280,28 @@ pub fn createBuffer(
         for (indices) |mem_type_idx| {
             if (mem_type_idx == null) break;
 
+            // The same Vulkan memory type can satisfy multiple strategy tiers.
+            // `vkAllocateMemory` receives identical parameters for that type, so
+            // retrying it after a failure only repeats the same expensive OOM.
+            const type_idx = mem_type_idx.?;
+            const type_bit = @as(u32, 1) << @intCast(type_idx);
+            if ((attempted_memory_types & type_bit) != 0) continue;
+            attempted_memory_types |= type_bit;
+
             const alloc_info = vk.MemoryAllocateInfo{
                 .p_next = if (dev.buffer_device_address) &mem_flags_info else null,
                 .allocation_size = mem_req.size,
-                .memory_type_index = mem_type_idx.?,
+                .memory_type_index = type_idx,
             };
 
-            const device_memory = vkd.allocateMemory(dev.device, &alloc_info, null) catch {
+            const device_memory = vkd.allocateMemory(dev.device, &alloc_info, null) catch |err| {
+                if (err == error.DeviceLost) return BufferError.DeviceLost;
                 // Most commonly OOM (device or host), but we intentionally avoid
                 // overfitting on error enums here. If we had a suitable type but
                 // allocation failed, report AllocationFailed instead of
                 // NoSuitableMemoryType.
+                last_allocation_error = @errorName(err);
+                last_allocation_type = type_idx;
                 saw_allocation_failure = true;
                 continue;
             };
@@ -1027,14 +1318,20 @@ pub fn createBuffer(
             };
 
             if (flags.host_visible) {
-                const ptr = vkd.mapMemory(dev.device, device_memory, 0, vk.WHOLE_SIZE, .{}) catch null;
+                const ptr = vkd.mapMemory(dev.device, device_memory, 0, vk.WHOLE_SIZE, .{}) catch |err| blk: {
+                    if (err == error.DeviceLost) return BufferError.DeviceLost;
+                    break :blk null;
+                };
                 if (ptr) |p| {
                     mapped_ptr = @ptrCast(p);
                 }
             }
 
             // Bind buffer to memory
-            vkd.bindBufferMemory(dev.device, buffer_handle, device_memory, 0) catch continue;
+            vkd.bindBufferMemory(dev.device, buffer_handle, device_memory, 0) catch |err| {
+                if (err == error.DeviceLost) return BufferError.DeviceLost;
+                continue;
+            };
 
             // Get buffer device address if supported
             var bda_addr: u64 = 0;
@@ -1070,8 +1367,18 @@ pub fn createBuffer(
     // No memory type worked; `defer` will clean up the buffer handle.
     if (env.getBoolValue("GGML_VK_TRACE_OPS", false)) {
         std.debug.print(
-            "vk: createBuffer failed size={} mem_req.size={} bits=0x{x} bda={} alloc_failed={}\n",
-            .{ size, mem_req.size, mem_req.memory_type_bits, dev.buffer_device_address, saw_allocation_failure },
+            "vk: createBuffer failed device={} size={} mem_req.size={} bits=0x{x} bda={} alloc_failed={} max_allocations={} last_alloc_type={any} last_alloc_error={s}\n",
+            .{
+                dev.idx,
+                size,
+                mem_req.size,
+                mem_req.memory_type_bits,
+                dev.buffer_device_address,
+                saw_allocation_failure,
+                dev.properties.limits.max_memory_allocation_count,
+                last_allocation_type,
+                last_allocation_error orelse "none",
+            },
         );
     }
 
@@ -1112,7 +1419,6 @@ fn findMemoryTypeIndices(
     return result;
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_create_buffer_device (line 2432)
 // Creates a device buffer with intelligent memory type selection based on device capabilities.
 //
 // The strategy is determined by device capabilities:
@@ -1151,7 +1457,6 @@ pub fn createBufferDevice(
     return createBuffer(allocator, dev, size, &strategy);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_create_buffer_check (line 2422)
 // Creates a buffer with primary flags and optional fallback.
 pub fn createBufferCheck(
     allocator: std.mem.Allocator,
@@ -1172,7 +1477,6 @@ pub fn createBufferCheck(
 // Buffer Destruction
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ~vk_buffer_struct (line 830)
 // Frees GPU memory and destroys buffer handle.
 pub fn destroyBuffer(allocator: std.mem.Allocator, buf: ?*VkBuffer) void {
     if (buf == null) return;
@@ -1210,7 +1514,6 @@ pub fn destroyBuffer(allocator: std.mem.Allocator, buf: ?*VkBuffer) void {
 // Subbuffer Creation
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: vk_subbuffer construction
 // Creates a subbuffer view of a larger buffer.
 pub fn subbuffer(buf: *VkBuffer, offset: u64, size: u64) VkSubbuffer {
     return VkSubbuffer{
@@ -1233,7 +1536,6 @@ pub fn subbufferFull(buf: *VkBuffer) VkSubbuffer {
 // Memory Mapping (Staging)
 // =============================================================================
 
-// Ported from vendor pattern for staging buffer operations
 // Creates a staging buffer for CPU-GPU transfer
 pub fn createStagingBuffer(
     allocator: std.mem.Allocator,
@@ -1249,7 +1551,6 @@ pub fn createStagingBuffer(
 // Buffer Transfer Operations
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_buffer_write_2d_async (line 6035)
 // Writes data to a GPU buffer asynchronously via command buffer.
 // If buffer is host-visible, this should use synchronous write instead.
 //
@@ -1315,7 +1616,6 @@ pub fn bufferWrite2DAsync(
     vkd.cmdCopyBuffer(ctx.s.?.buffer, staging.buffer, dst.buffer, &.{copy_region});
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_buffer_write_async (line 6097)
 // Convenience wrapper for 1D buffer write
 pub fn bufferWriteAsync(
     ctx: *context_mod.VkContext,
@@ -1328,7 +1628,6 @@ pub fn bufferWriteAsync(
     return bufferWrite2DAsync(ctx, dst, offset, src, size, size, 1, staging);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_buffer_read_2d_async (line 6139)
 // Reads data from a GPU buffer asynchronously via command buffer.
 //
 // Parameters:
@@ -1395,7 +1694,6 @@ pub fn bufferRead2DAsync(
     }
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_buffer_read_async (line 6194)
 // Convenience wrapper for 1D buffer read
 pub fn bufferReadAsync(
     ctx: *context_mod.VkContext,
@@ -1408,7 +1706,6 @@ pub fn bufferReadAsync(
     return bufferRead2DAsync(ctx, src, offset, dst, size, size, size, 1, staging);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_buffer_copy_async (line 6228)
 // Copies data between two GPU buffers asynchronously.
 pub fn bufferCopyAsync(
     ctx: *context_mod.VkContext,
@@ -1432,7 +1729,6 @@ pub fn bufferCopyAsync(
     vkd.cmdCopyBuffer(ctx.s.?.buffer, src.buffer, dst.buffer, &.{copy_region});
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_buffer_memset_async (line 6263)
 // Fills a GPU buffer with a 32-bit value asynchronously.
 pub fn bufferMemsetAsync(
     ctx: *context_mod.VkContext,
@@ -1453,7 +1749,6 @@ pub fn bufferMemsetAsync(
 // Synchronous Buffer Operations
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_buffer_read (line 6198)
 // Reads data from a GPU buffer synchronously.
 // For UMA devices with host-visible memory, uses direct memcpy.
 // For discrete GPUs, uses a staging buffer and GPU copy.
@@ -1467,7 +1762,7 @@ pub fn bufferRead(
 
     // If host-visible memory, use direct mapped read (with invalidate for non-coherent).
     if (buf.isHostVisible()) {
-        if (!buf.read(offset, dst[0..@intCast(size)])) return error.NotMapped;
+        try buf.read(offset, dst[0..@intCast(size)]);
         return;
     }
 
@@ -1488,8 +1783,8 @@ pub fn bufferRead(
         .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
-    vkd.resetCommandBuffer(cmd_buf, .{}) catch return error.VulkanError;
-    vkd.beginCommandBuffer(cmd_buf, &begin_info) catch return error.VulkanError;
+    vkd.resetCommandBuffer(cmd_buf, .{}) catch |err| return res.mapError(err);
+    vkd.beginCommandBuffer(cmd_buf, &begin_info) catch |err| return res.mapError(err);
 
     // Copy from device buffer to staging
     cmdBarrierBeforeTransferRead(vkd, cmd_buf);
@@ -1501,7 +1796,7 @@ pub fn bufferRead(
     vkd.cmdCopyBuffer(cmd_buf, buf.buffer, staging.buffer, &.{copy_region});
 
     // End command buffer
-    vkd.endCommandBuffer(cmd_buf) catch return error.VulkanError;
+    vkd.endCommandBuffer(cmd_buf) catch |err| return res.mapError(err);
 
     // Submit and wait
     const submit_info = vk.SubmitInfo{
@@ -1516,17 +1811,14 @@ pub fn bufferRead(
 
     const queue = syncQueue(dev).queue;
     if (queue == .null_handle) return error.NoQueue;
-    vkd.resetFences(dev.device, &.{res.fence}) catch return error.VulkanError;
-    vkd.queueSubmit(queue, &.{submit_info}, res.fence) catch return error.VulkanError;
-    _ = vkd.waitForFences(dev.device, &.{res.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+    try res.submitAndWait(vkd, queue, submit_info);
 
     // Copy from staging to host
     const staging_ptr = staging.ptr orelse return error.StagingNotMapped;
-    staging.invalidateIfNeeded(0, size);
+    try staging.invalidateIfNeeded(0, size);
     @memcpy(dst[0..@intCast(size)], staging_ptr[0..@intCast(size)]);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_buffer_write (line 6100)
 // Writes data to a GPU buffer synchronously.
 // For UMA devices with host-visible memory, uses direct memcpy.
 // For discrete GPUs, uses a staging buffer and GPU copy.
@@ -1575,7 +1867,7 @@ pub fn bufferWriteWithSubmitInfo(
 
     // If host-visible memory, use direct memcpy
     if (buf.isHostVisible()) {
-        if (!buf.write(offset, src[0..@intCast(size)])) return error.NotMapped;
+        try buf.write(offset, src[0..@intCast(size)]);
         return false;
     }
 
@@ -1589,7 +1881,7 @@ pub fn bufferWriteWithSubmitInfo(
     // Copy data to staging buffer
     const staging_ptr = staging.ptr orelse return error.StagingNotMapped;
     @memcpy(staging_ptr[0..@intCast(size)], src[0..@intCast(size)]);
-    staging.flushIfNeeded(0, size);
+    try staging.flushIfNeeded(0, size);
 
     // Reuse a per-device+per-thread command buffer + fence.
     const transfer_cache = getGlobalSyncTransferCache(dev.allocator);
@@ -1601,8 +1893,8 @@ pub fn bufferWriteWithSubmitInfo(
         .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
-    vkd.resetCommandBuffer(cmd_buf, .{}) catch return error.VulkanError;
-    vkd.beginCommandBuffer(cmd_buf, &begin_info) catch return error.VulkanError;
+    vkd.resetCommandBuffer(cmd_buf, .{}) catch |err| return res.mapError(err);
+    vkd.beginCommandBuffer(cmd_buf, &begin_info) catch |err| return res.mapError(err);
 
     // CRITICAL FIX (Bug #20): Add barrier BEFORE transfer write (vendor parity)
     // Vendor: ggml_vk_sync_buffers called before every copy (read or write)
@@ -1619,7 +1911,7 @@ pub fn bufferWriteWithSubmitInfo(
     cmdBarrierAfterTransferWrite(vkd, cmd_buf);
 
     // End command buffer
-    vkd.endCommandBuffer(cmd_buf) catch return error.VulkanError;
+    vkd.endCommandBuffer(cmd_buf) catch |err| return res.mapError(err);
 
     // Submit and wait
     const submit_info = vk.SubmitInfo{
@@ -1634,9 +1926,7 @@ pub fn bufferWriteWithSubmitInfo(
 
     const queue = syncQueue(dev).queue;
     if (queue == .null_handle) return error.NoQueue;
-    vkd.resetFences(dev.device, &.{res.fence}) catch return error.VulkanError;
-    vkd.queueSubmit(queue, &.{submit_info}, res.fence) catch return error.VulkanError;
-    _ = vkd.waitForFences(dev.device, &.{res.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+    try res.submitAndWait(vkd, queue, submit_info);
 
     // DEBUG: Trace buffer writes
     if (env.getString("GGML_TRACE_BUF_WRITE") != null) {
@@ -1689,7 +1979,7 @@ pub fn bufferWriteManySync(regions: []const BufferWriteRegion) !BufferWriteManyR
         for (regions) |r| {
             if (r.size == 0) continue;
             if (!r.dst.isHostVisible()) return error.NotMapped;
-            if (!r.dst.write(r.dst_offset, r.src[0..@intCast(r.size)])) return error.NotMapped;
+            try r.dst.write(r.dst_offset, r.src[0..@intCast(r.size)]);
         }
         return .{ .submits = 0, .bytes = total_bytes };
     }
@@ -1738,14 +2028,15 @@ pub fn bufferWriteManySync(regions: []const BufferWriteRegion) !BufferWriteManyR
                 continue;
             }
             if (!r.dst.isHostVisible()) break;
-            if (!r.dst.write(r.dst_offset, r.src[0..@intCast(r.size)])) return error.NotMapped;
+            try r.dst.write(r.dst_offset, r.src[0..@intCast(r.size)]);
             i += 1;
             i_off = 0;
         }
         if (i >= regions.len) break;
 
-        vkd.resetCommandBuffer(cmd_buf, .{}) catch return error.VulkanError;
-        vkd.beginCommandBuffer(cmd_buf, &begin_info) catch return error.VulkanError;
+        vkd.resetCommandBuffer(cmd_buf, .{}) catch |err| return res.mapError(err);
+        vkd.beginCommandBuffer(cmd_buf, &begin_info) catch |err| return res.mapError(err);
+        cmdBarrierBeforeTransferWrite(vkd, cmd_buf);
 
         var staging_used: u64 = 0;
 
@@ -1759,7 +2050,7 @@ pub fn bufferWriteManySync(regions: []const BufferWriteRegion) !BufferWriteManyR
 
             // Interleave host-visible writes even inside the batch loop.
             if (r.dst.isHostVisible()) {
-                if (!r.dst.write(r.dst_offset, r.src[0..@intCast(r.size)])) return error.NotMapped;
+                try r.dst.write(r.dst_offset, r.src[0..@intCast(r.size)]);
                 i += 1;
                 i_off = 0;
                 continue;
@@ -1802,13 +2093,13 @@ pub fn bufferWriteManySync(regions: []const BufferWriteRegion) !BufferWriteManyR
 
         if (staging_used == 0) {
             // No device-local copies were recorded; end and continue.
-            vkd.endCommandBuffer(cmd_buf) catch return error.VulkanError;
+            vkd.endCommandBuffer(cmd_buf) catch |err| return res.mapError(err);
             continue;
         }
 
-        staging.flushIfNeeded(0, staging_used);
+        try staging.flushIfNeeded(0, staging_used);
         cmdBarrierAfterTransferWrite(vkd, cmd_buf);
-        vkd.endCommandBuffer(cmd_buf) catch return error.VulkanError;
+        vkd.endCommandBuffer(cmd_buf) catch |err| return res.mapError(err);
 
         const submit_info = vk.SubmitInfo{
             .wait_semaphore_count = 0,
@@ -1820,9 +2111,7 @@ pub fn bufferWriteManySync(regions: []const BufferWriteRegion) !BufferWriteManyR
             .p_signal_semaphores = null,
         };
 
-        vkd.resetFences(dev.device, &.{res.fence}) catch return error.VulkanError;
-        vkd.queueSubmit(queue, &.{submit_info}, res.fence) catch return error.VulkanError;
-        _ = vkd.waitForFences(dev.device, &.{res.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+        try res.submitAndWait(vkd, queue, submit_info);
         submit_count += 1;
     }
 
@@ -1858,7 +2147,7 @@ pub fn bufferWriteManySyncPipelined(regions: []const BufferWriteRegion) !BufferW
         for (regions) |r| {
             if (r.size == 0) continue;
             if (!r.dst.isHostVisible()) return error.NotMapped;
-            if (!r.dst.write(r.dst_offset, r.src[0..@intCast(r.size)])) return error.NotMapped;
+            try r.dst.write(r.dst_offset, r.src[0..@intCast(r.size)]);
         }
         return .{ .submits = 0, .bytes = total_bytes };
     }
@@ -1878,8 +2167,11 @@ pub fn bufferWriteManySyncPipelined(regions: []const BufferWriteRegion) !BufferW
     const dev = pickDev(regions) orelse return error.NoDevice;
     const vkd = dev.vkd orelse return error.NoDeviceWrapper;
 
+    const staging_size = transferStagingSize(max_batch_bytes, regions);
+    if (staging_size == 0) return .{ .submits = 0, .bytes = total_bytes };
+
     const cache = getGlobalPipelinedWriteCache(dev.allocator);
-    const res = try cache.getOrCreate(dev, @min(max_batch_bytes, std.math.maxInt(u64)), lane_count);
+    const res = try cache.getOrCreate(dev, staging_size, lane_count);
 
     const begin_info = vk.CommandBufferBeginInfo{
         .flags = .{ .one_time_submit = true },
@@ -1899,7 +2191,7 @@ pub fn bufferWriteManySyncPipelined(regions: []const BufferWriteRegion) !BufferW
                 continue;
             }
             if (!r.dst.isHostVisible()) break;
-            if (!r.dst.write(r.dst_offset, r.src[0..@intCast(r.size)])) return error.NotMapped;
+            try r.dst.write(r.dst_offset, r.src[0..@intCast(r.size)]);
             i += 1;
             i_off = 0;
         }
@@ -1909,8 +2201,15 @@ pub fn bufferWriteManySyncPipelined(regions: []const BufferWriteRegion) !BufferW
         const staging = lane.staging;
         const staging_ptr = staging.ptr orelse return error.StagingNotMapped;
 
-        vkd.resetCommandBuffer(lane.cmd_buf, .{}) catch return error.VulkanError;
-        vkd.beginCommandBuffer(lane.cmd_buf, &begin_info) catch return error.VulkanError;
+        vkd.resetCommandBuffer(lane.cmd_buf, .{}) catch |err| {
+            if (err == error.DeviceLost) res.device_lost = true;
+            return mapPipelinedTransferError(err);
+        };
+        vkd.beginCommandBuffer(lane.cmd_buf, &begin_info) catch |err| {
+            if (err == error.DeviceLost) res.device_lost = true;
+            return mapPipelinedTransferError(err);
+        };
+        cmdBarrierBeforeTransferWrite(vkd, lane.cmd_buf);
 
         var staging_used: u64 = 0;
 
@@ -1924,7 +2223,7 @@ pub fn bufferWriteManySyncPipelined(regions: []const BufferWriteRegion) !BufferW
 
             // Interleave host-visible writes even inside the batch loop.
             if (r.dst.isHostVisible()) {
-                if (!r.dst.write(r.dst_offset, r.src[0..@intCast(r.size)])) return error.NotMapped;
+                try r.dst.write(r.dst_offset, r.src[0..@intCast(r.size)]);
                 i += 1;
                 i_off = 0;
                 continue;
@@ -1965,13 +2264,19 @@ pub fn bufferWriteManySyncPipelined(regions: []const BufferWriteRegion) !BufferW
         }
 
         if (staging_used == 0) {
-            vkd.endCommandBuffer(lane.cmd_buf) catch return error.VulkanError;
+            vkd.endCommandBuffer(lane.cmd_buf) catch |err| {
+                if (err == error.DeviceLost) res.device_lost = true;
+                return mapPipelinedTransferError(err);
+            };
             continue;
         }
 
-        staging.flushIfNeeded(0, staging_used);
+        try staging.flushIfNeeded(0, staging_used);
         cmdBarrierAfterTransferWrite(vkd, lane.cmd_buf);
-        vkd.endCommandBuffer(lane.cmd_buf) catch return error.VulkanError;
+        vkd.endCommandBuffer(lane.cmd_buf) catch |err| {
+            if (err == error.DeviceLost) res.device_lost = true;
+            return mapPipelinedTransferError(err);
+        };
 
         try res.submitLane(lane);
         submit_count += 1;
@@ -2011,9 +2316,9 @@ pub fn bufferCopyHostStagedSync(
     if (src.isHostVisible() and dst.isHostVisible()) {
         const src_ptr = src.ptr orelse return error.NotMapped;
         const dst_ptr = dst.ptr orelse return error.NotMapped;
-        src.invalidateIfNeeded(src_offset, size);
+        try src.invalidateIfNeeded(src_offset, size);
         @memcpy((dst_ptr + dst_offset)[0..@intCast(size)], (src_ptr + src_offset)[0..@intCast(size)]);
-        dst.flushIfNeeded(dst_offset, size);
+        try dst.flushIfNeeded(dst_offset, size);
         return .{ .src_submitted = false, .dst_submitted = false };
     }
 
@@ -2026,9 +2331,9 @@ pub fn bufferCopyHostStagedSync(
         const staging_ptr = staging.ptr orelse return error.StagingNotMapped;
 
         const src_ptr = src.ptr orelse return error.NotMapped;
-        src.invalidateIfNeeded(src_offset, size);
+        try src.invalidateIfNeeded(src_offset, size);
         @memcpy(staging_ptr[0..@intCast(size)], (src_ptr + src_offset)[0..@intCast(size)]);
-        staging.flushIfNeeded(0, size);
+        try staging.flushIfNeeded(0, size);
 
         const transfer_cache = getGlobalSyncTransferCache(dst_dev.allocator);
         const res = try transfer_cache.getOrCreate(dst_dev);
@@ -2038,17 +2343,18 @@ pub fn bufferCopyHostStagedSync(
             .flags = .{ .one_time_submit = true },
             .p_inheritance_info = null,
         };
-        vkd.resetCommandBuffer(cmd_buf, .{}) catch return error.VulkanError;
-        vkd.beginCommandBuffer(cmd_buf, &begin_info) catch return error.VulkanError;
+        vkd.resetCommandBuffer(cmd_buf, .{}) catch |err| return res.mapError(err);
+        vkd.beginCommandBuffer(cmd_buf, &begin_info) catch |err| return res.mapError(err);
 
         const copy_region = vk.BufferCopy{
             .src_offset = 0,
             .dst_offset = dst_offset,
             .size = size,
         };
+        cmdBarrierBeforeTransferWrite(vkd, cmd_buf);
         vkd.cmdCopyBuffer(cmd_buf, staging.buffer, dst.buffer, &.{copy_region});
         cmdBarrierAfterTransferWrite(vkd, cmd_buf);
-        vkd.endCommandBuffer(cmd_buf) catch return error.VulkanError;
+        vkd.endCommandBuffer(cmd_buf) catch |err| return res.mapError(err);
 
         const submit_info = vk.SubmitInfo{
             .wait_semaphore_count = 0,
@@ -2062,9 +2368,7 @@ pub fn bufferCopyHostStagedSync(
 
         const queue = syncQueue(dst_dev).queue;
         if (queue == .null_handle) return error.NoQueue;
-        vkd.resetFences(dst_dev.device, &.{res.fence}) catch return error.VulkanError;
-        vkd.queueSubmit(queue, &.{submit_info}, res.fence) catch return error.VulkanError;
-        _ = vkd.waitForFences(dst_dev.device, &.{res.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+        try res.submitAndWait(vkd, queue, submit_info);
 
         return .{ .src_submitted = false, .dst_submitted = true };
     }
@@ -2084,8 +2388,8 @@ pub fn bufferCopyHostStagedSync(
             .flags = .{ .one_time_submit = true },
             .p_inheritance_info = null,
         };
-        vkd.resetCommandBuffer(cmd_buf, .{}) catch return error.VulkanError;
-        vkd.beginCommandBuffer(cmd_buf, &begin_info) catch return error.VulkanError;
+        vkd.resetCommandBuffer(cmd_buf, .{}) catch |err| return res.mapError(err);
+        vkd.beginCommandBuffer(cmd_buf, &begin_info) catch |err| return res.mapError(err);
 
         const copy_region = vk.BufferCopy{
             .src_offset = src_offset,
@@ -2094,7 +2398,7 @@ pub fn bufferCopyHostStagedSync(
         };
         cmdBarrierBeforeTransferRead(vkd, cmd_buf);
         vkd.cmdCopyBuffer(cmd_buf, src.buffer, staging.buffer, &.{copy_region});
-        vkd.endCommandBuffer(cmd_buf) catch return error.VulkanError;
+        vkd.endCommandBuffer(cmd_buf) catch |err| return res.mapError(err);
 
         const submit_info = vk.SubmitInfo{
             .wait_semaphore_count = 0,
@@ -2108,16 +2412,14 @@ pub fn bufferCopyHostStagedSync(
 
         const queue = syncQueue(src_dev).queue;
         if (queue == .null_handle) return error.NoQueue;
-        vkd.resetFences(src_dev.device, &.{res.fence}) catch return error.VulkanError;
-        vkd.queueSubmit(queue, &.{submit_info}, res.fence) catch return error.VulkanError;
-        _ = vkd.waitForFences(src_dev.device, &.{res.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+        try res.submitAndWait(vkd, queue, submit_info);
 
         const staging_ptr = staging.ptr orelse return error.StagingNotMapped;
-        staging.invalidateIfNeeded(0, size);
+        try staging.invalidateIfNeeded(0, size);
 
         const dst_ptr = dst.ptr orelse return error.NotMapped;
         @memcpy((dst_ptr + dst_offset)[0..@intCast(size)], staging_ptr[0..@intCast(size)]);
-        dst.flushIfNeeded(dst_offset, size);
+        try dst.flushIfNeeded(dst_offset, size);
 
         return .{ .src_submitted = true, .dst_submitted = false };
     }
@@ -2145,8 +2447,8 @@ pub fn bufferCopyHostStagedSync(
     };
 
     // src submit
-    src_vkd.resetCommandBuffer(src_cmd, .{}) catch return error.VulkanError;
-    src_vkd.beginCommandBuffer(src_cmd, &begin_info) catch return error.VulkanError;
+    src_vkd.resetCommandBuffer(src_cmd, .{}) catch |err| return src_res.mapError(err);
+    src_vkd.beginCommandBuffer(src_cmd, &begin_info) catch |err| return src_res.mapError(err);
     cmdBarrierBeforeTransferRead(src_vkd, src_cmd);
     const src_copy = vk.BufferCopy{
         .src_offset = src_offset,
@@ -2154,7 +2456,7 @@ pub fn bufferCopyHostStagedSync(
         .size = size,
     };
     src_vkd.cmdCopyBuffer(src_cmd, src.buffer, src_staging.buffer, &.{src_copy});
-    src_vkd.endCommandBuffer(src_cmd) catch return error.VulkanError;
+    src_vkd.endCommandBuffer(src_cmd) catch |err| return src_res.mapError(err);
 
     const src_submit = vk.SubmitInfo{
         .wait_semaphore_count = 0,
@@ -2168,27 +2470,26 @@ pub fn bufferCopyHostStagedSync(
 
     const src_queue = syncQueue(src_dev).queue;
     if (src_queue == .null_handle) return error.NoQueue;
-    src_vkd.resetFences(src_dev.device, &.{src_res.fence}) catch return error.VulkanError;
-    src_vkd.queueSubmit(src_queue, &.{src_submit}, src_res.fence) catch return error.VulkanError;
-    _ = src_vkd.waitForFences(src_dev.device, &.{src_res.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+    try src_res.submitAndWait(src_vkd, src_queue, src_submit);
 
     const src_staging_ptr = src_staging.ptr orelse return error.StagingNotMapped;
-    src_staging.invalidateIfNeeded(0, size);
+    try src_staging.invalidateIfNeeded(0, size);
     const dst_staging_ptr = dst_staging.ptr orelse return error.StagingNotMapped;
     @memcpy(dst_staging_ptr[0..@intCast(size)], src_staging_ptr[0..@intCast(size)]);
-    dst_staging.flushIfNeeded(0, size);
+    try dst_staging.flushIfNeeded(0, size);
 
     // dst submit
-    dst_vkd.resetCommandBuffer(dst_cmd, .{}) catch return error.VulkanError;
-    dst_vkd.beginCommandBuffer(dst_cmd, &begin_info) catch return error.VulkanError;
+    dst_vkd.resetCommandBuffer(dst_cmd, .{}) catch |err| return dst_res.mapError(err);
+    dst_vkd.beginCommandBuffer(dst_cmd, &begin_info) catch |err| return dst_res.mapError(err);
     const dst_copy = vk.BufferCopy{
         .src_offset = 0,
         .dst_offset = dst_offset,
         .size = size,
     };
+    cmdBarrierBeforeTransferWrite(dst_vkd, dst_cmd);
     dst_vkd.cmdCopyBuffer(dst_cmd, dst_staging.buffer, dst.buffer, &.{dst_copy});
     cmdBarrierAfterTransferWrite(dst_vkd, dst_cmd);
-    dst_vkd.endCommandBuffer(dst_cmd) catch return error.VulkanError;
+    dst_vkd.endCommandBuffer(dst_cmd) catch |err| return dst_res.mapError(err);
 
     const dst_submit = vk.SubmitInfo{
         .wait_semaphore_count = 0,
@@ -2202,9 +2503,7 @@ pub fn bufferCopyHostStagedSync(
 
     const dst_queue = syncQueue(dst_dev).queue;
     if (dst_queue == .null_handle) return error.NoQueue;
-    dst_vkd.resetFences(dst_dev.device, &.{dst_res.fence}) catch return error.VulkanError;
-    dst_vkd.queueSubmit(dst_queue, &.{dst_submit}, dst_res.fence) catch return error.VulkanError;
-    _ = dst_vkd.waitForFences(dst_dev.device, &.{dst_res.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+    try dst_res.submitAndWait(dst_vkd, dst_queue, dst_submit);
 
     return .{ .src_submitted = true, .dst_submitted = true };
 }
@@ -2248,8 +2547,11 @@ pub fn bufferCopyHostStagedManySyncPipelined(
     const lane_count_env: u64 = env.getU64("GGML_VK_MIGRATION_PIPELINE_LANES", 2);
     const lane_count: usize = @intCast(@min(@as(u64, 4), @max(@as(u64, 1), lane_count_env)));
 
+    const staging_size = transferStagingSize(max_batch_bytes, regions);
+    if (staging_size == 0) return .{ .src_submits = 0, .dst_submits = 0, .bytes = 0 };
+
     const cache = getGlobalPipelinedCopyCache(src_dev.allocator);
-    const res = try cache.getOrCreate(src_dev, dst_dev, max_batch_bytes, lane_count);
+    const res = try cache.getOrCreate(src_dev, dst_dev, staging_size, lane_count);
 
     const staging_cap: u64 = @min(max_batch_bytes, res.staging_size);
     if (staging_cap == 0) return error.InvalidSize;
@@ -2279,11 +2581,24 @@ pub fn bufferCopyHostStagedManySyncPipelined(
         const src_staging_ptr = src_staging.ptr orelse return error.StagingNotMapped;
         const dst_staging_ptr = dst_staging.ptr orelse return error.StagingNotMapped;
 
-        src_vkd.resetCommandBuffer(lane.src_cmd, .{}) catch return error.VulkanError;
-        src_vkd.beginCommandBuffer(lane.src_cmd, &begin_info) catch return error.VulkanError;
+        src_vkd.resetCommandBuffer(lane.src_cmd, .{}) catch |err| {
+            if (err == error.DeviceLost) res.src_device_lost = true;
+            return mapPipelinedTransferError(err);
+        };
+        src_vkd.beginCommandBuffer(lane.src_cmd, &begin_info) catch |err| {
+            if (err == error.DeviceLost) res.src_device_lost = true;
+            return mapPipelinedTransferError(err);
+        };
         cmdBarrierBeforeTransferRead(src_vkd, lane.src_cmd);
-        dst_vkd.resetCommandBuffer(lane.dst_cmd, .{}) catch return error.VulkanError;
-        dst_vkd.beginCommandBuffer(lane.dst_cmd, &begin_info) catch return error.VulkanError;
+        dst_vkd.resetCommandBuffer(lane.dst_cmd, .{}) catch |err| {
+            if (err == error.DeviceLost) res.dst_device_lost = true;
+            return mapPipelinedTransferError(err);
+        };
+        dst_vkd.beginCommandBuffer(lane.dst_cmd, &begin_info) catch |err| {
+            if (err == error.DeviceLost) res.dst_device_lost = true;
+            return mapPipelinedTransferError(err);
+        };
+        cmdBarrierBeforeTransferWrite(dst_vkd, lane.dst_cmd);
 
         var staging_off: u64 = 0;
         var batch_bytes: u64 = 0;
@@ -2334,9 +2649,15 @@ pub fn bufferCopyHostStagedManySyncPipelined(
             pending = null;
         }
 
-        src_vkd.endCommandBuffer(lane.src_cmd) catch return error.VulkanError;
+        src_vkd.endCommandBuffer(lane.src_cmd) catch |err| {
+            if (err == error.DeviceLost) res.src_device_lost = true;
+            return mapPipelinedTransferError(err);
+        };
         cmdBarrierAfterTransferWrite(dst_vkd, lane.dst_cmd);
-        dst_vkd.endCommandBuffer(lane.dst_cmd) catch return error.VulkanError;
+        dst_vkd.endCommandBuffer(lane.dst_cmd) catch |err| {
+            if (err == error.DeviceLost) res.dst_device_lost = true;
+            return mapPipelinedTransferError(err);
+        };
 
         if (batch_bytes == 0) break;
 
@@ -2350,17 +2671,28 @@ pub fn bufferCopyHostStagedManySyncPipelined(
             .signal_semaphore_count = 0,
             .p_signal_semaphores = null,
         };
-        src_vkd.resetFences(src_dev.device, &.{lane.src_fence}) catch return error.VulkanError;
-        src_vkd.queueSubmit(src_queue, &.{src_submit}, lane.src_fence) catch return error.VulkanError;
+        src_vkd.resetFences(src_dev.device, &.{lane.src_fence}) catch |err| {
+            if (err == error.DeviceLost) res.src_device_lost = true;
+            std.log.err("vk transfer: migration source-fence reset failed device={} error={s}", .{ src_dev.idx, @errorName(err) });
+            return mapPipelinedTransferError(err);
+        };
+        queue_mod.submitSerialized(src_vkd, src_queue, &.{src_submit}, lane.src_fence) catch |err| {
+            if (err == error.DeviceLost) {
+                res.src_device_lost = true;
+                lane.src_pending = true;
+            }
+            std.log.err("vk transfer: migration source submit failed device={} bytes={} error={s}", .{ src_dev.idx, batch_bytes, @errorName(err) });
+            return mapPipelinedTransferError(err);
+        };
         lane.src_pending = true;
         src_submits += 1;
 
         // Wait for src so we can CPU copy staging.
         try res.waitLaneSrc(lane);
 
-        src_staging.invalidateIfNeeded(0, batch_bytes);
+        try src_staging.invalidateIfNeeded(0, batch_bytes);
         @memcpy(dst_staging_ptr[0..@intCast(batch_bytes)], src_staging_ptr[0..@intCast(batch_bytes)]);
-        dst_staging.flushIfNeeded(0, batch_bytes);
+        try dst_staging.flushIfNeeded(0, batch_bytes);
 
         // Submit dst upload (do not wait here; overlap with next batch's src download).
         const dst_submit = vk.SubmitInfo{
@@ -2372,8 +2704,19 @@ pub fn bufferCopyHostStagedManySyncPipelined(
             .signal_semaphore_count = 0,
             .p_signal_semaphores = null,
         };
-        dst_vkd.resetFences(dst_dev.device, &.{lane.dst_fence}) catch return error.VulkanError;
-        dst_vkd.queueSubmit(dst_queue, &.{dst_submit}, lane.dst_fence) catch return error.VulkanError;
+        dst_vkd.resetFences(dst_dev.device, &.{lane.dst_fence}) catch |err| {
+            if (err == error.DeviceLost) res.dst_device_lost = true;
+            std.log.err("vk transfer: migration destination-fence reset failed device={} error={s}", .{ dst_dev.idx, @errorName(err) });
+            return mapPipelinedTransferError(err);
+        };
+        queue_mod.submitSerialized(dst_vkd, dst_queue, &.{dst_submit}, lane.dst_fence) catch |err| {
+            if (err == error.DeviceLost) {
+                res.dst_device_lost = true;
+                lane.dst_pending = true;
+            }
+            std.log.err("vk transfer: migration destination submit failed device={} bytes={} error={s}", .{ dst_dev.idx, batch_bytes, @errorName(err) });
+            return mapPipelinedTransferError(err);
+        };
         lane.dst_pending = true;
         dst_submits += 1;
     }
@@ -2441,11 +2784,12 @@ pub fn bufferCopyHostStagedManySync(
 
     while (i < regions.len or pending != null) {
         // Start a new batch.
-        src_vkd.resetCommandBuffer(src_cmd, .{}) catch return error.VulkanError;
-        src_vkd.beginCommandBuffer(src_cmd, &begin_info) catch return error.VulkanError;
+        src_vkd.resetCommandBuffer(src_cmd, .{}) catch |err| return src_res.mapError(err);
+        src_vkd.beginCommandBuffer(src_cmd, &begin_info) catch |err| return src_res.mapError(err);
         cmdBarrierBeforeTransferRead(src_vkd, src_cmd);
-        dst_vkd.resetCommandBuffer(dst_cmd, .{}) catch return error.VulkanError;
-        dst_vkd.beginCommandBuffer(dst_cmd, &begin_info) catch return error.VulkanError;
+        dst_vkd.resetCommandBuffer(dst_cmd, .{}) catch |err| return dst_res.mapError(err);
+        dst_vkd.beginCommandBuffer(dst_cmd, &begin_info) catch |err| return dst_res.mapError(err);
+        cmdBarrierBeforeTransferWrite(dst_vkd, dst_cmd);
 
         var staging_off: u64 = 0;
         var batch_bytes: u64 = 0;
@@ -2498,9 +2842,9 @@ pub fn bufferCopyHostStagedManySync(
             pending = null;
         }
 
-        src_vkd.endCommandBuffer(src_cmd) catch return error.VulkanError;
+        src_vkd.endCommandBuffer(src_cmd) catch |err| return src_res.mapError(err);
         cmdBarrierAfterTransferWrite(dst_vkd, dst_cmd);
-        dst_vkd.endCommandBuffer(dst_cmd) catch return error.VulkanError;
+        dst_vkd.endCommandBuffer(dst_cmd) catch |err| return dst_res.mapError(err);
 
         if (batch_bytes == 0) break;
 
@@ -2514,15 +2858,13 @@ pub fn bufferCopyHostStagedManySync(
             .signal_semaphore_count = 0,
             .p_signal_semaphores = null,
         };
-        src_vkd.resetFences(src_dev.device, &.{src_res.fence}) catch return error.VulkanError;
-        src_vkd.queueSubmit(src_queue, &.{src_submit}, src_res.fence) catch return error.VulkanError;
-        _ = src_vkd.waitForFences(src_dev.device, &.{src_res.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+        try src_res.submitAndWait(src_vkd, src_queue, src_submit);
         src_submits += 1;
 
         // CPU memcpy from src staging to dst staging.
-        src_staging.invalidateIfNeeded(0, batch_bytes);
+        try src_staging.invalidateIfNeeded(0, batch_bytes);
         @memcpy(dst_staging_ptr[0..@intCast(batch_bytes)], src_staging_ptr[0..@intCast(batch_bytes)]);
-        dst_staging.flushIfNeeded(0, batch_bytes);
+        try dst_staging.flushIfNeeded(0, batch_bytes);
 
         // Submit dst upload and wait.
         const dst_submit = vk.SubmitInfo{
@@ -2534,16 +2876,13 @@ pub fn bufferCopyHostStagedManySync(
             .signal_semaphore_count = 0,
             .p_signal_semaphores = null,
         };
-        dst_vkd.resetFences(dst_dev.device, &.{dst_res.fence}) catch return error.VulkanError;
-        dst_vkd.queueSubmit(dst_queue, &.{dst_submit}, dst_res.fence) catch return error.VulkanError;
-        _ = dst_vkd.waitForFences(dst_dev.device, &.{dst_res.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+        try dst_res.submitAndWait(dst_vkd, dst_queue, dst_submit);
         dst_submits += 1;
     }
 
     return .{ .src_submits = src_submits, .dst_submits = dst_submits, .bytes = total_bytes };
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_buffer_memset (line 6276)
 // Fills a GPU buffer with a 32-bit value synchronously.
 pub fn bufferMemset(
     buf: *VkBuffer,
@@ -2556,7 +2895,7 @@ pub fn bufferMemset(
 
     // If UMA device with host-visible memory, use direct memset
     if (buf.isHostVisible() and dev.uma) {
-        const dst_ptr = buf.ptr orelse return error.NotMapped;
+        const dst_ptr = try mappedPtrOrError(buf);
         // Expand u32 value to byte pattern
         const byte_val: u8 = @truncate(value);
         @memset((dst_ptr + offset)[0..@intCast(size)], byte_val);
@@ -2573,8 +2912,8 @@ pub fn bufferMemset(
         .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
-    vkd.resetCommandBuffer(cmd_buf, .{}) catch return error.VulkanError;
-    vkd.beginCommandBuffer(cmd_buf, &begin_info) catch return error.VulkanError;
+    vkd.resetCommandBuffer(cmd_buf, .{}) catch |err| return res.mapError(err);
+    vkd.beginCommandBuffer(cmd_buf, &begin_info) catch |err| return res.mapError(err);
 
     // CRITICAL FIX (Bug #23): Add barrier BEFORE memset (consistency with other sync ops)
     // Ensures prior operations complete before overwriting buffer
@@ -2585,7 +2924,7 @@ pub fn bufferMemset(
     cmdBarrierAfterTransferWrite(vkd, cmd_buf);
 
     // End command buffer
-    vkd.endCommandBuffer(cmd_buf) catch return error.VulkanError;
+    vkd.endCommandBuffer(cmd_buf) catch |err| return res.mapError(err);
 
     // Submit and wait
     const submit_info = vk.SubmitInfo{
@@ -2600,9 +2939,7 @@ pub fn bufferMemset(
 
     const queue = syncQueue(dev).queue;
     if (queue == .null_handle) return error.NoQueue;
-    vkd.resetFences(dev.device, &.{res.fence}) catch return error.VulkanError;
-    vkd.queueSubmit(queue, &.{submit_info}, res.fence) catch return error.VulkanError;
-    _ = vkd.waitForFences(dev.device, &.{res.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+    try res.submitAndWait(vkd, queue, submit_info);
 }
 
 /// Batch version of `bufferMemset` for offset=0 and full-buffer fills.
@@ -2629,8 +2966,8 @@ pub fn bufferMemsetMany(
         .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
-    vkd.resetCommandBuffer(cmd_buf, .{}) catch return error.VulkanError;
-    vkd.beginCommandBuffer(cmd_buf, &begin_info) catch return error.VulkanError;
+    vkd.resetCommandBuffer(cmd_buf, .{}) catch |err| return res.mapError(err);
+    vkd.beginCommandBuffer(cmd_buf, &begin_info) catch |err| return res.mapError(err);
 
     for (buffers) |buf| {
         // Best-effort: ignore buffers from other devices (callers should group by device).
@@ -2638,7 +2975,7 @@ pub fn bufferMemsetMany(
 
         // If UMA device with host-visible memory, use direct memset (matches bufferMemset).
         if (buf.isHostVisible() and dev.uma) {
-            const dst_ptr = buf.ptr orelse continue;
+            const dst_ptr = try mappedPtrOrError(buf);
             const byte_val: u8 = @truncate(value);
             @memset(dst_ptr[0..@intCast(buf.size)], byte_val);
             continue;
@@ -2651,7 +2988,7 @@ pub fn bufferMemsetMany(
     if (needs_submit) {
         cmdBarrierAfterTransferWrite(vkd, cmd_buf);
     }
-    vkd.endCommandBuffer(cmd_buf) catch return error.VulkanError;
+    vkd.endCommandBuffer(cmd_buf) catch |err| return res.mapError(err);
 
     if (!needs_submit) return;
 
@@ -2667,12 +3004,9 @@ pub fn bufferMemsetMany(
 
     const queue = syncQueue(dev).queue;
     if (queue == .null_handle) return error.NoQueue;
-    vkd.resetFences(dev.device, &.{res.fence}) catch return error.VulkanError;
-    vkd.queueSubmit(queue, &.{submit_info}, res.fence) catch return error.VulkanError;
-    _ = vkd.waitForFences(dev.device, &.{res.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+    try res.submitAndWait(vkd, queue, submit_info);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_buffer_copy (line 6238)
 // Copies data between two GPU buffers synchronously.
 pub fn bufferCopy(
     dst: *VkBuffer,
@@ -2694,11 +3028,13 @@ pub fn bufferCopy(
         .flags = .{ .one_time_submit = true },
         .p_inheritance_info = null,
     };
-    vkd.resetCommandBuffer(cmd_buf, .{}) catch return error.VulkanError;
-    vkd.beginCommandBuffer(cmd_buf, &begin_info) catch return error.VulkanError;
+    vkd.resetCommandBuffer(cmd_buf, .{}) catch |err| return res.mapError(err);
+    vkd.beginCommandBuffer(cmd_buf, &begin_info) catch |err| return res.mapError(err);
 
-    // Copy buffer
+    // Copy buffer. Source reads and destination writes can both depend on prior
+    // compute accesses recorded on this queue.
     cmdBarrierBeforeTransferRead(vkd, cmd_buf);
+    cmdBarrierBeforeTransferWrite(vkd, cmd_buf);
     const copy_region = vk.BufferCopy{
         .src_offset = src_offset,
         .dst_offset = dst_offset,
@@ -2708,7 +3044,7 @@ pub fn bufferCopy(
     cmdBarrierAfterTransferWrite(vkd, cmd_buf);
 
     // End command buffer
-    vkd.endCommandBuffer(cmd_buf) catch return error.VulkanError;
+    vkd.endCommandBuffer(cmd_buf) catch |err| return res.mapError(err);
 
     // Submit and wait
     const submit_info = vk.SubmitInfo{
@@ -2723,9 +3059,7 @@ pub fn bufferCopy(
 
     const queue = syncQueue(dev).queue;
     if (queue == .null_handle) return error.NoQueue;
-    vkd.resetFences(dev.device, &.{res.fence}) catch return error.VulkanError;
-    vkd.queueSubmit(queue, &.{submit_info}, res.fence) catch return error.VulkanError;
-    _ = vkd.waitForFences(dev.device, &.{res.fence}, vk.Bool32.true, std.math.maxInt(u64)) catch return error.VulkanError;
+    try res.submitAndWait(vkd, queue, submit_info);
 }
 
 // =============================================================================
@@ -2741,6 +3075,11 @@ test "VkBuffer methods" {
     try std.testing.expect(buf.isHostVisible());
     try std.testing.expect(buf.isDeviceLocal());
     try std.testing.expect(buf.isHostCoherent());
+}
+
+test "buffer: host-visible memset rejects an unmapped buffer" {
+    const buf = VkBuffer{};
+    try std.testing.expectError(error.NotMapped, mappedPtrOrError(&buf));
 }
 
 test "BufferUsageFlags" {
@@ -2768,6 +3107,25 @@ test "VkSubbuffer" {
     const full = subbufferFull(&buf);
     try std.testing.expectEqual(@as(u64, 0), full.offset);
     try std.testing.expectEqual(@as(u64, 4096), full.size);
+}
+
+test "buffer: pipelined transfer staging follows payload size and max batch" {
+    const small = [_]struct { size: u64 }{ .{ .size = 8 }, .{ .size = 16 } };
+    const large = [_]struct { size: u64 }{ .{ .size = 1024 }, .{ .size = 512 } };
+    const empty = [_]struct { size: u64 }{};
+
+    try std.testing.expectEqual(@as(u64, 24), transferStagingSize(256, &small));
+    try std.testing.expectEqual(@as(u64, 256), transferStagingSize(256, &large));
+    try std.testing.expectEqual(@as(u64, 0), transferStagingSize(256, &empty));
+}
+
+test "buffer: transfer-write barrier waits for prior compute and transfer accesses" {
+    const barrier = transferWriteBarrier();
+    try std.testing.expect(barrier.src_access_mask.shader_read);
+    try std.testing.expect(barrier.src_access_mask.shader_write);
+    try std.testing.expect(barrier.src_access_mask.transfer_read);
+    try std.testing.expect(barrier.src_access_mask.transfer_write);
+    try std.testing.expect(barrier.dst_access_mask.transfer_write);
 }
 
 // Note: createBuffer tests removed as they require a real Vulkan device.

@@ -8,6 +8,7 @@ const env = @import("../env.zig");
 const vk_mod = @import("vk.zig");
 const vk = vk_mod.vk;
 const device_mod = @import("../device/device.zig");
+const queue_mod = @import("../device/queue.zig");
 const buffer = @import("../memory/buffer.zig");
 const memory = @import("../memory/memory.zig");
 const ts = @import("timestamp.zig");
@@ -23,7 +24,7 @@ pub const GpuMemTune = struct {
     readback_bw_Bps: f64 = 0,
 };
 
-pub fn autotune(dev: *device_mod.VkDevice, allocator: std.mem.Allocator) ?GpuMemTune {
+pub fn autotune(dev: *device_mod.VkDevice, allocator: std.mem.Allocator) error{DeviceLost}!?GpuMemTune {
     const vkd = dev.vkd orelse return null;
 
     // Requires timestamp queries support.
@@ -44,7 +45,11 @@ pub fn autotune(dev: *device_mod.VkDevice, allocator: std.mem.Allocator) ?GpuMem
         size_bytes,
         memory.MemoryPropertyPresets.DeviceLocal,
         null,
-    ) catch return null;
+    ) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        std.log.debug("vk autotune_gpu_mem: src_dev alloc failed (bytes={d}): {s}", .{ size_bytes, @errorName(err) });
+        return null;
+    };
     defer buffer.destroyBuffer(allocator, src_dev);
 
     const dst_dev = buffer.createBufferCheck(
@@ -53,10 +58,18 @@ pub fn autotune(dev: *device_mod.VkDevice, allocator: std.mem.Allocator) ?GpuMem
         size_bytes,
         memory.MemoryPropertyPresets.DeviceLocal,
         null,
-    ) catch return null;
+    ) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        std.log.debug("vk autotune_gpu_mem: dst_dev alloc failed (bytes={d}): {s}", .{ size_bytes, @errorName(err) });
+        return null;
+    };
     defer buffer.destroyBuffer(allocator, dst_dev);
 
-    const staging = buffer.createStagingBuffer(allocator, dev, size_bytes) catch return null;
+    const staging = buffer.createStagingBuffer(allocator, dev, size_bytes) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        std.log.debug("vk autotune_gpu_mem: staging alloc failed (bytes={d}): {s}", .{ size_bytes, @errorName(err) });
+        return null;
+    };
     defer buffer.destroyBuffer(allocator, staging);
 
     // Touch staging memory so CPU page faults don't leak into GPU timings.
@@ -65,9 +78,21 @@ pub fn autotune(dev: *device_mod.VkDevice, allocator: std.mem.Allocator) ?GpuMem
         std.mem.doNotOptimizeAway(p[0]);
     }
 
-    const device_copy_ns = timeCopyNs(dev, vkd, dst_dev, src_dev, size_bytes, iters) catch return null;
-    const upload_ns = timeCopyNs(dev, vkd, dst_dev, staging, size_bytes, iters) catch return null;
-    const readback_ns = timeCopyNs(dev, vkd, staging, src_dev, size_bytes, iters) catch return null;
+    const device_copy_ns = timeCopyNs(dev, vkd, dst_dev, src_dev, size_bytes, iters) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        std.log.debug("vk autotune_gpu_mem: device_copy timing failed: {s}", .{@errorName(err)});
+        return null;
+    };
+    const upload_ns = timeCopyNs(dev, vkd, dst_dev, staging, size_bytes, iters) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        std.log.debug("vk autotune_gpu_mem: upload timing failed: {s}", .{@errorName(err)});
+        return null;
+    };
+    const readback_ns = timeCopyNs(dev, vkd, staging, src_dev, size_bytes, iters) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        std.log.debug("vk autotune_gpu_mem: readback timing failed: {s}", .{@errorName(err)});
+        return null;
+    };
 
     const device_bw = nsToBps(size_bytes, device_copy_ns);
     const upload_bw = nsToBps(size_bytes, upload_ns);
@@ -153,7 +178,7 @@ fn submitAndWait(dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper, cmd: vk.Comma
     const q = dev.transfer_queue.queue;
     if (q == .null_handle) return error.NoQueue;
 
-    try vkd.queueSubmit(q, &.{submit}, fence);
+    try queue_mod.submitSerialized(vkd, q, &.{submit}, fence);
     _ = try vkd.waitForFences(dev.device, &.{fence}, @as(vk.Bool32, @fromBackingInt(@intCast(1))), std.math.maxInt(u64));
 }
 

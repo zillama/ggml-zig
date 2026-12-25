@@ -1,4 +1,3 @@
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 // Re-exports vulkan-zig bindings for use in the Vulkan backend.
 //
 // vulkan-zig provides:

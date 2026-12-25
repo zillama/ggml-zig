@@ -189,14 +189,12 @@ test "device: buffer read/write operations" {
         byte.* = @intCast(i % 256);
     }
 
-    const write_ok = test_buffer.write(0, &test_data);
-    try std.testing.expect(write_ok);
+    try test_buffer.write(0, &test_data);
     std.debug.print("\n✓ Wrote {} bytes to buffer\n", .{test_data.len});
 
     // Read back and verify
     var read_data: [256]u8 = undefined;
-    const read_ok = test_buffer.read(0, &read_data);
-    try std.testing.expect(read_ok);
+    try test_buffer.read(0, &read_data);
 
     try std.testing.expectEqualSlices(u8, &test_data, &read_data);
     std.debug.print("✓ Read back and verified {} bytes\n", .{read_data.len});

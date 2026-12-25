@@ -5,6 +5,7 @@ const vk = vk_mod.vk;
 
 const env = @import("../env.zig");
 const device_mod = @import("../device/device.zig");
+const queue_mod = @import("../device/queue.zig");
 const buffer = @import("../memory/buffer.zig");
 const memory = @import("../memory/memory.zig");
 const ts = @import("timestamp.zig");
@@ -80,7 +81,7 @@ fn submitAndWait(dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper, cmd: vk.Comma
     const fence = try vkd.createFence(dev.device, &fence_info, null);
     defer vkd.destroyFence(dev.device, fence, null);
 
-    try vkd.queueSubmit(queue, &.{submit}, fence);
+    try queue_mod.submitSerialized(vkd, queue, &.{submit}, fence);
     _ = try vkd.waitForFences(dev.device, &.{fence}, vk.Bool32.true, std.math.maxInt(u64));
 }
 
@@ -190,7 +191,7 @@ fn scoreFromMatmulNs(avg_ns: u64, m: u32, n: u32, k: u32) u64 {
 /// Ref: vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: mul_mat pipeline setup / dispatch patterns.
 ///
 /// Returns null if the device doesn't support timestamp queries or lacks the required pipelines.
-pub fn benchDeviceMatmul(dev: *device_mod.VkDevice, allocator: std.mem.Allocator) ?BenchResult {
+pub fn benchDeviceMatmul(dev: *device_mod.VkDevice, allocator: std.mem.Allocator) error{DeviceLost}!?BenchResult {
     const vkd = dev.vkd orelse return null;
 
     if (dev.properties.limits.timestamp_compute_and_graphics == .false) return null;
@@ -211,24 +212,45 @@ pub fn benchDeviceMatmul(dev: *device_mod.VkDevice, allocator: std.mem.Allocator
     const bytes_b: u64 = @as(u64, n) * @as(u64, k) * 4;
     const bytes_d: u64 = @as(u64, m) * @as(u64, n) * 4;
 
-    const a_dev = buffer.createBufferCheck(allocator, dev, bytes_a, memory.MemoryPropertyPresets.DeviceLocal, null) catch return null;
+    const a_dev = buffer.createBufferCheck(allocator, dev, bytes_a, memory.MemoryPropertyPresets.DeviceLocal, null) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        return null;
+    };
     defer buffer.destroyBuffer(allocator, a_dev);
-    const b_dev = buffer.createBufferCheck(allocator, dev, bytes_b, memory.MemoryPropertyPresets.DeviceLocal, null) catch return null;
+    const b_dev = buffer.createBufferCheck(allocator, dev, bytes_b, memory.MemoryPropertyPresets.DeviceLocal, null) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        return null;
+    };
     defer buffer.destroyBuffer(allocator, b_dev);
-    const d_dev = buffer.createBufferCheck(allocator, dev, bytes_d, memory.MemoryPropertyPresets.DeviceLocal, null) catch return null;
+    const d_dev = buffer.createBufferCheck(allocator, dev, bytes_d, memory.MemoryPropertyPresets.DeviceLocal, null) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        return null;
+    };
     defer buffer.destroyBuffer(allocator, d_dev);
 
-    const a_stage = buffer.createBufferCheck(allocator, dev, bytes_a, memory.MemoryPropertyPresets.HostVisibleCoherent, null) catch return null;
+    const a_stage = buffer.createBufferCheck(allocator, dev, bytes_a, memory.MemoryPropertyPresets.HostVisibleCoherent, null) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        return null;
+    };
     defer buffer.destroyBuffer(allocator, a_stage);
-    const b_stage = buffer.createBufferCheck(allocator, dev, bytes_b, memory.MemoryPropertyPresets.HostVisibleCoherent, null) catch return null;
+    const b_stage = buffer.createBufferCheck(allocator, dev, bytes_b, memory.MemoryPropertyPresets.HostVisibleCoherent, null) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        return null;
+    };
     defer buffer.destroyBuffer(allocator, b_stage);
 
     if (a_stage.getMappedSlice()) |s| @memset(s, 0);
     if (b_stage.getMappedSlice()) |s| @memset(s, 0);
 
-    const desc_pool = createDescriptorPool(dev, vkd) catch return null;
+    const desc_pool = createDescriptorPool(dev, vkd) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        return null;
+    };
     defer vkd.destroyDescriptorPool(dev.device, desc_pool, null);
-    const set = allocateOneDescriptorSet(dev, vkd, desc_pool) catch return null;
+    const set = allocateOneDescriptorSet(dev, vkd, desc_pool) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        return null;
+    };
 
     const pc = push_constants.MatMatPushConstants{
         .M = m,
@@ -250,15 +272,27 @@ pub fn benchDeviceMatmul(dev: *device_mod.VkDevice, allocator: std.mem.Allocator
 
     const elements = [3]u32{ m, n, 1 };
 
-    const cmd_pool = createCommandPool(dev, vkd) catch return null;
+    const cmd_pool = createCommandPool(dev, vkd) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        return null;
+    };
     defer vkd.destroyCommandPool(dev.device, cmd_pool, null);
 
-    const cmd = allocatePrimaryCommandBuffer(vkd, dev.device, cmd_pool) catch return null;
+    const cmd = allocatePrimaryCommandBuffer(vkd, dev.device, cmd_pool) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        return null;
+    };
 
-    var tq = ts.TimestampQuery.init(vkd, dev.device, 2) catch return null;
+    var tq = ts.TimestampQuery.init(vkd, dev.device, 2) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        return null;
+    };
     defer tq.deinit(vkd, dev.device);
 
-    beginCmd(vkd, cmd) catch return null;
+    beginCmd(vkd, cmd) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        return null;
+    };
 
     // Upload A/B once.
     const copy_a = vk.BufferCopy{ .src_offset = 0, .dst_offset = 0, .size = bytes_a };
@@ -292,10 +326,19 @@ pub fn benchDeviceMatmul(dev: *device_mod.VkDevice, allocator: std.mem.Allocator
 
     tq.cmdWrite(vkd, cmd, .{ .compute_shader = true }, 1);
 
-    endCmd(vkd, cmd) catch return null;
-    submitAndWait(dev, vkd, cmd) catch return null;
+    endCmd(vkd, cmd) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        return null;
+    };
+    submitAndWait(dev, vkd, cmd) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        return null;
+    };
 
-    const pair = tq.readU64Pair(vkd, dev.device, 0) catch return null;
+    const pair = tq.readU64Pair(vkd, dev.device, 0) catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        return null;
+    };
     const total_ns = ts.TimestampQuery.deltaNs(dev.properties.limits.timestamp_period, pair.start, pair.end);
     const avg_ns = total_ns / @as(u64, iters);
 

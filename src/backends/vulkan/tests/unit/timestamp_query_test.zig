@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const instance = @import("../../device/instance.zig");
+const queue_mod = @import("../../device/queue.zig");
 const vk_mod = @import("../../core/vk.zig");
 const vk = vk_mod.vk;
 const ts = @import("../../core/timestamp.zig");
@@ -109,8 +110,8 @@ test "timestamp: basic query pool + cmdWriteTimestamp" {
         .p_signal_semaphores = null,
     };
 
-    try vkd.queueSubmit(queue_handle, &.{submit_info}, .null_handle);
-    try vkd.queueWaitIdle(queue_handle);
+    try queue_mod.submitSerialized(vkd, queue_handle, &.{submit_info}, .null_handle);
+    try queue_mod.waitIdleSerialized(vkd, queue_handle);
 
     const pair = try tq.readU64Pair(vkd, logical_device, 0);
     const delta_ns = ts.TimestampQuery.deltaNs(props.limits.timestamp_period, pair.start, pair.end);

@@ -145,7 +145,7 @@ test "tensor_compute: buffer upload and readback" {
     if (buf.isHostVisible()) {
         var readback_data: [16]f32 = undefined;
         const read_slice = std.mem.sliceAsBytes(&readback_data);
-        try std.testing.expect(buf.read(0, read_slice));
+        try buf.read(0, read_slice);
 
         // Verify first few values
         for (0..4) |i| {

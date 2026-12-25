@@ -1,10 +1,37 @@
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: struct vk_command_pool
 // Refactor: Now uses vk.zig types instead of ?*anyopaque
 // Diff: cmd_buffer_idx changed from C++ uint32_t to Zig u32 (matching ABI)
 
 const std = @import("std");
 const vk_mod = @import("../core/vk.zig");
 const vk = vk_mod.vk;
+
+// Vulkan queue operations require external host synchronization. The vendor
+// backend protects submissions with a process-wide queue mutex; share one lock
+// across all queues and users of this Zig port for the same guarantee.
+var queue_api_mutex: std.Io.Mutex = .init;
+
+pub fn submitSerialized(
+    vkd: vk.DeviceWrapper,
+    queue: vk.Queue,
+    submits: ?[]const vk.SubmitInfo,
+    fence: vk.Fence,
+) !void {
+    std.Io.Threaded.mutexLockUncancelable(&queue_api_mutex);
+    defer std.Io.Threaded.mutexUnlock(&queue_api_mutex);
+    try vkd.queueSubmit(queue, submits, fence);
+}
+
+pub fn waitIdleSerialized(vkd: vk.DeviceWrapper, queue: vk.Queue) !void {
+    std.Io.Threaded.mutexLockUncancelable(&queue_api_mutex);
+    defer std.Io.Threaded.mutexUnlock(&queue_api_mutex);
+    try vkd.queueWaitIdle(queue);
+}
+
+pub fn deviceWaitIdleSerialized(vkd: vk.DeviceWrapper, device: vk.Device) !void {
+    std.Io.Threaded.mutexLockUncancelable(&queue_api_mutex);
+    defer std.Io.Threaded.mutexUnlock(&queue_api_mutex);
+    try vkd.deviceWaitIdle(device);
+}
 
 pub const VkCommandPool = struct {
     pool_handle: ?vk.CommandPool = null, // vk::CommandPool (nullable)
@@ -63,7 +90,6 @@ pub const StageFlags = struct {
     pub const ComputeAndTransfer: VkPipelineStageFlags = ComputeShader | Transfer;
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: struct vk_queue
 // Refactor: Now uses vk.Queue from vk.zig instead of ?*anyopaque
 // Diff: queue_family_index changed from C++ uint32_t to Zig u32 (matching ABI)
 pub const VkQueue = struct {
@@ -89,7 +115,6 @@ pub fn init_queue(queue: *VkQueue, family_index: u32, stage_flags: VkPipelineSta
     };
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_create_queue
 pub fn create(queue: *VkQueue, family_index: u32, stage_flags: VkPipelineStageFlags, transfer_only: bool, handle: vk.Queue) void {
     init_queue(queue, family_index, stage_flags, transfer_only);
     queue.queue = handle;
@@ -99,7 +124,6 @@ pub fn set_handle(queue: *VkQueue, handle: vk.Queue) void {
     queue.queue = handle;
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: vk_queue::copyFrom
 // "copy everything except the cmd_pool"
 pub fn copy_from(dest: *VkQueue, src: *const VkQueue) void {
     dest.queue_family_index = src.queue_family_index;
@@ -121,7 +145,6 @@ pub fn maybe_cleanup_command_pool(pool: *VkCommandPool) void {
     }
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_find_queue_family_index (lines 2179-2218)
 // Finds the best queue family index matching requirements and avoiding undesired flags.
 // Search strategy:
 //   1. Try families with required flags, avoiding undesired ones, not compute_index

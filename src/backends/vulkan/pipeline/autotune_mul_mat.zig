@@ -18,6 +18,7 @@ const env = @import("../env.zig");
 const ts = @import("../core/timestamp.zig");
 
 const device_mod = @import("../device/device.zig");
+const queue_mod = @import("../device/queue.zig");
 const buffer_context = @import("../memory/buffer_context.zig");
 const buffer = @import("../memory/buffer.zig");
 const push_constants = @import("push_constants.zig");
@@ -70,6 +71,13 @@ const VariantTimes = struct {
         };
     }
 };
+
+fn benchmarkOrFallback(result: anyerror!VariantTimes) error{DeviceLost}!VariantTimes {
+    return result catch |err| {
+        if (err == error.DeviceLost) return error.DeviceLost;
+        return .{};
+    };
+}
 
 fn typeSizeBytes(type_: ggml.ggml_type) u32 {
     return switch (type_) {
@@ -251,8 +259,8 @@ fn submitAndWait(dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper, cmd: vk.Comma
         .p_signal_semaphores = undefined,
     };
 
-    try vkd.queueSubmit(dev.compute_queue.queue, &.{submit}, .null_handle);
-    try vkd.queueWaitIdle(dev.compute_queue.queue);
+    try queue_mod.submitSerialized(vkd, dev.compute_queue.queue, &.{submit}, .null_handle);
+    try queue_mod.waitIdleSerialized(vkd, dev.compute_queue.queue);
 }
 
 fn updateDescriptorSet3(
@@ -461,7 +469,7 @@ fn benchmarkVariantsForSize(
 /// - Picks the smallest size where L is best as `l_threshold`.
 /// - Picks the smallest size where M beats S as `m_threshold`.
 /// - Falls back to defaults if the measurements are inconclusive.
-pub fn autotuneMulMatThresholdsF32(dev: *device_mod.VkDevice, allocator: std.mem.Allocator) void {
+pub fn autotuneMulMatThresholdsF32(dev: *device_mod.VkDevice, allocator: std.mem.Allocator) error{DeviceLost}!void {
     if (!env.getBool(env.Vars.AUTOTUNE)) return;
     if (dev.pipeline_registry_initialized == false) return;
 
@@ -503,12 +511,12 @@ pub fn autotuneMulMatThresholdsF32(dev: *device_mod.VkDevice, allocator: std.mem
 
         for (ks) |k| {
             if (!mp_f32.is_empty()) {
-                const vt_f32 = benchmarkVariantsForSize(dev, allocator, mp_f32, .F32, sz, sz, k, iterations_cfg) catch VariantTimes{};
+                const vt_f32 = try benchmarkOrFallback(benchmarkVariantsForSize(dev, allocator, mp_f32, .F32, sz, sz, k, iterations_cfg));
                 vt_total = vt_total.add(vt_f32);
             }
 
             if (!mp_f16.is_empty()) {
-                const vt_f16 = benchmarkVariantsForSize(dev, allocator, mp_f16, .F16, sz, sz, k, iterations_cfg) catch VariantTimes{};
+                const vt_f16 = try benchmarkOrFallback(benchmarkVariantsForSize(dev, allocator, mp_f16, .F16, sz, sz, k, iterations_cfg));
                 vt_total = vt_total.add(vt_f16);
             }
         }
@@ -519,16 +527,16 @@ pub fn autotuneMulMatThresholdsF32(dev: *device_mod.VkDevice, allocator: std.mem
         const tall_m = sz * aspect_scale;
 
         if (!mp_f32.is_empty()) {
-            const vt_wide_f32 = benchmarkVariantsForSize(dev, allocator, mp_f32, .F32, sz, wide_n, k_asym, iterations_cfg) catch VariantTimes{};
+            const vt_wide_f32 = try benchmarkOrFallback(benchmarkVariantsForSize(dev, allocator, mp_f32, .F32, sz, wide_n, k_asym, iterations_cfg));
             vt_total = vt_total.add(vt_wide_f32);
-            const vt_tall_f32 = benchmarkVariantsForSize(dev, allocator, mp_f32, .F32, tall_m, sz, k_asym, iterations_cfg) catch VariantTimes{};
+            const vt_tall_f32 = try benchmarkOrFallback(benchmarkVariantsForSize(dev, allocator, mp_f32, .F32, tall_m, sz, k_asym, iterations_cfg));
             vt_total = vt_total.add(vt_tall_f32);
         }
 
         if (!mp_f16.is_empty()) {
-            const vt_wide_f16 = benchmarkVariantsForSize(dev, allocator, mp_f16, .F16, sz, wide_n, k_asym, iterations_cfg) catch VariantTimes{};
+            const vt_wide_f16 = try benchmarkOrFallback(benchmarkVariantsForSize(dev, allocator, mp_f16, .F16, sz, wide_n, k_asym, iterations_cfg));
             vt_total = vt_total.add(vt_wide_f16);
-            const vt_tall_f16 = benchmarkVariantsForSize(dev, allocator, mp_f16, .F16, tall_m, sz, k_asym, iterations_cfg) catch VariantTimes{};
+            const vt_tall_f16 = try benchmarkOrFallback(benchmarkVariantsForSize(dev, allocator, mp_f16, .F16, tall_m, sz, k_asym, iterations_cfg));
             vt_total = vt_total.add(vt_tall_f16);
         }
 
@@ -579,6 +587,12 @@ pub fn autotuneMulMatThresholdsF32(dev: *device_mod.VkDevice, allocator: std.mem
 // ============================================================================
 // Tests
 // ============================================================================
+
+test "autotune: best-effort benchmark fallback propagates device loss" {
+    const fallback = try benchmarkOrFallback(error.Skip);
+    try std.testing.expect(fallback.bestVariant() == null);
+    try std.testing.expectError(error.DeviceLost, benchmarkOrFallback(error.DeviceLost));
+}
 
 test "VariantTimes.bestVariant" {
     // Large is fastest

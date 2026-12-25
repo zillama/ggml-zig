@@ -1,5 +1,4 @@
 // Vulkan transfer operations and staging buffer management
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 
 const std = @import("std");
 const buffer = @import("buffer.zig");
@@ -82,7 +81,6 @@ pub const BufferCopy = vk.BufferCopy;
 // =============================================================================
 
 // Transfer operation state for a command buffer
-// Ported from vendor vk_context usage in transfer functions
 pub const TransferContext = struct {
     // Command buffer handle
     command_buffer: vk.CommandBuffer = .null_handle,
@@ -132,7 +130,6 @@ pub const TransferContext = struct {
 // Sync Buffers (Pipeline Barrier)
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_sync_buffers (line 2487)
 // Records a pipeline barrier to synchronize buffer access between operations.
 //
 // For compute queues: synchronizes shader read/write and transfer read/write
@@ -185,7 +182,6 @@ pub fn getStageFlags(transfer_only: bool) PipelineStageFlags {
 // Buffer Copy Operations
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_buffer_copy_async (line 6229)
 // Records a buffer-to-buffer copy command.
 //
 // Parameters:
@@ -266,7 +262,6 @@ pub fn bufferCopyRegions(
 // 2D Buffer Write (Strided Copy)
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_buffer_write_2d_async (line 6035)
 // Writes data from host to device buffer, handling stride differences.
 //
 // Parameters:
@@ -341,7 +336,6 @@ pub fn bufferWrite2DAsync(
 }
 
 // Synchronous version - writes directly if host-visible, otherwise uses staging
-// Ported from vendor ggml_vk_buffer_write_2d (line 6102)
 pub fn bufferWrite2D(
     dst: *buffer.VkBuffer,
     offset: u64,
@@ -378,7 +372,6 @@ pub fn bufferWrite(
 // 2D Buffer Read (Strided Copy)
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_buffer_read_2d_async (line 6139)
 // Reads data from device buffer to host, handling stride differences.
 //
 // Parameters:
@@ -452,7 +445,6 @@ pub fn bufferRead2DAsync(
 }
 
 // Synchronous version for host-visible buffers or UMA
-// Ported from vendor ggml_vk_buffer_read (line 6198)
 pub fn bufferRead(
     src: *buffer.VkBuffer,
     offset: u64,
@@ -475,7 +467,6 @@ pub fn bufferRead(
 // Staging Buffer Management
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_ensure_sync_staging_buffer (line 5918)
 // Ensures staging buffer is allocated with sufficient size.
 //
 // The staging buffer is grown as needed, preferring cached host memory.
@@ -499,7 +490,6 @@ pub const StagingBufferManager = struct {
         }
     }
 
-    // Ported from vendor ggml_vk_ensure_sync_staging_buffer (line 5918)
     // Ensures staging buffer exists with at least `size` bytes.
     // Prefers HostVisible + HostCoherent + HostCached memory.
     pub fn ensureSize(self: *StagingBufferManager, size: u64) !void {
@@ -520,14 +510,20 @@ pub const StagingBufferManager = struct {
             buffer.destroyBuffer(self.allocator, s);
             self.staging = null;
 
-            self.staging = buffer.createStagingBuffer(self.allocator, dev, alloc_size) catch return error.StagingAllocationFailed;
+            self.staging = buffer.createStagingBuffer(self.allocator, dev, alloc_size) catch |err| {
+                std.log.err("vk staging buffer resize failed (size={d}): {s}", .{ alloc_size, @errorName(err) });
+                return error.StagingAllocationFailed;
+            };
             return;
         }
 
         // First allocation: align size similarly.
         const alloc_size = std.mem.alignForward(u64, size, 4096);
 
-        self.staging = buffer.createStagingBuffer(self.allocator, dev, alloc_size) catch return error.StagingAllocationFailed;
+        self.staging = buffer.createStagingBuffer(self.allocator, dev, alloc_size) catch |err| {
+            std.log.err("vk staging buffer init failed (size={d}): {s}", .{ alloc_size, @errorName(err) });
+            return error.StagingAllocationFailed;
+        };
     }
 
     pub fn getBuffer(self: *StagingBufferManager) ?*buffer.VkBuffer {
@@ -539,7 +535,6 @@ pub const StagingBufferManager = struct {
 // Deferred Memory Operations
 // =============================================================================
 
-// Ported from vendor deferred_memcpy (line 5902)
 // Execute all pending deferred memcpy operations
 pub fn executeDeferredMemcpys(memcpys: *std.ArrayList(context.VkStagingMemcpy)) void {
     for (memcpys.items) |cpy| {
@@ -548,7 +543,6 @@ pub fn executeDeferredMemcpys(memcpys: *std.ArrayList(context.VkStagingMemcpy)) 
     memcpys.clearRetainingCapacity();
 }
 
-// Ported from vendor deferred_memset (line 5910)
 // Execute all pending deferred memset operations
 pub fn executeDeferredMemsets(memsets: *std.ArrayList(context.VkStagingMemset)) void {
     for (memsets.items) |mset| {

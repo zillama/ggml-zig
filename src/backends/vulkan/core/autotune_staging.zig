@@ -183,7 +183,8 @@ fn memcpyBandwidth(
                 if (s >= size) break;
                 const e = @min(size, s + chunk);
                 workers[i] = .{ .src_ptr = src.ptr, .dst_ptr = dst.ptr, .start = s, .end = e };
-                const th = std.Thread.spawn(.{}, Worker.run, .{&workers[i]}) catch {
+                const th = std.Thread.spawn(.{}, Worker.run, .{&workers[i]}) catch |err| {
+                    std.log.debug("staging autotune thread spawn failed ({s}); running inline", .{@errorName(err)});
                     workers[i].run();
                     continue;
                 };

@@ -1,5 +1,4 @@
 // Vulkan memory type selection and allocation
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 
 const std = @import("std");
 const env = @import("../env.zig");
@@ -47,7 +46,6 @@ pub const VK_MAX_MEMORY_HEAPS: usize = vk.MAX_MEMORY_HEAPS;
 // Device Capabilities
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: vk_device_struct (lines 541-773)
 // Memory and allocation related device capabilities
 pub const DeviceMemoryCapabilities = struct {
     // Core memory properties
@@ -84,7 +82,6 @@ pub const DeviceMemoryCapabilities = struct {
 // Memory Type Selection
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_find_memory_properties (line 2305)
 // Find memory type indices that match the required flags and have sufficient heap size.
 //
 // Parameters:
@@ -138,7 +135,6 @@ pub fn findMemoryProperties(
 // Memory Allocation Strategy
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_create_buffer_device (lines 2433-2462)
 // Determines the fallback chain of memory property flags based on device capabilities.
 //
 // The strategy implements the following priority:
@@ -183,7 +179,6 @@ pub const MemoryAllocationStrategy = struct {
 };
 
 // Build memory allocation strategy based on device capabilities
-// Ported from vendor logic in ggml_vk_create_buffer_device (lines 2433-2462)
 pub fn buildDeviceMemoryStrategy(caps: *const DeviceMemoryCapabilities) MemoryAllocationStrategy {
     var strategy = MemoryAllocationStrategy.init();
 
@@ -241,7 +236,6 @@ pub fn isHostCoherent(memory_flags: u32) bool {
 // UMA Optimization Checks
 // =============================================================================
 
-// Ported from vendor usage in ggml_vk_cpy_tensor_2d_from_host (line 6204)
 // Check if direct host write is efficient for this buffer
 // Takes memory_property_flags directly to avoid circular dependency with buffer.zig
 pub fn canUseDirectHostWrite(memory_flags: u32, caps: *const DeviceMemoryCapabilities) bool {
@@ -251,7 +245,6 @@ pub fn canUseDirectHostWrite(memory_flags: u32, caps: *const DeviceMemoryCapabil
     return is_host_visible and caps.uma;
 }
 
-// Ported from vendor usage in ggml_vk_cpy_tensor_2d_to_host (line 6267)
 // Check if direct host read is efficient for this buffer
 pub fn canUseDirectHostRead(memory_flags: u32, caps: *const DeviceMemoryCapabilities) bool {
     const is_host_visible = isHostVisible(memory_flags);
@@ -262,7 +255,6 @@ pub fn canUseDirectHostRead(memory_flags: u32, caps: *const DeviceMemoryCapabili
 // Environment Variable Configuration
 // =============================================================================
 
-// Ported from vendor environment variable checks (lines 4246-4253)
 // Load memory configuration from environment variables
 pub fn loadMemoryConfigFromEnv(caps: *DeviceMemoryCapabilities) void {
     // GGML_VK_PREFER_HOST_MEMORY - Force host memory allocation

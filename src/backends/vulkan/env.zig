@@ -4,7 +4,6 @@
 const root_env = @import("../../env.zig");
 
 /// All environment variable names used by the Vulkan backend.
-/// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 pub const Vars = struct {
     // Device selection
     pub const VISIBLE_DEVICES = "GGML_VK_VISIBLE_DEVICES";

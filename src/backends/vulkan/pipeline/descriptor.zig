@@ -1,5 +1,4 @@
 // Vulkan descriptor set management for compute shaders
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 
 const std = @import("std");
 const buffer = @import("../memory/buffer.zig");
@@ -10,10 +9,8 @@ const vk = vk_mod.vk;
 // Constants
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (line 96)
 pub const VK_DEVICE_DESCRIPTOR_POOL_SIZE: u32 = 256;
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (line 118)
 pub const MAX_PARAMETER_COUNT: u32 = 12;
 
 // Max number of adds that can be fused without exceeding MAX_PARAMETER_COUNT
@@ -44,7 +41,6 @@ pub const DescriptorSetLayoutBinding = vk.DescriptorSetLayoutBinding;
 // Descriptor Set Layout
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (line 4878-4891)
 // Represents a descriptor set layout for compute shaders.
 // ggml uses a fixed layout with MAX_PARAMETER_COUNT storage buffer bindings.
 pub const DescriptorSetLayout = struct {
@@ -56,7 +52,6 @@ pub const DescriptorSetLayout = struct {
     binding_count: u32 = 0,
 
     // Initialize with default ggml layout (all storage buffers for compute)
-    // Ported from vendor lines 4878-4891
     pub fn initGgmlDefault() DescriptorSetLayout {
         var dsl = DescriptorSetLayout{};
         for (0..MAX_PARAMETER_COUNT) |i| {
@@ -90,7 +85,6 @@ pub const DescriptorSetLayout = struct {
     }
 
     // Create the Vulkan descriptor set layout object
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (line 4890)
     pub fn create(self: *DescriptorSetLayout, vkd: vk.DeviceWrapper, device: vk.Device) !void {
         const create_info = vk.DescriptorSetLayoutCreateInfo{
             .flags = .{},
@@ -119,7 +113,6 @@ pub const DescriptorPoolSize = vk.DescriptorPoolSize;
 // Descriptor Pool
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (line 2062-2064)
 // Manages a pool of descriptor sets for allocation.
 pub const DescriptorPool = struct {
     // Vulkan handle
@@ -140,7 +133,6 @@ pub const DescriptorPool = struct {
     }
 
     // Create the Vulkan descriptor pool
-    // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (line 2062-2064)
     pub fn create(vkd: vk.DeviceWrapper, device: vk.Device) !DescriptorPool {
         const pool_size = vk.DescriptorPoolSize{
             .type = .storage_buffer,
@@ -205,7 +197,6 @@ pub const WriteDescriptorSet = vk.WriteDescriptorSet;
 // Descriptor Set Allocator
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (lines 2053-2076)
 // Manages multiple descriptor pools for dynamic allocation.
 pub const DescriptorSetAllocator = struct {
     // Pool management
@@ -282,7 +273,6 @@ pub const DescriptorSetAllocator = struct {
         self.sets.deinit(self.allocator);
     }
 
-    // Ported from vendor lines 2053-2076: ggml_vk_allocate_descriptor_sets
     // Ensures at least `count` descriptor sets are available.
     pub fn ensureCapacity(self: *DescriptorSetAllocator, count: u32) !void {
         const vkd = self.vkd orelse return error.DeviceNotInitialized;
@@ -290,6 +280,11 @@ pub const DescriptorSetAllocator = struct {
         if (current_count >= count) {
             return; // Already have enough
         }
+
+        // Reserve host bookkeeping before allocating any Vulkan descriptor sets.
+        // Otherwise an ArrayList OOM after vkAllocateDescriptorSets succeeds leaves
+        // live sets in a pool that the allocator no longer accounts for.
+        try self.sets.ensureTotalCapacity(self.allocator, count);
 
         var to_alloc = count - current_count;
         var pool_remaining = VK_DEVICE_DESCRIPTOR_POOL_SIZE - (current_count % VK_DEVICE_DESCRIPTOR_POOL_SIZE);
@@ -302,12 +297,13 @@ pub const DescriptorSetAllocator = struct {
 
             // Create new pool if needed
             if (pool_idx >= self.pools.items.len) {
+                // Reserve before vkCreateDescriptorPool so OOM cannot orphan a pool.
+                try self.pools.ensureUnusedCapacity(self.allocator, 1);
                 const new_pool = try DescriptorPool.create(vkd, self.device);
-                try self.pools.append(self.allocator, new_pool);
+                self.pools.appendAssumeCapacity(new_pool);
             }
 
             // Allocate descriptor sets from pool
-            // Ported from vendor line 2072: device->device.allocateDescriptorSets
             const pool = self.pools.items[pool_idx];
 
             // Create layouts array - all using the same layout
@@ -328,7 +324,7 @@ pub const DescriptorSetAllocator = struct {
 
             // Append allocated sets
             for (0..alloc_count) |i| {
-                try self.sets.append(self.allocator, new_sets[i]);
+                self.sets.appendAssumeCapacity(new_sets[i]);
             }
 
             // Update pool allocation count
@@ -339,7 +335,6 @@ pub const DescriptorSetAllocator = struct {
     }
 
     // Get next descriptor set for dispatch
-    // Ported from vendor line 5856: ctx->descriptor_sets[ctx->descriptor_set_idx++]
     pub fn getNext(self: *DescriptorSetAllocator) !vk.DescriptorSet {
         if (self.set_idx >= self.sets.items.len) {
             // Need more sets - grow by 50% as in vendor
@@ -372,7 +367,6 @@ pub const DescriptorSetAllocator = struct {
 // Descriptor Set Update Helper
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp (line 5857-5858)
 // Helper to build and execute descriptor set updates.
 pub const DescriptorSetUpdater = struct {
     buffer_infos: [MAX_PARAMETER_COUNT]vk.DescriptorBufferInfo = undefined,
@@ -407,7 +401,6 @@ pub const DescriptorSetUpdater = struct {
     }
 
     // Build WriteDescriptorSet for update
-    // Ported from vendor line 5857
     pub fn buildWrite(self: *const DescriptorSetUpdater, dst_set: vk.DescriptorSet, parameter_count: u32) vk.WriteDescriptorSet {
         return vk.WriteDescriptorSet{
             .dst_set = dst_set,
@@ -422,14 +415,25 @@ pub const DescriptorSetUpdater = struct {
     }
 
     // Execute update
-    // Ported from vendor line 5858: ctx->device->device.updateDescriptorSets
-    pub fn update(self: *const DescriptorSetUpdater, dst_set: vk.DescriptorSet, parameter_count: u32) void {
-        const vkd = self.vkd orelse return;
-        if (self.device == .null_handle) return;
+    pub fn update(self: *const DescriptorSetUpdater, dst_set: vk.DescriptorSet, parameter_count: u32) !void {
+        const vkd = self.vkd orelse return error.DeviceNotInitialized;
+        if (self.device == .null_handle) return error.DeviceNotInitialized;
+        try validateDescriptorSetUpdate(dst_set, self.buffer_count, parameter_count);
+        if (parameter_count == 0) return;
         const write = self.buildWrite(dst_set, parameter_count);
         vkd.updateDescriptorSets(self.device, &.{write}, null);
     }
 };
+
+fn validateDescriptorSetUpdate(
+    dst_set: vk.DescriptorSet,
+    buffer_count: u32,
+    parameter_count: u32,
+) error{ InvalidDescriptorSet, DescriptorCountMismatch, TooManyBindings }!void {
+    if (dst_set == .null_handle) return error.InvalidDescriptorSet;
+    if (buffer_count > MAX_PARAMETER_COUNT or parameter_count > MAX_PARAMETER_COUNT) return error.TooManyBindings;
+    if (buffer_count != parameter_count) return error.DescriptorCountMismatch;
+}
 
 // =============================================================================
 // Pipeline Bind Point (re-export from vulkan-zig)
@@ -442,7 +446,6 @@ pub const PipelineBindPoint = vk.PipelineBindPoint;
 // =============================================================================
 
 // Record bindDescriptorSets command
-// Ported from vendor line 5862-5866
 pub fn cmdBindDescriptorSets(
     cmd_buf: vk.CommandBuffer,
     vkd: vk.DeviceWrapper,
@@ -559,6 +562,28 @@ test "DescriptorSetUpdater rejects overflow" {
 
     try std.testing.expectEqual(MAX_PARAMETER_COUNT, updater.buffer_count);
     try std.testing.expectError(error.TooManyBindings, updater.addBuffer(@fromBackingInt(@intCast(255)), 0, 16));
+}
+
+test "descriptor: updater validates set and binding count" {
+    const valid_set: vk.DescriptorSet = @fromBackingInt(@intCast(5));
+    try std.testing.expectError(
+        error.InvalidDescriptorSet,
+        validateDescriptorSetUpdate(.null_handle, 0, 0),
+    );
+    try std.testing.expectError(
+        error.DescriptorCountMismatch,
+        validateDescriptorSetUpdate(valid_set, 1, 2),
+    );
+    try std.testing.expectError(
+        error.TooManyBindings,
+        validateDescriptorSetUpdate(valid_set, MAX_PARAMETER_COUNT + 1, MAX_PARAMETER_COUNT + 1),
+    );
+    try validateDescriptorSetUpdate(valid_set, 2, 2);
+}
+
+test "DescriptorSetUpdater update rejects an uninitialized wrapper" {
+    const updater = DescriptorSetUpdater{};
+    try std.testing.expectError(error.DeviceNotInitialized, updater.update(.null_handle, 0));
 }
 
 test "DescriptorSetAllocator requires initialized device wrapper" {

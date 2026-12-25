@@ -11,7 +11,6 @@ const vk = vk_mod.vk;
 // Buffer Context
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: struct ggml_backend_vk_buffer_context (lines 1782-1795)
 // Holds the GPU buffer and device reference for a GGML buffer.
 pub const VkBufferContext = struct {
     device: *device_mod.VkDevice, // Device that owns this buffer
@@ -29,7 +28,6 @@ pub const VkBufferContext = struct {
 // Buffer Type Context
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: struct ggml_backend_vk_buffer_type_context (lines 175-178)
 // Diff: device is ?*device_mod.VkDevice instead of vk_device (C++ shared_ptr)
 pub const VkBufferTypeContext = struct {
     name: []const u8, // std::string name in C++
@@ -43,13 +41,11 @@ pub var host_buffer_type_context = VkBufferTypeContext{ .name = "Vulkan_Host", .
 // Buffer Type Interface Functions
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_buffer_type_name (line 12352)
 pub fn ggml_backend_vk_buffer_type_name(buft: bt.ggml_backend_buffer_type_t) []const u8 {
     _ = buft;
     return device_buffer_type_context.name;
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_buffer_type_alloc_buffer (lines 12358-12372)
 // Allocates a device-local Vulkan buffer for GGML tensor storage.
 pub fn ggml_backend_vk_buffer_type_alloc_buffer(buft: bt.ggml_backend_buffer_type_t, size: usize) ?*VkBufferContext {
     _ = buft;
@@ -71,7 +67,11 @@ pub fn ggml_backend_vk_buffer_type_alloc_buffer(buft: bt.ggml_backend_buffer_typ
     //
     // Opt-out: set `GGML_VK_DISABLE_ALLOC_ZERO=1` for performance experiments.
     if (env.getString("GGML_VK_DISABLE_ALLOC_ZERO") == null) {
-        buffer.bufferMemset(dev_buffer, 0, 0, @intCast(size)) catch {};
+        buffer.bufferMemset(dev_buffer, 0, 0, @intCast(size)) catch |err| {
+            std.log.err("ggml_backend_vk_buffer_type_alloc_buffer: Failed to clear new buffer: {}", .{err});
+            buffer.destroyBuffer(dev.allocator, dev_buffer);
+            return null;
+        };
     }
 
     // Allocate the buffer context
@@ -91,7 +91,6 @@ pub fn ggml_backend_vk_buffer_type_alloc_buffer(buft: bt.ggml_backend_buffer_typ
     return ctx;
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_buffer_type_get_alignment (line 12374)
 // Returns the minimum storage buffer offset alignment from device properties.
 pub fn ggml_backend_vk_buffer_type_get_alignment(buft: bt.ggml_backend_buffer_type_t) usize {
     _ = buft;
@@ -99,7 +98,6 @@ pub fn ggml_backend_vk_buffer_type_get_alignment(buft: bt.ggml_backend_buffer_ty
     return @intCast(dev.properties.limits.min_storage_buffer_offset_alignment);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_buffer_type_get_max_size (line 12379)
 // Returns the maximum suballocation block size.
 pub fn ggml_backend_vk_buffer_type_get_max_size(buft: bt.ggml_backend_buffer_type_t) usize {
     _ = buft;
@@ -107,7 +105,6 @@ pub fn ggml_backend_vk_buffer_type_get_max_size(buft: bt.ggml_backend_buffer_typ
     return @intCast(dev.suballocation_block_size);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_buffer_type_get_alloc_size
 pub fn ggml_backend_vk_buffer_type_get_alloc_size(buft: bt.ggml_backend_buffer_type_t, tensor: ?*const u8) usize {
     _ = buft;
     const raw_tensor = tensor orelse return 0;
@@ -125,7 +122,6 @@ pub fn ggml_backend_vk_buffer_type_get_alloc_size(buft: bt.ggml_backend_buffer_t
     return @constCast(t).nbytes();
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: host buffer helpers (stubs)
 pub fn ggml_backend_vk_host_buffer_type_name(buft: bt.ggml_backend_buffer_type_t) []const u8 {
     _ = buft;
     return host_buffer_type_context.name;
@@ -142,7 +138,6 @@ pub fn ggml_backend_vk_host_buffer_free_buffer(buf: bt.ggml_backend_buffer_t) vo
     ctx.deinit();
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_host_buffer_type_alloc_buffer (lines 12419-12438)
 // Allocates a host-visible Vulkan buffer for CPU-GPU data transfer.
 pub fn ggml_backend_vk_host_buffer_type_alloc_buffer(buft: bt.ggml_backend_buffer_type_t, size: usize) ?*VkHostBufferContext {
     _ = buft;
@@ -225,7 +220,6 @@ pub const VkHostBufferContext = struct {
     }
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_host_buffer_type_get_alignment (line 12445)
 // Returns the minimum memory map alignment from device properties.
 pub fn ggml_backend_vk_host_buffer_type_get_alignment(buft: bt.ggml_backend_buffer_type_t) usize {
     _ = buft;
@@ -233,7 +227,6 @@ pub fn ggml_backend_vk_host_buffer_type_get_alignment(buft: bt.ggml_backend_buff
     return @intCast(dev.properties.limits.min_memory_map_alignment);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_host_buffer_type_get_max_size (line 12450)
 // Returns the maximum suballocation block size.
 pub fn ggml_backend_vk_host_buffer_type_get_max_size(buft: bt.ggml_backend_buffer_type_t) usize {
     _ = buft;
@@ -245,7 +238,6 @@ pub fn ggml_backend_vk_host_buffer_type_get_max_size(buft: bt.ggml_backend_buffe
 // Buffer Type Getters
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_buffer_type (line 12385)
 // Returns the buffer type for a given device index.
 // Note: In vendor code, this returns &dev->buffer_type which is stored in device.
 // This implementation returns the global device buffer type context if a device is set.
@@ -261,7 +253,6 @@ pub fn ggml_backend_vk_buffer_type(dev_num: usize) ?*VkBufferTypeContext {
     return &device_buffer_type_context;
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_host_buffer_type (line 12456)
 // Returns the host buffer type (shared across all devices).
 pub fn ggml_backend_vk_host_buffer_type() ?*VkBufferTypeContext {
     if (host_buffer_type_context.device != null or device_buffer_type_context.device != null) {
@@ -284,13 +275,11 @@ pub fn setDevice(dev: *device_mod.VkDevice) void {
 // Buffer Interface Functions
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_buffer_free_buffer (line 12270)
 // Frees a Vulkan buffer and its context.
 pub fn ggml_backend_vk_buffer_free_buffer(ctx: *VkBufferContext) void {
     ctx.deinit();
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_buffer_get_tensor (line 12307)
 // Reads tensor data from GPU buffer to host memory.
 // Parameters:
 //   ctx: Buffer context
@@ -308,7 +297,6 @@ pub fn ggml_backend_vk_buffer_get_tensor(
     try buffer.bufferRead(ctx.dev_buffer, tensor_offset + offset, data, size);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_buffer_set_tensor (line 12298)
 // Writes tensor data from host memory to GPU buffer.
 // Parameters:
 //   ctx: Buffer context
@@ -326,7 +314,6 @@ pub fn ggml_backend_vk_buffer_set_tensor(
     try buffer.bufferWrite(ctx.dev_buffer, tensor_offset + offset, data, size);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_buffer_memset_tensor (line 12289)
 // Sets tensor memory to a specific byte value.
 // Parameters:
 //   ctx: Buffer context
@@ -346,14 +333,12 @@ pub fn ggml_backend_vk_buffer_memset_tensor(
     try buffer.bufferMemset(ctx.dev_buffer, tensor_offset + offset, val32, size);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_buffer_clear (line 12332)
 // Clears entire buffer to a specific byte value.
 pub fn ggml_backend_vk_buffer_clear(ctx: *VkBufferContext, value: u8) !void {
     const val32: u32 = @as(u32, value) * 0x01010101;
     try buffer.bufferMemset(ctx.dev_buffer, 0, val32, ctx.dev_buffer.size);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_backend_vk_buffer_cpy_tensor (line 12317)
 // Copies tensor data between two Vulkan buffers.
 // Returns true if copy was performed, false if source is not a Vulkan buffer.
 pub fn ggml_backend_vk_buffer_cpy_tensor(

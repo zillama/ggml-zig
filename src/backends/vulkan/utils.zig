@@ -1,5 +1,4 @@
 // Utility functions for the Vulkan backend
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 //
 // Refactor: These wrap std library functions to preserve porting comments
 // and maintain vendor-compatible signatures.
@@ -35,7 +34,6 @@ pub const Timer = struct {
 };
 
 /// Round up m to the next multiple of n (n must be power of 2).
-/// Ported from vendor ROUNDUP_POW2 macro.
 /// Uses std.mem.alignForward internally.
 pub inline fn roundup_pow2(m: usize, n: usize) usize {
     // std.mem.alignForward requires alignment as log2, but we have raw value.
@@ -44,7 +42,6 @@ pub inline fn roundup_pow2(m: usize, n: usize) usize {
 }
 
 /// Ceiling division: returns ceil(m / n).
-/// Ported from vendor CEIL_DIV macro.
 /// Works with any unsigned integer type.
 pub inline fn ceilDiv(comptime T: type, m: T, n: T) T {
     if (n == 0) return 0;
@@ -57,7 +54,6 @@ pub inline fn ceil_div(m: usize, n: usize) usize {
 }
 
 /// Check if x is a power of 2 (and x > 1).
-/// Ported from vendor is_pow2 function.
 /// Note: std.math.isPowerOfTwo would return true for x=1, vendor returns false.
 pub inline fn is_pow2(x: u32) bool {
     return x > 1 and (x & (x - 1)) == 0;

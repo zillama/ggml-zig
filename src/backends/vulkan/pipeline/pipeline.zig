@@ -1,5 +1,4 @@
 // Vulkan compute pipeline management, shader loading, and dispatch
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 
 const std = @import("std");
 const shader = @import("shader.zig");
@@ -9,12 +8,18 @@ const device_mod = @import("../device/device.zig");
 const context_mod = @import("../core/context.zig");
 const utils = @import("../utils.zig");
 const env = @import("../env.zig");
+const descriptor = @import("descriptor.zig");
+
+fn validateDispatchDescriptorCount(parameter_count: u32, binding_count: usize) error{TooManyDescriptorBindings}!void {
+    if (parameter_count > descriptor.MAX_PARAMETER_COUNT or binding_count > descriptor.MAX_PARAMETER_COUNT) {
+        return error.TooManyDescriptorBindings;
+    }
+}
 
 // =============================================================================
 // Descriptor Pool Management
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: descriptor management
 // Descriptor set pool for reusing descriptor sets across submissions.
 // Manages allocation and cycling through pre-allocated descriptor sets.
 // Refactor: Uses typed vk.DescriptorPool and vk.DescriptorSet instead of *anyopaque
@@ -56,13 +61,13 @@ pub const VkDescriptorPool = struct {
         return set;
     }
 
-    pub fn reset(self: *VkDescriptorPool, vkd: ?vk.DeviceWrapper) void {
-        self.set_idx = 0;
-        if (vkd) |d| {
-            if (self.pool != .null_handle) {
-                d.resetDescriptorPool(self.device, self.pool, .{}) catch {};
-            }
+    pub fn reset(self: *VkDescriptorPool, vkd: ?vk.DeviceWrapper) !void {
+        if (self.pool != .null_handle) {
+            const d = vkd orelse return error.NoDeviceWrapper;
+            try d.resetDescriptorPool(self.device, self.pool, .{});
         }
+        // Keep descriptor sets unavailable if Vulkan failed to reset the pool.
+        self.set_idx = 0;
     }
 
     // Create descriptor pool with specified size
@@ -89,7 +94,6 @@ pub const VkDescriptorPool = struct {
     }
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: push constant size helpers
 // Generic helpers to calculate push constant size and get data pointer
 // These are template functions in vendor code, here implemented as concept docs
 
@@ -101,7 +105,6 @@ pub const VkDescriptorPool = struct {
 // Returns &t (address of push constant struct)
 // Usage: To get bytes to copy into command buffer
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_pipeline_struct` (line 122)
 // Represents a compiled compute pipeline with shader module, layout, and metadata.
 // Refactor: Uses typed vk.ShaderModule, vk.PipelineLayout, vk.Pipeline instead of *anyopaque
 //
@@ -169,7 +172,6 @@ fn allocOwnedPipeline(
     return pipeline_ptr;
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_matmul_pipeline_struct` (line 139)
 // Groups three pipeline variants for matrix multiplication (large, medium, small).
 // Each variant optimizes for different problem sizes.
 //
@@ -204,7 +206,6 @@ pub const VkMatmulPipeline = struct {
     }
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: matrix multiplication pipeline container (line 145)
 // Holds both FP32 accumulation and FP16 accumulation pipeline groups.
 // Enables type-specific optimization (e.g., faster FP16 ops on some hardware).
 pub const VkMatmulPipeline2 = struct {
@@ -230,7 +231,6 @@ pub const VkMatmulPipeline2 = struct {
     }
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_create_pipeline_func` (line 1909)
 // Creates a compute pipeline from SPIR-V bytecode with specialization constants and robustness control.
 // Refactor: Now uses typed Vulkan FFI instead of placeholders
 //
@@ -398,7 +398,6 @@ pub fn create_pipeline(
     std.log.debug("Created pipeline '{s}' with {} parameters", .{ p.name, parameter_count });
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_dispatch_pipeline` (line 5843)
 // Records a compute dispatch command into the current command buffer with pipeline binding and descriptor updates.
 //
 // Template signature (C++):
@@ -442,7 +441,6 @@ pub fn create_pipeline(
 //       {descriptor_a, descriptor_b, descriptor_d},
 //       push_constants_struct,
 //       {matrix_m, matrix_n, batch_size});
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_dispatch_pipeline` (line 5843)
 // Records a compute dispatch command into the current command buffer with pipeline binding and descriptor updates.
 // Refactor: Now uses typed Vulkan FFI instead of placeholders
 //
@@ -479,6 +477,8 @@ pub fn dispatch_pipeline(
 
     const cmd_buf = subctx.s.?.buffer;
 
+    try validateDispatchDescriptorCount(p.parameter_count, descriptor_buffer_infos.len);
+
     // Validate inputs
     if (descriptor_buffer_infos.len != p.parameter_count) {
         std.log.warn(
@@ -486,6 +486,32 @@ pub fn dispatch_pipeline(
             .{ p.name, descriptor_buffer_infos.len, p.parameter_count },
         );
         return error.DescriptorCountMismatch;
+    }
+
+    if (descriptor_set == .null_handle) {
+        std.log.err("Vulkan dispatch for pipeline '{s}' received a null descriptor set", .{p.name});
+        return error.InvalidDescriptorSet;
+    }
+    for (descriptor_buffer_infos, 0..) |info, i| {
+        if (info.buffer == .null_handle or info.range == 0) {
+            std.log.err(
+                "Vulkan dispatch for pipeline '{s}' received an invalid buffer descriptor at slot {} (buffer={x} offset={} range={})",
+                .{ p.name, i, @backingInt(info.buffer), info.offset, info.range },
+            );
+            return error.InvalidDescriptorBuffer;
+        }
+    }
+
+    if (env.getBoolValue("GGML_VK_TRACE_DESCRIPTOR_UPDATES", false)) {
+        std.debug.print(
+            "vk descriptor update: pipeline='{s}' device={x} set={x} bindings={}\n",
+            .{ p.name, @backingInt(device), @backingInt(descriptor_set), descriptor_buffer_infos.len },
+        );
+        for (descriptor_buffer_infos, 0..) |info, i| {
+            std.debug.print("  binding {}: buffer={x} offset={} range={}\n", .{
+                i, @backingInt(info.buffer), info.offset, info.range,
+            });
+        }
     }
 
     // Calculate workgroup counts by dividing problem size by denominators
@@ -599,7 +625,6 @@ pub fn destroy_pipeline(
 // Higher-level Pipeline Creation API (using shader module)
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_create_pipeline lambda (line 2892)
 // Higher-level pipeline creation that uses ShaderData and SpecializationConstants.
 //
 // This wraps create_pipeline with a cleaner API using typed shader data.
@@ -633,7 +658,10 @@ pub fn create_pipeline_from_shader(
     allocator: std.mem.Allocator,
 ) !void {
     // Validate shader data
-    shader_data.isValidSpirV() catch return error.InvalidShaderData;
+    shader_data.isValidSpirV() catch |err| {
+        std.log.warn("Invalid SPIR-V shader data for '{s}': {s}", .{ shader_data.name, @errorName(err) });
+        return error.InvalidShaderData;
+    };
 
     if (shader_data.data.len % @sizeOf(u32) != 0) {
         return error.InvalidShaderData;
@@ -830,7 +858,6 @@ pub fn create_pipeline_cached_by_name(
 // Matmul Pipeline Helpers
 // =============================================================================
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: matmul pipeline setup pattern
 // Creates all three variants (L/M/S) of a matmul pipeline.
 //
 // Parameters:
@@ -993,9 +1020,28 @@ test "pipeline: descriptor pool reset rewinds descriptor cursor" {
     try std.testing.expectEqual(@as(?vk.DescriptorSet, @fromBackingInt(@intCast(21))), pool.next_set());
     try std.testing.expectEqual(@as(usize, 1), pool.set_idx);
 
-    pool.reset(null);
+    try pool.reset(null);
     try std.testing.expectEqual(@as(usize, 0), pool.set_idx);
     try std.testing.expectEqual(@as(?vk.DescriptorSet, @fromBackingInt(@intCast(21))), pool.next_set());
+}
+
+test "pipeline: descriptor pool reset failure preserves descriptor cursor" {
+    var pool = VkDescriptorPool.init(std.testing.allocator);
+    defer pool.deinit(null);
+
+    pool.pool = @fromBackingInt(@intCast(21));
+    pool.set_idx = 1;
+
+    try std.testing.expectError(error.NoDeviceWrapper, pool.reset(null));
+    try std.testing.expectEqual(@as(usize, 1), pool.set_idx);
+}
+
+test "pipeline: dispatch rejects descriptor counts beyond the shared layout" {
+    try validateDispatchDescriptorCount(descriptor.MAX_PARAMETER_COUNT, descriptor.MAX_PARAMETER_COUNT);
+    try std.testing.expectError(
+        error.TooManyDescriptorBindings,
+        validateDispatchDescriptorCount(descriptor.MAX_PARAMETER_COUNT + 1, descriptor.MAX_PARAMETER_COUNT + 1),
+    );
 }
 
 test "VkPipeline default state" {

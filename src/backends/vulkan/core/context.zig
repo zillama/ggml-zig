@@ -1,5 +1,4 @@
 // Vulkan context, submission, and command lifecycle management
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 // Refactor: Now uses vk.zig types instead of ?*anyopaque
 
 const std = @import("std");
@@ -11,7 +10,10 @@ const vk = vk_mod.vk;
 const device_mod = @import("../device/device.zig");
 const queue_mod = @import("../device/queue.zig");
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_staging_memcpy`
+pub fn deviceWaitIdleSerialized(vkd: vk.DeviceWrapper, device: vk.Device) !void {
+    try queue_mod.deviceWaitIdleSerialized(vkd, device);
+}
+
 pub const VkStagingMemcpy = struct {
     dst: [*]u8,
     src: [*]const u8,
@@ -31,7 +33,6 @@ pub const VkStagingMemcpy = struct {
     }
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_staging_memset`
 pub const VkStagingMemset = struct {
     dst: [*]u8,
     val: u8,
@@ -156,7 +157,8 @@ fn executeStagingMemcpyOps(tune: ?StagingTune, memcpys: []const VkStagingMemcpy)
         if (start >= memcpys.len) break;
         const end = @min(memcpys.len, start + chunk);
         workers[i] = .{ .ops = memcpys[start..end] };
-        const th = std.Thread.spawn(.{}, Worker.run, .{&workers[i]}) catch {
+        const th = std.Thread.spawn(.{}, Worker.run, .{&workers[i]}) catch |err| {
+            std.log.debug("parallel memcpy thread spawn failed ({s}); running inline", .{@errorName(err)});
             workers[i].run();
             continue;
         };
@@ -209,7 +211,8 @@ fn executeStagingMemsetOps(tune: ?StagingTune, memsets: []const VkStagingMemset)
         if (start >= memsets.len) break;
         const end = @min(memsets.len, start + chunk);
         workers[i] = .{ .ops = memsets[start..end] };
-        const th = std.Thread.spawn(.{}, Worker.run, .{&workers[i]}) catch {
+        const th = std.Thread.spawn(.{}, Worker.run, .{&workers[i]}) catch |err| {
+            std.log.debug("parallel memset thread spawn failed ({s}); running inline", .{@errorName(err)});
             workers[i].run();
             continue;
         };
@@ -223,14 +226,12 @@ fn executeStagingMemsetOps(tune: ?StagingTune, memsets: []const VkStagingMemset)
     }
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_semaphore`
 // Refactor: Uses typed vk.Semaphore instead of ?*anyopaque
 pub const VkSemaphore = struct {
     s: vk.Semaphore = .null_handle, // vk::Semaphore handle
     value: u64 = 0,
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_submission`
 // Refactor: Uses typed vk.CommandBuffer instead of ?*anyopaque
 pub const VkSubmission = struct {
     buffer: vk.CommandBuffer = .null_handle, // vk::CommandBuffer handle
@@ -319,7 +320,6 @@ const SubmitScratch = struct {
     }
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct vk_context_struct`
 // Refactor: Renamed from VkContextStruct, removed pointer alias VkContext (was = *VkContext)
 pub const VkContext = struct {
     // Current submission being recorded
@@ -401,6 +401,15 @@ fn resetRecordedSubmissions(ctx: *VkContext) void {
     ctx.s = null;
 }
 
+/// Discard staged work for a failed graph after the active command buffer has ended.
+/// Command buffers remain owned by their command pool and are reclaimed by normal pool cleanup.
+pub fn discardPending(ctx: *VkContext) void {
+    resetRecordedSubmissions(ctx);
+    ctx.in_memcpys.clearRetainingCapacity();
+    ctx.out_memcpys.clearRetainingCapacity();
+    ctx.memsets.clearRetainingCapacity();
+}
+
 // One-time prealloc sync flag (parity with vendor's prealloc_*_need_sync bookkeeping)
 var prealloc_need_sync: bool = false;
 
@@ -413,7 +422,6 @@ pub fn clearPreallocNeedSync() void {
 }
 
 // Refactor: Renamed from VkContextStruct, removed pointer alias VkContext (was = *VkContext)
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `struct ggml_vk_garbage_collector`
 // Refactor: Uses typed vk.Event instead of *anyopaque
 pub const VkGarbageCollector = struct {
     tl_semaphores: std.ArrayList(VkSemaphore),
@@ -441,7 +449,6 @@ pub const VkGarbageCollector = struct {
     }
 };
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_create_context` (line 2263)
 pub fn create_context(allocator: std.mem.Allocator, gc: *VkGarbageCollector, cmd_pool: *queue_mod.VkCommandPool) !*VkContext {
     const ctx = try allocator.create(VkContext);
     errdefer allocator.destroy(ctx);
@@ -455,7 +462,6 @@ pub fn create_context(allocator: std.mem.Allocator, gc: *VkGarbageCollector, cmd
     return ctx;
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_create_temporary_context`
 pub fn create_temporary_context(allocator: std.mem.Allocator, cmd_pool: *queue_mod.VkCommandPool) !*VkContext {
     const ctx = try allocator.create(VkContext);
     errdefer allocator.destroy(ctx);
@@ -467,7 +473,6 @@ pub fn create_temporary_context(allocator: std.mem.Allocator, cmd_pool: *queue_m
     return ctx;
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_create_binary_semaphore` (line 2271)
 pub fn create_binary_semaphore(
     gc: *VkGarbageCollector,
     vkd: vk.DeviceWrapper,
@@ -491,7 +496,6 @@ pub fn create_binary_semaphore(
     return &gc.semaphores.items[gc.semaphores.items.len - 1];
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_create_timeline_semaphore` (line 2280)
 pub fn create_timeline_semaphore(
     gc: *VkGarbageCollector,
     vkd: vk.DeviceWrapper,
@@ -526,7 +530,6 @@ pub fn create_timeline_semaphore(
     return result;
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_create_event` (line 2289)
 pub fn create_event(
     gc: *VkGarbageCollector,
     vkd: vk.DeviceWrapper,
@@ -552,7 +555,6 @@ pub fn create_event(
 }
 
 // Command pool cleanup - reset pool and reuse buffers
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_command_pool_cleanup` (line 2297)
 pub fn command_pool_cleanup(
     device: *device_mod.VkDevice,
     vkd: vk.DeviceWrapper,
@@ -569,7 +571,6 @@ pub fn command_pool_cleanup(
 }
 
 // Queue command pool cleanup with frequency cadence
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_queue_command_pools_cleanup` (line 2305)
 pub const CLEANUP_FREQUENCY = 10;
 
 pub fn queue_command_pools_cleanup(
@@ -587,7 +588,6 @@ pub fn queue_command_pools_cleanup(
     }
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_submit` (line 2100)
 // Submits all recorded command sequences to the Vulkan queue with timeline semaphore synchronization.
 //
 // NOTE: This function uses timeline semaphores to chain commands across multiple submissions.
@@ -610,8 +610,9 @@ pub fn submit(
     if (ctx.submission_count == 0) {
         if (fence != .null_handle) {
             // Submit empty batch with fence
-            vkd.queueSubmit(queue, null, fence) catch |err| {
+            queue_mod.submitSerialized(vkd, queue, null, fence) catch |err| {
                 std.log.err("Empty queue submit failed: {}", .{err});
+                if (err == error.DeviceLost) return error.DeviceLost;
                 return error.QueueSubmitFailed;
             };
         }
@@ -672,7 +673,6 @@ pub fn submit(
         // IMPORTANT: do not use a stack-backed `[1]vk.CommandBuffer` here.
         // `vk.SubmitInfo.p_command_buffers` is consumed later by `queueSubmit()`,
         // so the pointer must remain valid for the entire build+submit scope.
-        // Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_submit`.
         const si = vk.SubmitInfo{
             .p_next = &scratch.tl_submit_infos.items[idx_usize],
             .wait_semaphore_count = @intCast(tl_wait_semaphores.items.len),
@@ -689,8 +689,9 @@ pub fn submit(
 
     // Submit all submissions to the queue
     const submits: ?[]const vk.SubmitInfo = if (scratch.submit_infos.items.len == 0) null else scratch.submit_infos.items;
-    vkd.queueSubmit(queue, submits, fence) catch |err| {
+    queue_mod.submitSerialized(vkd, queue, submits, fence) catch |err| {
         std.log.err("Queue submit failed: {}", .{err});
+        if (err == error.DeviceLost) return error.DeviceLost;
         return error.QueueSubmitFailed;
     };
 
@@ -745,7 +746,29 @@ test "context: recorded submissions retain semaphore capacities across reuse" {
     try std.testing.expect(second.signal_semaphores.capacity >= signal_capacity);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_wait_for_fence` (line 1872)
+test "context: discardPending clears abandoned submissions and staging" {
+    var ctx = VkContext.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var dst = [_]u8{0};
+    const src = [_]u8{1};
+    const submission = try activateSubmission(&ctx, VkSubmission.init(std.testing.allocator, @fromBackingInt(@intCast(1))));
+    ctx.s = submission;
+    try ctx.in_memcpys.append(std.testing.allocator, VkStagingMemcpy.init(&dst, &src, 1));
+    try ctx.out_memcpys.append(std.testing.allocator, VkStagingMemcpy.init(&dst, &src, 1));
+    try ctx.memsets.append(std.testing.allocator, VkStagingMemset.init(&dst, 0, 1));
+
+    discardPending(&ctx);
+
+    try std.testing.expect(ctx.s == null);
+    try std.testing.expectEqual(@as(usize, 0), ctx.submission_count);
+    try std.testing.expectEqual(vk.CommandBuffer.null_handle, ctx.submissions.items[0].buffer);
+    try std.testing.expectEqual(@as(usize, 0), ctx.in_memcpys.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ctx.out_memcpys.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ctx.memsets.items.len);
+    try std.testing.expectEqual(@as(u8, 0), dst[0]);
+}
+
 // Waits for a fence to complete execution on the GPU, using spin-wait with yield.
 //
 // Pattern:
@@ -799,7 +822,6 @@ pub fn wait_for_fence(
     };
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_create_cmd_buffer` (line 2079)
 // Allocates or reuses a command buffer from the command pool.
 //
 // Pattern:
@@ -839,7 +861,6 @@ pub fn create_cmd_buffer(
     return cmd_buf[0];
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_begin_submission` (line 5805)
 // Creates and begins a new command buffer for recording commands.
 //
 // Pattern:
@@ -880,7 +901,6 @@ pub fn begin_submission(
     };
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_ctx_end` (line 5877)
 // Ends the current command buffer recording.
 //
 // Pattern:
@@ -903,7 +923,6 @@ pub fn ctx_end(
     ctx.s = null;
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_ctx_begin` (line 5886)
 // Begins a new command buffer submission sequence by ending any existing submission
 // and starting a fresh one.
 //
@@ -933,7 +952,7 @@ pub fn ctx_begin(
             if (tuned != null) {
                 // Best-effort: locate the VkDevice struct backing this logical device.
                 if (device_mod.findDeviceByLogicalDevice(device)) |real_dev| {
-                    const gpu = autotune_gpu_mem.autotune(real_dev, ctx.allocator);
+                    const gpu = try autotune_gpu_mem.autotune(real_dev, ctx.allocator);
                     if (gpu) |g| {
                         const cpu_bw = tuned.?.cpu_memcpy_bw_best_Bps;
                         const gpu_up = g.upload_bw_Bps;
@@ -972,7 +991,6 @@ pub fn ctx_begin(
     ctx.s = try activateSubmission(ctx, new_submission);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: staging operation execution (lines 6119-6125)
 // Executes all deferred host→device memory copies for the context.
 //
 // Pattern:
@@ -990,7 +1008,6 @@ pub fn execute_staging_memcpys(ctx: *VkContext) void {
     ctx.in_memcpys.clearRetainingCapacity();
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: staging operation execution (lines 6123-6125)
 // Executes all deferred memory initialization operations (memsets) for the context.
 //
 // Pattern:
@@ -1006,7 +1023,6 @@ pub fn execute_staging_memsets(ctx: *VkContext) void {
     ctx.memsets.clearRetainingCapacity();
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_compute_forward`
 // Staging order: input memcpys first, then memsets.
 pub fn execute_staging_inputs(ctx: *VkContext) void {
     executeStagingMemcpyOps(ctx.staging_tune, ctx.in_memcpys.items);
@@ -1015,7 +1031,6 @@ pub fn execute_staging_inputs(ctx: *VkContext) void {
     ctx.memsets.clearRetainingCapacity();
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: staging operation execution (lines 6222-6224)
 // Executes all deferred device→host memory copies for the context.
 //
 // Pattern:
@@ -1031,7 +1046,6 @@ pub fn execute_staging_output_memcpys(ctx: *VkContext) void {
     ctx.out_memcpys.clearRetainingCapacity();
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_sync_buffers` (line 2487)
 // Injects a pipeline memory barrier to synchronize buffer access across shader/transfer operations.
 //
 // Pattern:
@@ -1191,7 +1205,6 @@ test "sync_buffers clears prealloc flag when ctx non-null" {
     try std.testing.expect(!prealloc_need_sync);
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `ggml_vk_wait_events` (line 2510)
 // Waits for GPU events to complete before proceeding with more commands.
 //
 // Pattern:
@@ -1235,7 +1248,6 @@ pub fn wait_events(
     );
 }
 
-// Ported from vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: synchronization pattern
 // Sets an event to signal completion of all prior commands in the command buffer.
 //
 // Pattern:
