@@ -45,7 +45,7 @@ pub fn dispatchAdd(
     const add_check_once = struct {
         var count: u32 = 0;
     };
-    if (add_check_once.count < 10 and env.getString("GGML_CHECK_ADD") != null) {
+    if (add_check_once.count < 10 and ctx.hot_env.check_add) {
         add_check_once.count += 1;
 
         const trace_dev = ctx.device orelse return;
@@ -129,7 +129,7 @@ pub fn dispatchMul(
     const trace_mul_all = struct {
         var count: u32 = 0;
     };
-    if (trace_mul_all.count < 100 and env.getString("GGML_TRACE_MUL_ALL") != null) {
+    if (trace_mul_all.count < 100 and ctx.hot_env.trace_mul_all) {
         trace_mul_all.count += 1;
         const name_ptr = &dst.name;
         const name_slice = std.mem.sliceTo(name_ptr, 0);
@@ -159,7 +159,7 @@ pub fn dispatchMul(
     const trace_mul_3d = struct {
         var count: u32 = 0;
     };
-    if (trace_mul_3d.count < 20 and env.getString("GGML_TRACE_MUL_3D") != null) {
+    if (trace_mul_3d.count < 20 and ctx.hot_env.trace_mul_3d) {
         // Check if this is a 3D x 1D case (broadcast)
         const is_3d_1d = s0.dims[2] > 1 and s1.dims[1] == 1 and s1.dims[2] == 1;
         if (is_3d_1d) {
@@ -186,7 +186,7 @@ pub fn dispatchMul(
     const trace_pre_mul = struct {
         var checked: bool = false;
     };
-    if (!trace_pre_mul.checked and env.getString("GGML_TRACE_PRE_MUL") != null) {
+    if (!trace_pre_mul.checked and ctx.hot_env.trace_pre_mul) {
         const name_ptr = &s1.name;
         const name_slice = std.mem.sliceTo(name_ptr, 0);
         if (std.mem.indexOf(u8, name_slice, "attn_norm.weight") != null) {
@@ -215,7 +215,7 @@ pub fn dispatchMul(
     const trace_mul_pc = struct {
         var count: u32 = 0;
     };
-    if (trace_mul_pc.count < 10 and s0.dims[1] > 1 and s1.dims[1] == 1 and env.getString("GGML_TRACE_MUL_PC") != null) {
+    if (trace_mul_pc.count < 10 and s0.dims[1] > 1 and s1.dims[1] == 1 and ctx.hot_env.trace_mul_pc) {
         trace_mul_pc.count += 1;
         std.debug.print("[MUL_PC_BCAST] #{d} ne={d} src0=[{d},{d},{d},{d}] nb0=[{d},{d},{d},{d}]\n", .{
             trace_mul_pc.count, pc.ne, pc.ne00, pc.ne01, pc.ne02, pc.ne03, pc.nb00, pc.nb01, pc.nb02, pc.nb03,
@@ -256,7 +256,7 @@ pub fn dispatchMul(
     try h.opDispatchBinaryPc(ctx, pip, s0, s1, dst, &pc, elements);
 
     // DEBUG: Check output of MUL operations that match logits input dimensions
-    if (env.getString("GGML_CHECK_MUL_OUTPUT") != null) {
+    if (ctx.hot_env.check_mul_output) {
         if ((dst.dims[0] == 4096 and dst.dims[1] == 5 and dst.dims[2] == 1 and dst.dims[3] == 1)) {
             // This MUL could be the one feeding into logits
             const trace_dev = ctx.device orelse return OpError.NoDevice;
@@ -322,7 +322,7 @@ pub fn dispatchMul(
     const mul_check_once = struct {
         var count: u32 = 0;
     };
-    if (mul_check_once.count < 10 and env.getString("GGML_CHECK_MUL") != null) {
+    if (mul_check_once.count < 10 and ctx.hot_env.check_mul) {
         mul_check_once.count += 1;
 
         const trace_dev = ctx.device orelse return;

@@ -287,6 +287,7 @@ fn queryCooperativeMatrixCaps(
 ) void {
     device.coopmat_acc_f32_support = false;
     device.coopmat_acc_f16_support = false;
+    device.coopmat_bf16_support = false;
     device.coopmat_support_16x16x16_f32acc = false;
     device.coopmat_support_16x16x16_f16acc = false;
     device.coopmat_int_support = false;
@@ -301,6 +302,24 @@ fn queryCooperativeMatrixCaps(
     if (vki.dispatch.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR == null) {
         device.coopmat_support = false;
         return;
+    }
+
+    var bf16_coopmat_supported = false;
+    if (device.bf16) {
+        var feats2_q: vk.PhysicalDeviceFeatures2 = std.mem.zeroes(vk.PhysicalDeviceFeatures2);
+        feats2_q.s_type = .physical_device_features_2;
+        var bf16_q: vk.PhysicalDeviceShaderBfloat16FeaturesKHR = std.mem.zeroes(vk.PhysicalDeviceShaderBfloat16FeaturesKHR);
+        bf16_q.s_type = .physical_device_shader_bfloat16_features_khr;
+        feats2_q.p_next = &bf16_q;
+        if (vki.dispatch.vkGetPhysicalDeviceFeatures2) |f| {
+            f(physical_device, &feats2_q);
+            bf16_coopmat_supported = vkBoolToBool(bf16_q.shader_b_float_16_type) and
+                vkBoolToBool(bf16_q.shader_b_float_16_cooperative_matrix);
+        } else if (vki.dispatch.vkGetPhysicalDeviceFeatures2KHR) |f| {
+            f(physical_device, &feats2_q);
+            bf16_coopmat_supported = vkBoolToBool(bf16_q.shader_b_float_16_type) and
+                vkBoolToBool(bf16_q.shader_b_float_16_cooperative_matrix);
+        }
     }
 
     var prop_count: u32 = 0;
@@ -370,12 +389,28 @@ fn queryCooperativeMatrixCaps(
             device.coopmat_int_m = prop.m_size;
             device.coopmat_int_n = prop.n_size;
             device.coopmat_int_k = prop.k_size;
+        } else if (bf16_coopmat_supported and
+            prop.a_type == .bfloat16_khr and
+            prop.b_type == .bfloat16_khr and
+            prop.c_type == .float32_khr and
+            prop.result_type == .float32_khr and
+            prop.scope == .subgroup_khr)
+        {
+            if (device.coopmat_m == 0) {
+                device.coopmat_bf16_support = true;
+                device.coopmat_m = prop.m_size;
+                device.coopmat_n = prop.n_size;
+                device.coopmat_k = prop.k_size;
+            } else if (device.coopmat_m == prop.m_size and device.coopmat_n == prop.n_size and device.coopmat_k == prop.k_size) {
+                device.coopmat_bf16_support = true;
+            }
         }
     }
 
     if (device.coopmat_m == 0 or !device.coopmat_acc_f32_support) {
         std.log.debug("ggml_vulkan: No suitable cooperative matrix mode found; disabling coopmat", .{});
         device.coopmat_support = false;
+        device.coopmat_bf16_support = false;
     }
 }
 
@@ -497,6 +532,13 @@ fn buildEnabledFeaturesChain(
     device.coopmat_support = device.coopmat_support and coop_supported;
     device.integer_dot_product = device.integer_dot_product and idp_supported;
     device.bf16 = bf16_type_supported;
+    device.coopmat_bf16_support = device.coopmat_bf16_support and
+        device.coopmat_support and
+        bf16_type_supported and
+        vkBoolToBool(bf16_q.shader_b_float_16_cooperative_matrix) and
+        device.vulkan_memory_model and
+        float16_supported and
+        storage16_supported;
 
     // CRITICAL FIX (Bug #11): Set subgroup_require_full_support from FEATURE, not property
     // Vendor: device->subgroup_require_full_support = subgroup_size_control_features.computeFullSubgroups;
@@ -602,6 +644,23 @@ fn hasExtension(extensions: []const vk.ExtensionProperties, name: []const u8) bo
     return false;
 }
 
+fn refineAmdArchitectureByCaps(
+    arch: constants.VkDeviceArchitecture,
+    vendor_id: u32,
+    subgroup_size_control: bool,
+    subgroup_min_size: u32,
+    subgroup_max_size: u32,
+) constants.VkDeviceArchitecture {
+    if (vendor_id != constants.VK_VENDOR_ID_AMD) return arch;
+    if (!subgroup_size_control or (subgroup_min_size == 64 and subgroup_max_size == 64)) {
+        return .AMD_GCN;
+    }
+    if (arch == .AMD_GCN and subgroup_min_size > 0 and subgroup_min_size <= 32) {
+        return .OTHER;
+    }
+    return arch;
+}
+
 fn deviceArchitectureFromIds(vendor_id: u32, device_id: u32) constants.VkDeviceArchitecture {
 
     // AMD architecture detection based on device ID ranges
@@ -609,15 +668,16 @@ fn deviceArchitectureFromIds(vendor_id: u32, device_id: u32) constants.VkDeviceA
         // RDNA3 range (RX 7000 series)
         if (device_id >= 0x7400 and device_id < 0x7800) return .AMD_RDNA3;
         if (device_id >= 0x15BF and device_id <= 0x15C8) return .AMD_RDNA3; // Phoenix APU
+        // RDNA1 (check before broader 0x7300..0x73FF RDNA2 range)
+        if (device_id >= 0x7310 and device_id < 0x7320) return .AMD_RDNA1;
         // RDNA2 range
         if (device_id >= 0x7300 and device_id < 0x7400) return .AMD_RDNA2;
         if (device_id >= 0x73A0 and device_id <= 0x73FF) return .AMD_RDNA2;
-        // RDNA1
-        if (device_id >= 0x7310 and device_id < 0x7320) return .AMD_RDNA1;
         // GCN5 (Vega)
         if (device_id >= 0x6860 and device_id < 0x6900) return .AMD_GCN5;
         if (device_id >= 0x687F and device_id < 0x6880) return .AMD_GCN5;
-        return .AMD_GCN;
+        // Default unknown AMD IDs to OTHER so modern APUs/RDNA4 are refined by subgroup caps instead of GCN.
+        return .OTHER;
     }
 
     // NVIDIA architecture detection
@@ -1182,6 +1242,13 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
 
     // Populate accurate properties/features and compute derived caps.
     try queryDeviceCaps(device, vki, physical_device);
+    device.architecture = refineAmdArchitectureByCaps(
+        device.architecture,
+        device.vendor_id,
+        device.subgroup_size_control,
+        device.subgroup_min_size,
+        device.subgroup_max_size,
+    );
     queryCooperativeMatrixCaps(device, vki, physical_device, gpa);
 
     if (env.getBool("GGML_VK_LOG_DEVICE_FEATURES")) {
@@ -1628,6 +1695,30 @@ test "getDeviceArchitecture" {
     try std.testing.expectEqual(
         constants.VkDeviceArchitecture.AMD_RDNA3,
         deviceArchitectureFromIds(constants.VK_VENDOR_ID_AMD, 0x7400),
+    );
+    try std.testing.expectEqual(
+        constants.VkDeviceArchitecture.OTHER,
+        deviceArchitectureFromIds(constants.VK_VENDOR_ID_AMD, 0x150E),
+    );
+    try std.testing.expectEqual(
+        constants.VkDeviceArchitecture.AMD_GCN,
+        refineAmdArchitectureByCaps(.OTHER, constants.VK_VENDOR_ID_AMD, false, 64, 64),
+    );
+    try std.testing.expectEqual(
+        constants.VkDeviceArchitecture.AMD_GCN,
+        refineAmdArchitectureByCaps(.AMD_RDNA2, constants.VK_VENDOR_ID_AMD, true, 64, 64),
+    );
+    try std.testing.expectEqual(
+        constants.VkDeviceArchitecture.OTHER,
+        refineAmdArchitectureByCaps(.AMD_GCN, constants.VK_VENDOR_ID_AMD, true, 32, 64),
+    );
+    try std.testing.expectEqual(
+        constants.VkDeviceArchitecture.AMD_GCN,
+        refineAmdArchitectureByCaps(.AMD_GCN, constants.VK_VENDOR_ID_AMD, true, 0, 0),
+    );
+    try std.testing.expectEqual(
+        constants.VkDeviceArchitecture.AMD_RDNA1,
+        deviceArchitectureFromIds(constants.VK_VENDOR_ID_AMD, 0x7310),
     );
     try std.testing.expectEqual(
         constants.VkDeviceArchitecture.AMD_RDNA2,

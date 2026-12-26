@@ -113,7 +113,7 @@ pub fn dispatchGetRows(
     const dst_type_size = getTypeSize(toVkType(dst.type_));
 
     // Debug trace for GET_ROWS
-    if (env.getString("GGML_TRACE_GETROWS") != null) {
+    if (ctx.hot_env.trace_getrows) {
         std.debug.print("[GET_ROWS] src0 type={s} dims=[{},{},{},{}] strides=[{},{},{},{}]\n", .{
             @tagName(s0.type_), s0.dims[0],    s0.dims[1],    s0.dims[2],    s0.dims[3],
             s0.strides[0],      s0.strides[1], s0.strides[2], s0.strides[3],
@@ -235,7 +235,7 @@ pub fn dispatchGetRows(
     const ne12: u64 = @intCast(s1.dims[2]);
     const elements: [3]u32 = .{ @intCast(ne00), @intCast(ne10), @intCast(ne11 * ne12) };
 
-    if (env.getString("GGML_TRACE_GETROWS") != null) {
+    if (ctx.hot_env.trace_getrows) {
         std.debug.print("[GET_ROWS_LOOKUP] src_type={s} dst_type={s}\n", .{
             @tagName(s0.type_), @tagName(dst.type_),
         });
@@ -257,7 +257,7 @@ pub fn dispatchGetRows(
     };
 
     // DEBUG: Show which pipeline is being used
-    if (env.getString("GGML_TRACE_GETROWS") != null) {
+    if (ctx.hot_env.trace_getrows) {
         std.debug.print("[GET_ROWS] Pipeline selected: '{s}'\n", .{pip.name});
         std.debug.print("[GET_ROWS] dispatch elements: [{d}, {d}, {d}]\n", .{ elements[0], elements[1], elements[2] });
         // Print descriptor buffer info
@@ -378,7 +378,7 @@ pub fn dispatchGetRows(
     const trace_post_getrows = struct {
         var count: u32 = 0;
     };
-    if (trace_post_getrows.count < 10 and env.getString("GGML_TRACE_GETROWS") != null) {
+    if (trace_post_getrows.count < 10 and ctx.hot_env.trace_getrows) {
         trace_post_getrows.count += 1;
         // IMPORTANT: opDispatchF32() records into the currently-active submission command buffer.
         // A bare deviceWaitIdle() does not cause recorded-but-unsubmitted work to execute.
@@ -572,7 +572,7 @@ pub fn dispatchSetRows(
     const entry_trace = struct {
         var n: u32 = 0;
     };
-    if (env.getString("GGML_TRACE_ORDER") != null) {
+    if (ctx.hot_env.trace_order) {
         entry_trace.n += 1;
         if (entry_trace.n <= 4) {
             // Get command buffer handle to trace
@@ -600,7 +600,7 @@ pub fn dispatchSetRows(
     const trace_set_rows_detail = struct {
         var count: u32 = 0;
     };
-    if (env.getString("GGML_TRACE_SET_ROWS") != null) {
+    if (ctx.hot_env.trace_set_rows) {
         trace_set_rows_detail.count += 1;
         if (trace_set_rows_detail.count <= 100) {
             std.debug.print("[SET_ROWS #{}] src0: type={s} dims=[{},{},{},{}] strides=[{},{},{},{}]\n", .{
@@ -708,7 +708,7 @@ pub fn dispatchSetRows(
     try opDispatchBinaryPc(ctx, pip, s0, s1, dst, &pc, elements);
 
     // Trace successful dispatch
-    if (env.getString("GGML_TRACE_ORDER") != null) {
+    if (ctx.hot_env.trace_order) {
         const dispatch_trace = struct {
             var n: u32 = 0;
         };
@@ -723,7 +723,7 @@ pub fn dispatchSetRows(
     const trace_set_rows_once = struct {
         var count: u32 = 0;
     };
-    if (env.getString("GGML_CHECK_SET_ROWS") != null or env.getString("GGML_CHECK_SET_ROWS_POS") != null) {
+    if (ctx.hot_env.check_set_rows or ctx.hot_env.check_set_rows_pos) {
         // Always compute idx0 first (cheap) so we can do a low-noise position trace.
         const dev2 = ctx.device orelse return;
         const vkd2 = dev2.vkd orelse return;
@@ -757,7 +757,7 @@ pub fn dispatchSetRows(
             var last_pos: i64 = -1;
             var prints: u32 = 0;
         };
-        if (env.getString("GGML_CHECK_SET_ROWS_POS") != null and
+        if (ctx.hot_env.check_set_rows_pos and
             trace_set_rows_pos.prints < 16 and
             pos_i64 != trace_set_rows_pos.last_pos)
         {
@@ -772,7 +772,7 @@ pub fn dispatchSetRows(
         // Full heavy check: keep the original behavior gated and limited.
         // Skip idx0==0 because many models do early constant/row-0 writes; we care most about
         // position-advancing writes (KV cache updates) where idx0 increments.
-        if (env.getString("GGML_CHECK_SET_ROWS") == null) return;
+        if (!ctx.hot_env.check_set_rows) return;
         if (pos_i64 <= 0) return;
 
         const trace_set_rows_heavy_once = struct {

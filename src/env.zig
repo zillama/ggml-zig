@@ -22,8 +22,7 @@ pub inline fn getBool(name: []const u8) bool {
     return getString(name) != null;
 }
 
-pub fn getBoolValue(name: []const u8, default: bool) bool {
-    const val = getString(name) orelse return default;
+pub fn parseBoolValue(val: []const u8, default: bool) bool {
     const trimmed = std.mem.trim(u8, val, " \t\n\r");
     if (trimmed.len == 0) return default;
 
@@ -44,6 +43,21 @@ pub fn getBoolValue(name: []const u8, default: bool) bool {
     }
 
     return true;
+}
+
+pub fn getBoolValue(name: []const u8, default: bool) bool {
+    const val = getString(name) orelse return default;
+    return parseBoolValue(val, default);
+}
+
+/// Calls `cb(ctx, key, value)` once for each entry in the process environment.
+pub fn scan(ctx: anytype, comptime cb: fn (@TypeOf(ctx), []const u8, []const u8) void) void {
+    for (currentPosixEntries()) |entry_opt| {
+        const entry = entry_opt orelse continue;
+        const entry_slice = std.mem.span(entry);
+        const equal_index = std.mem.indexOfScalar(u8, entry_slice, '=') orelse continue;
+        cb(ctx, entry_slice[0..equal_index], entry_slice[equal_index + 1 ..]);
+    }
 }
 
 pub inline fn isSet(name: []const u8) bool {
@@ -202,4 +216,24 @@ test "env: getIndices parses comma-separated values" {
     try std.testing.expectEqual(@as(usize, 3), indices.items[1]);
     try std.testing.expectEqual(@as(usize, 7), indices.items[2]);
     try std.testing.expectEqual(@as(usize, 11), indices.items[3]);
+}
+
+test "env: scan visits set environment entries once" {
+    try requireLibcEnv();
+
+    const name = "GGML_TEST_SCAN_VAR";
+    defer _ = unsetenv(name);
+    _ = setenv(name, "ok", 1);
+
+    const State = struct {
+        seen: bool = false,
+        fn visit(self: *@This(), key: []const u8, val: []const u8) void {
+            if (std.mem.eql(u8, key, "GGML_TEST_SCAN_VAR") and std.mem.eql(u8, val, "ok")) {
+                self.seen = true;
+            }
+        }
+    };
+    var state = State{};
+    scan(&state, State.visit);
+    try std.testing.expect(state.seen);
 }

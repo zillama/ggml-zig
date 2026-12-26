@@ -946,11 +946,13 @@ pub const PipelineRegistry = struct {
         // Vendor only registers cooperative-matrix BF16 pipelines when the
         // device reports a compatible BF16 cooperative-matrix configuration.
         // Until that capability is queried here, use the scalar BF16 shaders.
+        const is_id_subgroup_bf16 = std.mem.startsWith(u8, base_name, "matmul_id_subgroup_bf16");
         const is_bf16_family = std.mem.startsWith(u8, base_name, "matmul_bf16") or
             std.mem.startsWith(u8, base_name, "matmul_id_bf16") or
-            std.mem.startsWith(u8, base_name, "matmul_id_subgroup_bf16");
+            is_id_subgroup_bf16;
         const skip_cm1 = (dev.vendor_id == 0x8086 and std.mem.startsWith(u8, base_name, "matmul_q5_k_f32")) or
-            (is_bf16_family and !dev.coopmat_bf16_support);
+            (is_bf16_family and !dev.coopmat_bf16_support) or
+            (is_id_subgroup_bf16 and !dev.subgroup_ballot);
         if (!skip_cm1 and dev.coopmat_support and dev.getShader(cm1_name) != null) {
             return .{ .kind = .cm1, .name = cm1_name };
         }
@@ -1466,14 +1468,23 @@ pub const PipelineRegistry = struct {
         return loaded_count;
     }
 
+    fn shouldForceMatVecBase(
+        dev: *const device_mod.VkDevice,
+        src0_type: ops.GgmlType,
+        env_force_base: bool,
+    ) bool {
+        return env_force_base or dev.force_matvec_base or (src0_type == .q6_k and dev.force_matvec_q6k_base);
+    }
+
     fn resolveMulMatVecShaderName(
         dev: *const device_mod.VkDevice,
+        src0_type: ops.GgmlType,
         tuning: MulMatVecTuning,
         base_name: []const u8,
         subgroup_buf_primary: []u8,
         subgroup_buf_secondary: []u8,
     ) DynamicPipelineCreateError![]const u8 {
-        const force_base = (env.getString("GGML_MATVEC_FORCE_BASE") != null) or dev.force_matvec_base;
+        const force_base = shouldForceMatVecBase(dev, src0_type, env.getString("GGML_MATVEC_FORCE_BASE") != null);
         if (!force_base and tuning.use_subgroup_shader) {
             const prefer_no_shmem = tuning.required_subgroup_size > 0 and tuning.wg_size == tuning.required_subgroup_size;
             const primary_suffix: []const u8 = if (prefer_no_shmem) "_subgroup_no_shmem" else "_subgroup";
@@ -1524,7 +1535,7 @@ pub const PipelineRegistry = struct {
 
         var subgroup_buf_primary: [192]u8 = undefined;
         var subgroup_buf_secondary: [192]u8 = undefined;
-        const shader_name = try resolveMulMatVecShaderName(dev, tuning, base_name, subgroup_buf_primary[0..], subgroup_buf_secondary[0..]);
+        const shader_name = try resolveMulMatVecShaderName(dev, src0_type, tuning, base_name, subgroup_buf_primary[0..], subgroup_buf_secondary[0..]);
 
         const key = hashedDynamicPipelineKey(
             [_]u32{
@@ -1632,7 +1643,7 @@ pub const PipelineRegistry = struct {
 
         var subgroup_buf_primary: [192]u8 = undefined;
         var subgroup_buf_secondary: [192]u8 = undefined;
-        const shader_name = try resolveMulMatVecShaderName(dev, tuning, base_name, subgroup_buf_primary[0..], subgroup_buf_secondary[0..]);
+        const shader_name = try resolveMulMatVecShaderName(dev, src0_type, tuning, base_name, subgroup_buf_primary[0..], subgroup_buf_secondary[0..]);
 
         const key = hashedDynamicPipelineKey(
             [_]u32{
@@ -3807,4 +3818,20 @@ test "pipeline_registry: clearMulMatVecDynamic clears cached pipelines" {
 
     reg.clearMulMatVecDynamic();
     try std.testing.expectEqual(@as(usize, 0), reg.dynamic_pipelines.mul_mat_vec.count());
+}
+
+test "pipeline_registry: Q6_K guard only forces base shader for Q6_K" {
+    const allocator = std.testing.allocator;
+    var dev = device_mod.VkDevice.init(allocator, 0);
+    defer dev.deinit();
+
+    dev.force_matvec_q6k_base = true;
+    try std.testing.expect(PipelineRegistry.shouldForceMatVecBase(&dev, .q6_k, false));
+    try std.testing.expect(!PipelineRegistry.shouldForceMatVecBase(&dev, .q4_0, false));
+    try std.testing.expect(!PipelineRegistry.shouldForceMatVecBase(&dev, .q4_k, false));
+    try std.testing.expect(PipelineRegistry.shouldForceMatVecBase(&dev, .q4_0, true));
+
+    dev.force_matvec_q6k_base = false;
+    dev.force_matvec_base = true;
+    try std.testing.expect(PipelineRegistry.shouldForceMatVecBase(&dev, .q4_0, false));
 }

@@ -350,6 +350,10 @@ pub const VkContext = struct {
     // re-allocating nested vectors on every submit.
     submit_scratch: SubmitScratch = .{},
 
+    // Cached dispatch trace flags (updated once per graph compute).
+    trace_descriptor_updates: bool = false,
+    trace_dispatch: bool = false,
+
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) VkContext {

@@ -48,7 +48,7 @@ pub fn dispatchDiagMaskInf(
     const npast_trace = struct {
         var count: u32 = 0;
     };
-    if (env.getString("GGML_TRACE_NPAST") != null) {
+    if (ctx.hot_env.trace_npast) {
         npast_trace.count += 1;
         if (npast_trace.count <= 60) {
             std.debug.print("[NPAST #{}] n_past={} s0.dims=[{},{},{},{}]\n", .{
@@ -62,7 +62,7 @@ pub fn dispatchDiagMaskInf(
         var last_n_past: i32 = std.math.minInt(i32);
     };
     const do_trace: bool = diagmask_trace_once.changes_printed < 12 and
-        env.getString("GGML_TRACE_DIAGMASK") != null and
+        ctx.hot_env.trace_diagmask and
         n_past != diagmask_trace_once.last_n_past;
 
     // Vendor parity:
@@ -78,7 +78,7 @@ pub fn dispatchDiagMaskInf(
     const pc_trace = struct {
         var count: u32 = 0;
     };
-    if (env.getString("GGML_TRACE_DIAGMASK_PC") != null) {
+    if (ctx.hot_env.trace_diagmask_pc) {
         pc_trace.count += 1;
         if (pc_trace.count <= 10) {
             std.debug.print("[DIAGMASK_PC #{}] ncols={} rows_per_channel={} n_past={}\n", .{
@@ -96,7 +96,7 @@ pub fn dispatchDiagMaskInf(
     const trace_diagmask_bufs = struct {
         var count: u32 = 0;
     };
-    if (trace_diagmask_bufs.count < 16 and env.getString("GGML_TRACE_DIAGMASK_BUFS") != null) {
+    if (trace_diagmask_bufs.count < 16 and ctx.hot_env.trace_diagmask_bufs) {
         trace_diagmask_bufs.count += 1;
         if (ctx.device) |dev| {
             const align_b = minStorageAlignBytes(dev);
@@ -154,7 +154,7 @@ pub fn dispatchDiagMaskInf(
         );
 
         // Optional: validate the mask output row has the expected finite span.
-        if (env.getString("GGML_TRACE_DIAGMASK_ROW") != null) {
+        if (ctx.hot_env.trace_diagmask_row) {
             const trace_dev = ctx.device orelse return OpError.NoDevice;
             const vkd = trace_dev.vkd orelse return OpError.NoDevice;
             const compute_ctx = ctx.compute_ctx orelse return OpError.NoDevice;
@@ -282,7 +282,7 @@ pub fn dispatchSoftMax(
     const trace_softmax_bufs = struct {
         var count: u32 = 0;
     };
-    if (trace_softmax_bufs.count < 16 and env.getString("GGML_TRACE_SOFTMAX_BUFS") != null) {
+    if (trace_softmax_bufs.count < 16 and ctx.hot_env.trace_softmax_bufs) {
         trace_softmax_bufs.count += 1;
         if (ctx.device) |dev| {
             const align_b = minStorageAlignBytes(dev);
@@ -413,7 +413,7 @@ pub fn dispatchSoftMax(
     const softmax_check_once = struct {
         var count: u32 = 0;
     };
-    if (softmax_check_once.count < 250 and env.getString("GGML_CHECK_SOFTMAX") != null) {
+    if (softmax_check_once.count < 250 and ctx.hot_env.check_softmax) {
         softmax_check_once.count += 1;
 
         const trace_dev = ctx.device orelse return;
@@ -616,7 +616,7 @@ pub fn dispatchRope(
     const trace_rope = struct {
         var count: u32 = 0;
     };
-    if (trace_rope.count < 5 and env.getString("GGML_TRACE_ROPE_PARAMS") != null) {
+    if (trace_rope.count < 5 and ctx.hot_env.trace_rope_params) {
         trace_rope.count += 1;
         std.debug.print("[ROPE] #{d} dims=[{d},{d},{d},{d}] n_dims={d} mode={d} n_ctx_orig={d}\n", .{
             trace_rope.count, s0.dims[0], s0.dims[1], s0.dims[2], s0.dims[3],
@@ -681,7 +681,7 @@ pub fn dispatchRope(
     };
 
     // DEBUG: Trace p_delta_rows and position tensor dimensions
-    if (trace_rope.count <= 2 and env.getString("GGML_TRACE_ROPE_PARAMS") != null) {
+    if (trace_rope.count <= 2 and ctx.hot_env.trace_rope_params) {
         std.debug.print("[ROPE]      p_delta_rows={} ne02={} s1={} s2={}\n", .{
             pc.p_delta_rows, pc.ne02, pc.s1, pc.s2,
         });
@@ -697,7 +697,7 @@ pub fn dispatchRope(
     const elements: [3]u32 = .{ @intCast(nrows_u64), @intCast(ncols_u64), 1 };
 
     // DEBUG: Log RoPE dispatch for batched prefill
-    if (env.getString("GGML_TRACE_ROPE_DISPATCH") != null and s0.dims[2] == 5) {
+    if (ctx.hot_env.trace_rope_dispatch and s0.dims[2] == 5) {
         std.debug.print("[ROPE_DISPATCH] elements=[{},{},{}] nrows={} ncols={} p_delta_rows={}\n", .{
             elements[0], elements[1], elements[2], nrows_u64, ncols_u64, pc.p_delta_rows,
         });
@@ -726,7 +726,7 @@ pub fn dispatchRope(
     }
 
     // DEBUG: Check if RoPE produces different outputs for tokens 1 and 3
-    if (env.getString("GGML_CHECK_ROPE_OUTPUT") != null and s0.dims[2] == 5 and s0.dims[1] == 8) {
+    if (ctx.hot_env.check_rope_output and s0.dims[2] == 5 and s0.dims[1] == 8) {
         const trace_dev = ctx.device orelse return OpError.NoDevice;
         const vkd = trace_dev.vkd orelse return OpError.NoDevice;
         const compute_ctx = ctx.compute_ctx orelse return;
@@ -786,7 +786,7 @@ pub fn dispatchRope(
     const rope_ref_check_once = struct {
         var count: u32 = 0;
     };
-    if (rope_ref_check_once.count < 50 and env.getString("GGML_CHECK_ROPE_REF") != null) {
+    if (rope_ref_check_once.count < 50 and ctx.hot_env.check_rope_ref) {
         // Prefer reading positions from the host input tensor to avoid stalling the GPU on pos==0.
         const pos_count_host: usize = @intCast(s1.dims[0] * s1.dims[1] * s1.dims[2] * s1.dims[3]);
         if (pos_count_host > 0) {
@@ -1007,7 +1007,7 @@ pub fn dispatchRope(
     const rope_check_once = struct {
         var count: u32 = 0;
     };
-    if (rope_check_once.count < 1 and env.getString("GGML_CHECK_ROPE_INVARIANT") != null) {
+    if (rope_check_once.count < 1 and ctx.hot_env.check_rope_invariant) {
         rope_check_once.count += 1;
 
         const trace_dev = ctx.device orelse return;
@@ -1397,13 +1397,13 @@ pub fn dispatchFlashAttn(
     const trace_attn = struct {
         var count: u32 = 0;
     };
-    if (env.getString("GGML_CHECK_ATTN_OUTPUT") != null and trace_attn.count < 3) {
+    if (ctx.hot_env.check_attn_output and trace_attn.count < 3) {
         trace_attn.count += 1;
         std.debug.print("[ATTN_OUTPUT] #{} dims: Q=[{},{},{},{}] K=[{},{},{},{}] dst=[{},{},{},{}]\n", .{
             trace_attn.count, neq0, neq1, neq2, neq3, nek0, nek1, nek2, nek3, ne0, ne1, ne2, ne3,
         });
     }
-    if (env.getString("GGML_CHECK_ATTN_OUTPUT") != null and neq1 == 5 and neq2 == 16) {
+    if (ctx.hot_env.check_attn_output and neq1 == 5 and neq2 == 16) {
         const vkd = dev.vkd orelse return OpError.NoDevice;
         const compute_ctx = ctx.compute_ctx orelse return;
 

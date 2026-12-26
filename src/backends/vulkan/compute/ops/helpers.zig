@@ -31,7 +31,7 @@ pub const OpError = op_error.OpError;
 // ============================================================================
 
 pub fn ensureSparseDstClearedOnce(ctx: *graph.GraphComputeContext, dst: *graph.GgmlTensor) OpError!void {
-    if (env.getString("GGML_VK_CLEAR_SPARSE_DST") == null) return;
+    if (!ctx.hot_env.clear_sparse_dst) return;
     // Correctness fix: clear the destination buffer once, before its first sparse write.
     // This prevents run-to-run nondeterminism from reading uninitialized KV-cache regions.
     //

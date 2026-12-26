@@ -502,7 +502,7 @@ pub fn dispatch_pipeline(
         }
     }
 
-    if (env.getBoolValue("GGML_VK_TRACE_DESCRIPTOR_UPDATES", false)) {
+    if (subctx.trace_descriptor_updates) {
         std.debug.print(
             "vk descriptor update: pipeline='{s}' device={x} set={x} bindings={}\n",
             .{ p.name, @backingInt(device), @backingInt(descriptor_set), descriptor_buffer_infos.len },
@@ -548,7 +548,7 @@ pub fn dispatch_pipeline(
     // Record commands into command buffer
     // 1. Push push constants
     if (push_constants_data.len > 0 and p.push_constant_size > 0) {
-        if (env.getBoolValue("GGML_VK_TRACE_DISPATCH", false)) {
+        if (subctx.trace_dispatch) {
             // Print minimal dispatch info for triage (device crashes may follow this)
             std.debug.print("vk dispatch: pipeline={s} elements=[{d},{d},{d}] wg_denoms=[{d},{d},{d}] pc_size={d} bytes_all=", .{ p.name, elements[0], elements[1], elements[2], p.wg_denoms[0], p.wg_denoms[1], p.wg_denoms[2], push_constants_data.len });
             // Show ALL bytes with proper hex formatting

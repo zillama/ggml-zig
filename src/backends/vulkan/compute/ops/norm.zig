@@ -37,7 +37,7 @@ pub fn dispatchRmsNorm(
     const trace_rms = struct {
         var count: u32 = 0;
     };
-    if (trace_rms.count < 10 and env.getString("GGML_TRACE_RMS_NORM") != null) {
+    if (trace_rms.count < 10 and ctx.hot_env.trace_rms_norm) {
         trace_rms.count += 1;
         const name_ptr = &dst.name;
         const name_slice = std.mem.sliceTo(name_ptr, 0);
@@ -98,7 +98,7 @@ pub fn dispatchRmsNorm(
     const elements: [3]u32 = .{ @intCast(s0.dims[1]), @intCast(s0.dims[2]), @intCast(s0.dims[3]) };
 
     // DEBUG: Trace RMS_NORM dispatch dimensions and check INPUT columns
-    if (env.getString("GGML_TRACE_RMS_DISPATCH") != null and s0.dims[1] == 5) {
+    if (ctx.hot_env.trace_rms_dispatch and s0.dims[1] == 5) {
         std.debug.print("[RMS_DISPATCH] s0.dims=[{},{},{},{}] elements=[{},{},{}] nr={}\n", .{
             s0.dims[0],  s0.dims[1],  s0.dims[2],  s0.dims[3],
             elements[0], elements[1], elements[2], nr,
@@ -121,7 +121,7 @@ pub fn dispatchRmsNorm(
         });
 
         // Check if RMS_NORM input already has duplicate columns
-        if (env.getString("GGML_CHECK_RMS_INPUT") != null) {
+        if (ctx.hot_env.check_rms_input) {
             const trace_dev = ctx.device orelse return OpError.NoDevice;
             const vkd = trace_dev.vkd orelse return OpError.NoDevice;
             const compute_ctx = ctx.compute_ctx orelse return;
@@ -182,7 +182,7 @@ pub fn dispatchRmsNorm(
         std.log.err("No compatible RMS pipeline loaded for n_cols={d}", .{s0.dims[0]});
         return OpError.NoPipeline;
     };
-    if (env.getString("GGML_VK_TRACE_RMS_DISPATCH") != null) {
+    if (ctx.hot_env.vk_trace_rms_dispatch) {
         const dev_dbg = ctx.device;
         std.debug.print("vk rms norm dispatch: pipeline={s} src_type={s} dst_type={s} src_dims={any} src_strides={any} dst_dims={any} dst_strides={any} grid={any}\n", .{
             pip.name,
@@ -224,7 +224,7 @@ pub fn dispatchRmsNorm(
         // Vendor binding order for rms_norm_*: { src0, src1, dst, a_buf }, where `a_buf`
         // is `src0` unless RMS partials are enabled.
         const desc_infos = [_]vk.DescriptorBufferInfo{ a.info, b.info, d.info, a.info };
-        if (env.getString("GGML_VK_TRACE_RMS_DISPATCH") != null) {
+        if (ctx.hot_env.vk_trace_rms_dispatch) {
             if (buffer_context.getGlobalContext()) |buf_ctx| {
                 const need = d.info.offset + @as(u64, dst.nbytes());
                 if (buf_ctx.getTensorBuffer(dst)) |db| {
@@ -267,7 +267,7 @@ pub fn dispatchRmsNorm(
     }
 
     // DEBUG: Check if RMS_NORM output has duplicate columns
-    if (env.getString("GGML_CHECK_RMSNORM_COLUMNS") != null) {
+    if (ctx.hot_env.check_rmsnorm_columns) {
         if ((dst.dims[0] == 4096 and dst.dims[1] == 5 and dst.dims[2] == 1 and dst.dims[3] == 1)) {
             const trace_dev = ctx.device orelse return OpError.NoDevice;
             const vkd = trace_dev.vkd orelse return OpError.NoDevice;
@@ -333,7 +333,7 @@ pub fn dispatchRmsNorm(
     const rmsnorm_check_once = struct {
         var count: u32 = 0;
     };
-    if (rmsnorm_check_once.count < 1 and env.getString("GGML_CHECK_RMSNORM") != null) {
+    if (rmsnorm_check_once.count < 1 and ctx.hot_env.check_rmsnorm) {
         rmsnorm_check_once.count += 1;
 
         const trace_dev = ctx.device orelse return;

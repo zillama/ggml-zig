@@ -135,12 +135,8 @@ pub fn snapshotMatVecScratchStats() MatVecScratchStats {
     return matvec_scratch_stats;
 }
 
-fn shouldTraceMatVecScratchStats() bool {
-    return env.getString(env.Vars.TRACE_MATVEC_SCRATCH_STATS) != null;
-}
-
-fn startMatVecScratchStatsTimer() ?utils.Timer {
-    return if (shouldTraceMatVecScratchStats()) utils.Timer.start() else null;
+fn startMatVecScratchStatsTimer(ctx: *const graph.GraphComputeContext) ?utils.Timer {
+    return if (ctx.hot_env.trace_matvec_scratch_stats) utils.Timer.start() else null;
 }
 
 fn recordMatVecRegularNonContigRoute(stage_x: bool, stage_y: bool, copy_back_dst: bool) void {
@@ -258,20 +254,12 @@ fn recordMulMatIdDirectRouteTime(timer: ?utils.Timer) void {
     }
 }
 
-fn shouldTraceMulMatId() bool {
-    return env.getString(env.Vars.TRACE_MATMUL_ID) != null;
+fn startMulMatIdStatsTimer(ctx: *const graph.GraphComputeContext) ?utils.Timer {
+    return if (ctx.hot_env.trace_matmul_id_stats) utils.Timer.start() else null;
 }
 
-fn shouldTraceMulMatIdStats() bool {
-    return env.getString(env.Vars.TRACE_MATMUL_ID_STATS) != null;
-}
-
-fn startMulMatIdStatsTimer() ?utils.Timer {
-    return if (shouldTraceMulMatIdStats()) utils.Timer.start() else null;
-}
-
-fn takeMulMatIdTraceSlot() bool {
-    if (!shouldTraceMulMatId()) return false;
+fn takeMulMatIdTraceSlot(ctx: *const graph.GraphComputeContext) bool {
+    if (!ctx.hot_env.trace_matmul_id) return false;
     if (matmul_id_trace_emitted >= 48) return false;
 
     matmul_id_trace_emitted += 1;
@@ -1153,7 +1141,7 @@ fn dispatchMulMatNoMSplit(
     const batch_stride_a: u32 = strideInElements(s0.strides[2], src0_type_size);
 
     // DEBUG stride_a calculation
-    if (src0_type == .f32 and env.getString("GGML_TRACE_STRIDE") != null) {
+    if (src0_type == .f32 and ctx.hot_env.trace_stride) {
         std.debug.print("F32 mat-mat stride_a: ne00={} s0.strides[1]={} src0_type_size={} stride_a={}\n", .{
             ne00, s0.strides[1], src0_type_size, stride_a,
         });
@@ -1163,7 +1151,7 @@ fn dispatchMulMatNoMSplit(
     const trace_stride_once = struct {
         var count: u32 = 0;
     };
-    if (trace_stride_once.count < 5 and env.getString("GGML_TRACE_STRIDE") != null) {
+    if (trace_stride_once.count < 5 and ctx.hot_env.trace_stride) {
         trace_stride_once.count += 1;
         std.debug.print("stride-debug #{}: ne00={} ne01={} stride_a={} batch_stride_a={} src0_type={s}\n", .{
             trace_stride_once.count, ne00, ne01, stride_a, batch_stride_a, @tagName(src0_type),
@@ -1180,11 +1168,11 @@ fn dispatchMulMatNoMSplit(
     // Use mat-vec for small N (tokens in batch) only when src1 has no extra batch dims.
     // Vendor: (dst->ne[1] == 1 || (dst->ne[1] <= 8 && src1->ne[2] * src1->ne[3] == 1))
     const is_matvec = ne1 == 1 or (ne1 <= 8 and ne12 == 1 and ne13 == 1);
-    const debug_logits_regular = env.getString("GGML_DEBUG_LOGITS_REGULAR") != null;
+    const debug_logits_regular = ctx.hot_env.debug_logits_regular;
 
     if (is_matvec) {
         // DEBUG: Log KQ matmul entering matvec path
-        if (env.getString("GGML_CHECK_KQ_MATMUL") != null and ne00 == 128 and ne01 == 5 and ne10 == 128 and ne11 == 5) {
+        if (ctx.hot_env.check_kq_matmul and ne00 == 128 and ne01 == 5 and ne10 == 128 and ne11 == 5) {
             std.debug.print("[KQ_MATVEC] Entering matvec path: ne00={} ne01={} ne10={} ne11={} dst.dims=[{},{},{},{}]\n", .{
                 ne00, ne01, ne10, ne11, dst.dims[0], dst.dims[1], dst.dims[2], dst.dims[3],
             });
@@ -1199,7 +1187,7 @@ fn dispatchMulMatNoMSplit(
         // Vendor `batch_n` mode: when computing multiple vectors (N>1) with no extra
         // batch dims, the shader expects `batch_stride_b/d` to act as per-column strides.
         // GGML_DISABLE_BATCH_N: Force disable batching for testing
-        const batch_n = (env.getString("GGML_DISABLE_BATCH_N") == null) and (ne11 > 1);
+        const batch_n = (!ctx.hot_env.disable_batch_n) and (ne11 > 1);
 
         // DEBUG: Trace intermediate calculation for logits
         if (debug_logits_regular and ne01 == 151936 and !batch_n) {
@@ -1250,12 +1238,12 @@ fn dispatchMulMatNoMSplit(
         //     batch_stride_b_matvec = @intCast(s1.strides[0] / src1_type_size);
         // }
 
-        const trace_vsoftmax = env.getString("GGML_TRACE_VSOFTMAX") != null;
+        const trace_vsoftmax = ctx.hot_env.trace_vsoftmax;
         const is_vsoftmax_shape = (ne00 == 4096 and ne01 == 128 and ne10 == 4096 and ne11 == 1 and ne03 == 1 and ne13 == 1 and ne12 >= ne02);
         const do_vsoftmax_trace = trace_vsoftmax and is_vsoftmax_shape and vsoftmax_trace_emitted < 4;
 
-        const trace_p021 = env.getString("GGML_TRACE_P021") != null;
-        const trace_p021_verbose = env.getString("GGML_TRACE_P021_VERBOSE") != null;
+        const trace_p021 = ctx.hot_env.trace_p021;
+        const trace_p021_verbose = ctx.hot_env.trace_p021_verbose;
         const p021_check = @import("../p021_check.zig");
 
         // Keep a local alias to the permutation-check helper so that test code
@@ -1298,11 +1286,11 @@ fn dispatchMulMatNoMSplit(
         }
         if (src0_type == .f16 and src1_type == .f32 and dst_type == .f32 and
             !dev.disable_p021 and
-            env.getString("GGML_DISABLE_P021") == null and
+            !ctx.hot_env.disable_p021 and
             p021_check.shouldUseP021(s0, s1))
         {
             // DEBUG: Log KQ matmul using P021 path
-            if (env.getString("GGML_CHECK_KQ_MATMUL") != null and ne00 == 128 and ne01 == 5) {
+            if (ctx.hot_env.check_kq_matmul and ne00 == 128 and ne01 == 5) {
                 std.debug.print("[KQ_P021] Using P021 permuted fastpath! ne02={} ne12={}\n", .{ ne02, ne12 });
             }
 
@@ -1392,7 +1380,7 @@ fn dispatchMulMatNoMSplit(
             try dispatchPipeline(ctx, p, &descriptor_infos, std.mem.asBytes(&pc), elements);
 
             // DEBUG: Check if P021 output is all zeros (decode bug investigation)
-            if (env.getString("GGML_CHECK_P021_OUTPUT") != null and ne01 == 1 and ne00 == 128) {
+            if (ctx.hot_env.check_p021_output and ne01 == 1 and ne00 == 128) {
                 const vkd = dev.vkd orelse return OpError.NoDevice;
                 const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
 
@@ -1437,7 +1425,7 @@ fn dispatchMulMatNoMSplit(
             const trace_p021_check_once = struct {
                 var count: u32 = 0;
             };
-            if (trace_p021_check_once.count < 4 and env.getString("GGML_CHECK_P021") != null) {
+            if (trace_p021_check_once.count < 4 and ctx.hot_env.check_p021) {
                 trace_p021_check_once.count += 1;
 
                 const trace_p021_dbg_once = struct {
@@ -1668,7 +1656,7 @@ fn dispatchMulMatNoMSplit(
         }
 
         // DEBUG: Show which shader pipeline was selected for logits
-        if (ne01 == 151936 and env.getString("GGML_VERIFY_WEIGHTS") != null) {
+        if (ne01 == 151936 and ctx.hot_env.verify_weights) {
             // Verify weight data exists on CPU and try to read back from GPU
             if (s0.data) |cpu_data| {
                 const cpu_bytes: [*]const u8 = @ptrCast(cpu_data);
@@ -1684,7 +1672,7 @@ fn dispatchMulMatNoMSplit(
                 });
 
                 // Try to read back from GPU buffer to verify upload
-                if (env.getString("GGML_VERIFY_GPU_WEIGHTS") != null) {
+                if (ctx.hot_env.verify_gpu_weights) {
                     if (buffer_context.getGlobalContext()) |buf_ctx| {
                         if (buf_ctx.getTensorBuffer(s0)) |gpu_buf| {
                             const offset: u64 = buf_ctx.getTensorOffset(s0);
@@ -1732,7 +1720,7 @@ fn dispatchMulMatNoMSplit(
             }
 
             // Read back GPU input tensor to verify what the shader actually sees
-            if (env.getString("GGML_VERIFY_GPU_INPUT") != null) {
+            if (ctx.hot_env.verify_gpu_input) {
                 if (buffer_context.getGlobalContext()) |buf_ctx| {
                     if (buf_ctx.getTensorBuffer(s1)) |gpu_input_buf| {
                         const input_offset: u64 = buf_ctx.getTensorOffset(s1);
@@ -1794,10 +1782,10 @@ fn dispatchMulMatNoMSplit(
         // Determine batch_n_mode early to select correct NUM_COLS
         // batch_n_mode: when ne11 > 1, process all columns in one workgroup (requires ne12*ne13==1)
         // GGML_DISABLE_BATCH_N: Force disable batching for testing
-        const will_use_batch_n_mode = (env.getString("GGML_DISABLE_BATCH_N") == null) and (ne11 > 1 and ne12 * ne13 == 1);
+        const will_use_batch_n_mode = (!ctx.hot_env.disable_batch_n) and (ne11 > 1 and ne12 * ne13 == 1);
 
         // DEBUG: Log KQ matmul path selection
-        if (env.getString("GGML_CHECK_KQ_MATMUL") != null and ne00 == 128 and ne01 == 5) {
+        if (ctx.hot_env.check_kq_matmul and ne00 == 128 and ne01 == 5) {
             std.debug.print("[KQ_PATH] use_nc_path={} will_use_batch_n_mode={} ne11={} ne12={} ne13={}\n", .{
                 use_nc_path, will_use_batch_n_mode, ne11, ne12, ne13,
             });
@@ -1843,7 +1831,7 @@ fn dispatchMulMatNoMSplit(
             };
 
         // DEBUG: Log KQ matmul pipeline selection
-        if (env.getString("GGML_CHECK_KQ_MATMUL") != null and ne00 == 128 and ne01 == 5) {
+        if (ctx.hot_env.check_kq_matmul and ne00 == 128 and ne01 == 5) {
             const pipeline_path = if (use_nc_path) "NC" else "REGULAR";
             std.debug.print("[KQ_PIPELINE] Using {s} matvec path, n_cols_for_pipeline={}\n", .{
                 pipeline_path, n_cols_for_pipeline,
@@ -1940,7 +1928,7 @@ fn dispatchMulMatNoMSplit(
                     regular_x_reuse_pending = true;
                 }
 
-                const x_stage_timer = startMatVecScratchStatsTimer();
+                const x_stage_timer = startMatVecScratchStatsTimer(ctx);
                 try dispatchCopyToScratchBuffer(ctx, s0, &s0_temp, scratch_buf, scratch_size);
                 recordMatVecRegularXStageTime(x_stage_timer);
                 s0_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
@@ -2005,7 +1993,7 @@ fn dispatchMulMatNoMSplit(
                     recordMatVecRegularPreDispatchSyncCollapsed();
                 }
 
-                const quantize_timer = startMatVecScratchStatsTimer();
+                const quantize_timer = startMatVecScratchStatsTimer(ctx);
                 try dispatchQuantizeQ8_1ToScratchBuffer(ctx, s1, scratch_buf, scratch_size);
                 recordMatVecRegularQ8_1QuantizeTime(quantize_timer);
                 recordPreallocYQ8_1(ctx, s1, s1_src_info, s1_src_size, scratch_size, q8_pip);
@@ -2017,7 +2005,7 @@ fn dispatchMulMatNoMSplit(
         }
 
         if (!use_nc_path and need_regular_pre_dispatch_sync) {
-            const sync_timer = startMatVecScratchStatsTimer();
+            const sync_timer = startMatVecScratchStatsTimer(ctx);
             context_mod.sync_buffers(null, ctx.compute_ctx orelse return OpError.NoDevice, false, dev.vkd orelse return OpError.NoDevice) catch |err| return h.logAndMapSyncError("matmul.regular_pre_sync", err);
             const sync_elapsed_ns = if (sync_timer) |t| t.read() else 0;
             recordMatVecRegularPreDispatchSyncTime(null);
@@ -2071,7 +2059,7 @@ fn dispatchMulMatNoMSplit(
             const elements = matVecNcDispatchElements(ne01, ne03, ne12);
 
             // DEBUG: Log KQ NC push constants
-            if (ne00 == 128 and ne01 == 5 and env.getString("GGML_CHECK_KQ_MATMUL") != null) {
+            if (ne00 == 128 and ne01 == 5 and ctx.hot_env.check_kq_matmul) {
                 std.debug.print("[KQ_NC_PC] use_scratch={} ncols_x={} nrows_x={} K={}\n", .{ use_scratch, pc.ncols_x, pc.nrows_x, K });
                 std.debug.print("[KQ_NC_PC] row_stride_x={} channel_stride_x={} channel_stride_y={}\n", .{
                     pc.row_stride_x,
@@ -2134,7 +2122,7 @@ fn dispatchMulMatNoMSplit(
             try dispatchPipeline(ctx, p_vec, &descriptor_infos, std.mem.asBytes(&pc), elements);
 
             // DEBUG: Check KQ attention scores for NC path
-            if (ne00 == 128 and ne01 == 5 and ne10 == 128 and ne11 == 5 and env.getString("GGML_CHECK_KQ_MATMUL") != null) {
+            if (ne00 == 128 and ne01 == 5 and ne10 == 128 and ne11 == 5 and ctx.hot_env.check_kq_matmul) {
                 const vkd = dev.vkd orelse return OpError.NoDevice;
                 const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
 
@@ -2276,7 +2264,7 @@ fn dispatchMulMatNoMSplit(
                     std.debug.print("DEBUG_LOGITS_BUFFER_SIZE: s1 actual_buffer_size={}\n", .{s1_vk_buf.size});
 
                     // DEBUG: Read input buffer to check for all-zero values
-                    if (env.getString("GGML_DEBUG_LOGITS_INPUT") != null and ne01 == 151936 and ne11 == 1) {
+                    if (ctx.hot_env.debug_logits_input and ne01 == 151936 and ne11 == 1) {
                         // Decode step: check if logits input is all zeros
                         const s1_offset = buf_ctx.getTensorOffset(s1);
                         var input_sample: [16]f32 = undefined;
@@ -2297,7 +2285,7 @@ fn dispatchMulMatNoMSplit(
                     }
 
                     // DEBUG: Read first 8 f32 values from columns 1 and 3 to check if they're identical
-                    if (env.getString("GGML_DEBUG_INPUT_BUFFER") != null and ne11 >= 4) {
+                    if (ctx.hot_env.debug_input_buffer and ne11 >= 4) {
                         const s1_offset = buf_ctx.getTensorOffset(s1);
                         var col1_data: [8]f32 = undefined;
                         var col3_data: [8]f32 = undefined;
@@ -2367,7 +2355,7 @@ fn dispatchMulMatNoMSplit(
             std.debug.print("DEBUG_LOGITS_REGULAR: stride_a should be ne10={} but we pass stride_a={}\n", .{ ne10, pc.stride_a });
         }
 
-        if (env.getString("GGML_TRACE_MATMUL") != null and cols <= 64 and elements[1] <= 64 and matvec_trace_emitted < 8) {
+        if (ctx.hot_env.trace_matmul and cols <= 64 and elements[1] <= 64 and matvec_trace_emitted < 8) {
             // Selective tracing for mat-vec: only print small cases to reduce noise.
             std.debug.print(
                 "matvec-trace: shader={s} cols={} ncols={} stride_a={} stride_b={} stride_d={} batch_stride_a={} batch_stride_b={} batch_stride_d={} broadcast2={} broadcast3={} groups_x={} groups_z={} src1.off={} dst.off={} elements=({},{},{})\n",
@@ -2415,7 +2403,7 @@ fn dispatchMulMatNoMSplit(
         }
 
         // DEBUG: Check logits output immediately after dispatch
-        if (env.getString("GGML_DEBUG_LOGITS_OUTPUT") != null and ne01 == 151936 and ne11 == 1) {
+        if (ctx.hot_env.debug_logits_output and ne01 == 151936 and ne11 == 1) {
             const vkd = dev.vkd orelse return OpError.NoDevice;
             const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
 
@@ -2458,13 +2446,13 @@ fn dispatchMulMatNoMSplit(
         const kq_trace = struct {
             var printed: bool = false;
         };
-        if (env.getString("GGML_CHECK_KQ_MATMUL") != null and !kq_trace.printed and ne00 == 128 and ne01 == 5) {
+        if (ctx.hot_env.check_kq_matmul and !kq_trace.printed and ne00 == 128 and ne01 == 5) {
             kq_trace.printed = true;
             std.debug.print("[KQ_MATMUL_SEARCH] ne00={} ne01={} ne10={} ne11={} dst.dims=[{},{},{},{}]\n", .{
                 ne00, ne01, ne10, ne11, dst.dims[0], dst.dims[1], dst.dims[2], dst.dims[3],
             });
         }
-        if (ne00 == 128 and ne01 == 5 and ne10 == 128 and ne11 == 5 and env.getString("GGML_CHECK_KQ_MATMUL") != null) {
+        if (ne00 == 128 and ne01 == 5 and ne10 == 128 and ne11 == 5 and ctx.hot_env.check_kq_matmul) {
             const vkd = dev.vkd orelse return OpError.NoDevice;
             const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
 
@@ -2522,7 +2510,7 @@ fn dispatchMulMatNoMSplit(
         }
 
         // DEBUG: Read back GPU output immediately after shader to verify results
-        if (ne01 == 151936 and ne11 == 5 and env.getString("GGML_CHECK_SHADER_OUTPUT") != null) {
+        if (ne01 == 151936 and ne11 == 5 and ctx.hot_env.check_shader_output) {
             const vkd = dev.vkd orelse return OpError.NoDevice;
             const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
 
@@ -2648,7 +2636,7 @@ fn dispatchMulMatNoMSplit(
             effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
             effective_src1_type = .bf16;
             context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
-            if (env.getString("GGML_TRACE_MATMUL_STAGE") != null) {
+            if (ctx.hot_env.trace_matmul_stage) {
                 std.debug.print(
                     "matmul-stage: staged_bf16_rhs A({s}, contig={}) -> {s}, B({s}, contig={}) -> {s}, dims A=({},{},{},{}), B=({},{},{},{})\n",
                     .{
@@ -2718,7 +2706,7 @@ fn dispatchMulMatNoMSplit(
         if (staged_any) {
             context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
 
-            if (env.getString("GGML_TRACE_MATMUL_STAGE") != null) {
+            if (ctx.hot_env.trace_matmul_stage) {
                 std.debug.print(
                     "matmul-stage: staged_float_matmat A({s}, contig={}) -> {s}, B({s}, contig={}) -> {s}, dims A=({},{},{},{}), B=({},{},{},{})\n",
                     .{
@@ -2888,13 +2876,13 @@ pub fn dispatchMulMatId(
 
     const try_matvec_id_path = shouldUseMulMatVecIdPath(s0, s1, ids, src0_type, src1_type, dst_type, ctx.num_additional_fused_ops);
     if (try_matvec_id_path) {
-        const route_timer = startMulMatIdStatsTimer();
+        const route_timer = startMulMatIdStatsTimer(ctx);
         var vec_id_dispatched = true;
         dispatchMulMatVecId(ctx, s0, s1, ids, dst, src0_type, src1_type, dst_type, .{}) catch |err| switch (err) {
             OpError.NoPipeline => {
                 vec_id_dispatched = false;
                 recordMulMatIdVecIdCandidateFallback();
-                if (takeMulMatIdTraceSlot()) {
+                if (takeMulMatIdTraceSlot(ctx)) {
                     std.debug.print(
                         "mul_mat_id-trace: vec_id_candidate_fallback src0={s} src1={s} dst={s} M={} K={} tokens={} experts={} ids_width={} fused_ops={} src1_batches=({},{})\n",
                         .{
@@ -2924,9 +2912,9 @@ pub fn dispatchMulMatId(
 
     const dispatch_per_batch_slice = shouldDispatchMulMatIdPerBatchSlice(s1, ids, dst, src1_type);
     if (dispatch_per_batch_slice) {
-        const route_timer = startMulMatIdStatsTimer();
+        const route_timer = startMulMatIdStatsTimer(ctx);
         recordMulMatIdPerBatchSliceRoute();
-        if (takeMulMatIdTraceSlot()) {
+        if (takeMulMatIdTraceSlot(ctx)) {
             std.debug.print(
                 "mul_mat_id-trace: route=per_batch_slice src0={s} src1={s} dst={s} M={} K={} tokens={} experts={} ids_width={} src1_batches=({},{}) src1_contig={}\n",
                 .{
@@ -2977,9 +2965,9 @@ pub fn dispatchMulMatId(
         quantize_y_available,
     );
     if (dispatch_per_expert_slot) {
-        const route_timer = startMulMatIdStatsTimer();
+        const route_timer = startMulMatIdStatsTimer(ctx);
         recordMulMatIdPerExpertSlotRoute();
-        if (takeMulMatIdTraceSlot()) {
+        if (takeMulMatIdTraceSlot(ctx)) {
             std.debug.print(
                 "mul_mat_id-trace: route=per_expert_slot src0={s} src1={s} dst={s} M={} K={} tokens={} experts={} ids_width={} src1_batches=({},{}) src1_contig={} direct={s} q8={s} staged_f16={s} staged_bf16={s} qy_available={}\n",
                 .{
@@ -3009,7 +2997,7 @@ pub fn dispatchMulMatId(
 
     const vkd = dev.vkd orelse return OpError.NoDevice;
     const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
-    const route_timer = startMulMatIdStatsTimer();
+    const route_timer = startMulMatIdStatsTimer(ctx);
 
     var effective_s1: *graph.GgmlTensor = s1;
     var effective_src1_type = src1_type;
@@ -3130,7 +3118,7 @@ pub fn dispatchMulMatId(
     const p = selected_pipeline orelse
         return OpError.NoPipeline;
 
-    if (takeMulMatIdTraceSlot()) {
+    if (takeMulMatIdTraceSlot(ctx)) {
         const mode: []const u8 = if (effective_src1_type == .q8_1)
             "quantize_y"
         else if (staged_src1_to_lowp)
@@ -3299,7 +3287,7 @@ fn dispatchMulMatVecId(
     const dev = ctx.device orelse return OpError.NoDevice;
     const vkd = dev.vkd orelse return OpError.NoDevice;
     const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
-    const route_timer = startMulMatIdStatsTimer();
+    const route_timer = startMulMatIdStatsTimer(ctx);
 
     const ne00 = s0.dims[0];
     const ne01 = s0.dims[1];
@@ -3408,7 +3396,7 @@ fn dispatchMulMatVecId(
     }
 
     const elements = [3]u32{ groups_x, @intCast(nei0), groups_z };
-    if (takeMulMatIdTraceSlot()) {
+    if (takeMulMatIdTraceSlot(ctx)) {
         std.debug.print(
             "mul_mat_vec_id-trace: pipeline={s} src0={s} src1={s} effective_src1={s} dst={s} M={} K={} tokens={} ids_width={} src1_batches=({},{}) qy={} x_non_contig={} fusion_flags=0x{x} stride_batch_y={} groups_x={} groups_z={}\n",
             .{

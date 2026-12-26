@@ -98,10 +98,9 @@ pub const VkDevice = struct {
     disable_graph_optimize: bool = false, // GGML_VK_DISABLE_GRAPH_OPTIMIZE
 
     // -- Matvec correctness guard --
-    // If set, force non-subgroup mul_mat_vec shaders for this device. This is a
-    // best-effort fallback for cases where subgroup-based quant matvec kernels
-    // produce incorrect results (e.g. nonsense logits / "2+2" -> "100000...").
+    // If set, force non-subgroup mul_mat_vec shaders for this device (or only Q6_K).
     force_matvec_base: bool = false,
+    force_matvec_q6k_base: bool = false,
     matvec_q6k_self_tested: bool = false,
 
     // If set, disable the permuted-0213 fastpath (mul_mat_vec_p021*). This is a
