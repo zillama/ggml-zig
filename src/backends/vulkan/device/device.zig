@@ -191,6 +191,9 @@ pub const VkDevice = struct {
 
     // -- Descriptor set layout (shared by all pipelines) --
     dsl: vk.DescriptorSetLayout = .null_handle,
+    push_dsl: vk.DescriptorSetLayout = .null_handle,
+    push_descriptor: bool = false,
+    max_push_descriptors: u32 = 0,
 
     // -- Synchronization --
     fence: vk.Fence = .null_handle,
@@ -360,6 +363,10 @@ pub const VkDevice = struct {
             if (self.descriptor_pool_initialized) {
                 self.descriptor_pool.deinit();
                 self.descriptor_pool_initialized = false;
+            }
+            if (self.push_dsl != .null_handle) {
+                vkd.destroyDescriptorSetLayout(self.device, self.push_dsl, null);
+                self.push_dsl = .null_handle;
             }
 
             // Command pools

@@ -299,6 +299,7 @@ pub fn packUnaryMisalign(a_elems: u32, d_elems: u32) OpError!u32 {
 
 /// Generic dispatch function for f32 operations
 pub fn allocDescriptorSet(dev: *device_mod.VkDevice, pip_name: []const u8) OpError!vk.DescriptorSet {
+    if (dev.push_descriptor and dev.push_dsl != .null_handle) return .null_handle;
     return dev.descriptor_pool.getNext() catch |err| {
         std.log.err("vk descriptor_pool.getNext failed for pipeline '{s}': {s}", .{ pip_name, @errorName(err) });
         return switch (err) {

@@ -289,7 +289,7 @@ pub fn dispatchArgsort(
     });
 
     if (!use_small) {
-        context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("argsort.pass_sync", err);
+        context_mod.sync_compute_buffers(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("argsort.pass_sync", err);
 
         var outer = dev.max_workgroup_size_log2;
         while (outer < ncols_padded_log2) : (outer += 1) {
@@ -314,7 +314,7 @@ pub fn dispatchArgsort(
                     @min(nrows, max_groups_y),
                     1,
                 });
-                context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("argsort.inner_sync", err);
+                context_mod.sync_compute_buffers(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("argsort.inner_sync", err);
             }
         }
 
@@ -762,7 +762,7 @@ pub fn dispatchTopK(
         num_elements = num_dst_elements;
         dbl_buf_index ^= 1;
         if (num_elements > k) {
-            context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("top_k.pass_sync", err);
+            context_mod.sync_compute_buffers(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("top_k.pass_sync", err);
         }
         done_one_iter = true;
     }

@@ -162,6 +162,7 @@ fn recordMatmulDispatch(
     cmd: vk.CommandBuffer,
     pip: *const pipeline.VkPipeline,
     set: vk.DescriptorSet,
+    infos: *const [3]vk.DescriptorBufferInfo,
     pc: *const push_constants.MatMatPushConstants,
     elements: [3]u32,
 ) void {
@@ -171,8 +172,24 @@ fn recordMatmulDispatch(
 
     vkd.cmdBindPipeline(cmd, .compute, pip.pipeline);
 
-    const sets = [_]vk.DescriptorSet{set};
-    vkd.cmdBindDescriptorSets(cmd, .compute, pip.layout, 0, &sets, null);
+    if (pip.push_descriptor) {
+        var dummy_image_info: vk.DescriptorImageInfo = std.mem.zeroes(vk.DescriptorImageInfo);
+        var dummy_texel_view: vk.BufferView = .null_handle;
+        const write = vk.WriteDescriptorSet{
+            .dst_set = .null_handle,
+            .dst_binding = 0,
+            .dst_array_element = 0,
+            .descriptor_count = 3,
+            .descriptor_type = .storage_buffer,
+            .p_image_info = @ptrCast(&dummy_image_info),
+            .p_buffer_info = infos,
+            .p_texel_buffer_view = @ptrCast(&dummy_texel_view),
+        };
+        vkd.cmdPushDescriptorSetKHR(cmd, .compute, pip.layout, 0, &.{write});
+    } else {
+        const sets = [_]vk.DescriptorSet{set};
+        vkd.cmdBindDescriptorSets(cmd, .compute, pip.layout, 0, &sets, null);
+    }
 
     vkd.cmdPushConstants(cmd, pip.layout, .{ .compute = true }, 0, @sizeOf(push_constants.MatMatPushConstants), @ptrCast(pc));
 
@@ -314,14 +331,21 @@ pub fn benchDeviceMatmul(dev: *device_mod.VkDevice, allocator: std.mem.Allocator
         null,
     );
 
-    updateDescriptorSet3(dev, vkd, set, a_dev, b_dev, d_dev);
+    const desc_infos = [3]vk.DescriptorBufferInfo{
+        .{ .buffer = a_dev.buffer, .offset = 0, .range = a_dev.size },
+        .{ .buffer = b_dev.buffer, .offset = 0, .range = b_dev.size },
+        .{ .buffer = d_dev.buffer, .offset = 0, .range = d_dev.size },
+    };
+    if (!pip.push_descriptor) {
+        updateDescriptorSet3(dev, vkd, set, a_dev, b_dev, d_dev);
+    }
 
     tq.cmdResetAll(vkd, cmd);
     tq.cmdWrite(vkd, cmd, .{ .compute_shader = true }, 0);
 
     var i: u32 = 0;
     while (i < iters) : (i += 1) {
-        recordMatmulDispatch(vkd, cmd, pip, set, &pc, elements);
+        recordMatmulDispatch(vkd, cmd, pip, set, &desc_infos, &pc, elements);
     }
 
     tq.cmdWrite(vkd, cmd, .{ .compute_shader = true }, 1);

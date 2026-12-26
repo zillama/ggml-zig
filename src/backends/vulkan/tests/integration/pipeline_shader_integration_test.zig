@@ -163,6 +163,7 @@ test "create_pipeline_from_shader reuses the device shared descriptor layout" {
     };
 
     const shared_dsl = dev.dsl;
+    const expected_pipeline_dsl = if (dev.push_descriptor) dev.push_dsl else dev.dsl;
 
     try pipeline.create_pipeline_from_shader(
         dev,
@@ -186,7 +187,7 @@ test "create_pipeline_from_shader reuses the device shared descriptor layout" {
     try std.testing.expect(p.shader_module != .null_handle);
     try std.testing.expect(p.layout != .null_handle);
     try std.testing.expect(p.pipeline != .null_handle);
-    try std.testing.expectEqual(shared_dsl, p.dsl);
+    try std.testing.expectEqual(expected_pipeline_dsl, p.dsl);
     try std.testing.expect(!p.owns_dsl);
 
     pipeline.destroy_pipeline(dev, &p);
@@ -196,7 +197,7 @@ test "create_pipeline_from_shader reuses the device shared descriptor layout" {
     try std.testing.expect(p.pipeline == .null_handle);
     try std.testing.expect(p.layout == .null_handle);
     try std.testing.expect(p.shader_module == .null_handle);
-    try std.testing.expectEqual(shared_dsl, p.dsl);
+    try std.testing.expectEqual(expected_pipeline_dsl, p.dsl);
     try std.testing.expect(!p.compiled.load(.acquire));
     try std.testing.expect(!p.initialized);
 }
@@ -263,7 +264,8 @@ test "create_pipeline_cached reuses the compiled pipeline for identical keys" {
     try std.testing.expectEqual(first.pipeline, cached.pipeline);
     try std.testing.expectEqual(first.layout, cached.layout);
     try std.testing.expectEqual(first.shader_module, cached.shader_module);
-    try std.testing.expectEqual(dev.dsl, cached.dsl);
+    const expected_pipeline_dsl = if (dev.push_descriptor) dev.push_dsl else dev.dsl;
+    try std.testing.expectEqual(expected_pipeline_dsl, cached.dsl);
 
     var second = pipeline.VkPipeline{
         .name = "placeholder",

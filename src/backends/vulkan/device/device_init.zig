@@ -206,6 +206,14 @@ fn queryDeviceCaps(
     pci_props.p_next = props2.p_next;
     props2.p_next = &pci_props;
 
+    // Optional: push descriptor properties (VK_KHR_push_descriptor)
+    var push_desc_props: vk.PhysicalDevicePushDescriptorPropertiesKHR = std.mem.zeroes(vk.PhysicalDevicePushDescriptorPropertiesKHR);
+    push_desc_props.s_type = .physical_device_push_descriptor_properties_khr;
+    if (device.push_descriptor) {
+        push_desc_props.p_next = props2.p_next;
+        props2.p_next = &push_desc_props;
+    }
+
     // Optional: memory budget properties (VK_EXT_memory_budget)
     var membudget_props: vk.PhysicalDeviceMemoryBudgetPropertiesEXT = std.mem.zeroes(vk.PhysicalDeviceMemoryBudgetPropertiesEXT);
     membudget_props.s_type = .physical_device_memory_budget_properties_ext;
@@ -242,6 +250,10 @@ fn queryDeviceCaps(
         device.integer_dot_product_4x8_signed_accelerated = vkBoolToBool(idp_props.integer_dot_product_4x8_bit_packed_signed_accelerated);
         device.integer_dot_product_4x8_unsigned_accelerated = vkBoolToBool(idp_props.integer_dot_product_4x8_bit_packed_unsigned_accelerated);
         device.integer_dot_product_4x8_mixed_accelerated = vkBoolToBool(idp_props.integer_dot_product_4x8_bit_packed_mixed_signedness_accelerated);
+    }
+
+    if (device.push_descriptor) {
+        device.max_push_descriptors = push_desc_props.max_push_descriptors;
     }
 
     // CRITICAL FIX (Bug #13): Set float_controls_rte_fp16 from Vulkan 1.2 properties
@@ -1458,6 +1470,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
 
     // Memory budget extension support
     device.memory_budget_supported = hasExtension(extensions, "VK_EXT_memory_budget");
+    device.push_descriptor = hasExtension(extensions, "VK_KHR_push_descriptor");
 
     // FP16 support (need both storage and compute)
     const force_disable_f16 = init_cfg.disable_f16;
@@ -1487,6 +1500,9 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
 
     // Populate accurate properties/features and compute derived caps.
     try queryDeviceCaps(device, vki, physical_device);
+    if (device.push_descriptor and device.max_push_descriptors < descriptor.MAX_PARAMETER_COUNT) {
+        device.push_descriptor = false;
+    }
     device.architecture = refineAmdArchitectureByCaps(
         device.architecture,
         device.vendor_id,
@@ -1756,6 +1772,15 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
         enabled_ext_count += 1;
     }
 
+    if (device.push_descriptor) {
+        if (enabled_ext_count < enabled_extensions.len) {
+            enabled_extensions[enabled_ext_count] = "VK_KHR_push_descriptor";
+            enabled_ext_count += 1;
+        } else {
+            device.push_descriptor = false;
+        }
+    }
+
     // Build enabled feature chain using Features2.
     // This avoids relying on implicit/default feature enablement.
     // NOTE: enabled feature chain is self-referential via pNext pointers, so it
@@ -1793,6 +1818,10 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     // Load device-level functions
     device.vkd = vk_mod.loadDeviceDispatch(device.device, vki);
     const vkd = device.vkd.?;
+    if (device.push_descriptor and vkd.dispatch.vkCmdPushDescriptorSetKHR == null) {
+        std.log.warn("vk device {s}: vkCmdPushDescriptorSetKHR missing; disabling VK_KHR_push_descriptor", .{device.getName()});
+        device.push_descriptor = false;
+    }
 
     // Get queues
     const compute_queue = vkd.getDeviceQueue(device.device, compute_queue_family, 0);
@@ -1912,6 +1941,19 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
             return DeviceError.DescriptorInitFailed;
         };
         device.descriptor_pool_initialized = true;
+
+        if (device.push_descriptor and device.push_dsl == .null_handle) {
+            const push_dsl_info = vk.DescriptorSetLayoutCreateInfo{
+                .flags = .{ .push_descriptor = true },
+                .binding_count = descriptor.MAX_PARAMETER_COUNT,
+                .p_bindings = &layout_bindings,
+            };
+            device.push_dsl = vkd.createDescriptorSetLayout(device.device, &push_dsl_info, null) catch |err| blk: {
+                std.log.warn("vk device {s}: push_descriptor DSL creation failed ({s}); using descriptor pool", .{ device.getName(), @errorName(err) });
+                device.push_descriptor = false;
+                break :blk .null_handle;
+            };
+        }
     }
 
     // Set up mul_mat tile sizes based on vendor
@@ -1990,7 +2032,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     };
 
     std.log.info(
-        "ggml_vulkan: Initialized device {}: {s} ({s}, driver={s}, arch={s}, uma={}, rebar={}, bar_mb={}, fp16={}, bf16={}, sg={} ({}..{}), coopmat={}, coopmat2={}, coopmat2_bf16={}, int_dot={}, single_queue={}, mem_budget={})",
+        "ggml_vulkan: Initialized device {}: {s} ({s}, driver={s}, arch={s}, uma={}, rebar={}, bar_mb={}, fp16={}, bf16={}, sg={} ({}..{}), coopmat={}, coopmat2={}, coopmat2_bf16={}, int_dot={}, push_desc={}, single_queue={}, mem_budget={})",
         .{
             idx,
             device.getName(),
@@ -2009,6 +2051,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
             device.coopmat2,
             device.coopmat2_bf16_support,
             device.integer_dot_product,
+            device.push_descriptor,
             device.single_queue,
             device.memory_budget_supported,
         },

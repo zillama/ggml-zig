@@ -144,6 +144,7 @@ pub const VkPipeline = struct {
     pipeline: vk.Pipeline = .null_handle,
     dsl: vk.DescriptorSetLayout = .null_handle, // Descriptor set layout
     owns_dsl: bool = true,
+    push_descriptor: bool = false,
     push_constant_size: u32,
     parameter_count: u32,
     wg_denoms: [3]u32, // Work group denominator for [x, y, z] dimensions
@@ -301,9 +302,10 @@ pub fn create_pipeline(
     };
     errdefer vkd.destroyShaderModule(dev.device, shader_module, null);
 
-    // 2. Use the device shared descriptor set layout.
+    // 2. Use the device shared descriptor set layout (preferring push-descriptor layout when available).
     // Vendor uses a single fixed layout (MAX_PARAMETER_COUNT storage buffers) across all pipelines.
-    const dsl = dev.dsl;
+    const use_push_desc = dev.push_descriptor and dev.push_dsl != .null_handle;
+    const dsl = if (use_push_desc) dev.push_dsl else dev.dsl;
     if (dsl == .null_handle) {
         return error.DescriptorSetLayoutCreationFailed;
     }
@@ -422,6 +424,7 @@ pub fn create_pipeline(
     p.shader_module = shader_module;
     p.dsl = dsl;
     p.owns_dsl = false;
+    p.push_descriptor = use_push_desc;
     p.layout = pipeline_layout;
     p.pipeline = pipelines[0];
     p.parameter_count = parameter_count;
@@ -524,9 +527,12 @@ pub fn dispatch_pipeline(
         return error.DescriptorCountMismatch;
     }
 
-    if (descriptor_set == .null_handle) {
+    if (!p.push_descriptor and descriptor_set == .null_handle) {
         std.log.err("Vulkan dispatch for pipeline '{s}' received a null descriptor set", .{p.name});
         return error.InvalidDescriptorSet;
+    }
+    if (p.push_descriptor and vkd.dispatch.vkCmdPushDescriptorSetKHR == null) {
+        return error.PipelineNotReady;
     }
     for (descriptor_buffer_infos, 0..) |info, i| {
         if (info.buffer == .null_handle or info.range == 0) {
@@ -562,23 +568,23 @@ pub fn dispatch_pipeline(
         return err;
     };
 
-    // Update descriptor set with contiguous storage buffer bindings in a single write.
+    // Prepare contiguous storage buffer bindings as a single descriptor write.
     // The Vulkan struct fields for non-buffer descriptor info pointers are not optional in
     // our bindings, but they are ignored for `.storage_buffer`. Provide stable dummy
     // pointers to avoid passing `undefined` pointers into the driver.
-    if (descriptor_buffer_infos.len > 0) {
-        var dummy_image_info: vk.DescriptorImageInfo = std.mem.zeroes(vk.DescriptorImageInfo);
-        var dummy_texel_view: vk.BufferView = .null_handle;
-        const write = vk.WriteDescriptorSet{
-            .dst_set = descriptor_set,
-            .dst_binding = 0,
-            .dst_array_element = 0,
-            .descriptor_count = @intCast(descriptor_buffer_infos.len),
-            .descriptor_type = .storage_buffer,
-            .p_image_info = @ptrCast(&dummy_image_info), // Not used for storage buffers
-            .p_buffer_info = descriptor_buffer_infos.ptr,
-            .p_texel_buffer_view = @ptrCast(&dummy_texel_view), // Not used for storage buffers
-        };
+    var dummy_image_info: vk.DescriptorImageInfo = std.mem.zeroes(vk.DescriptorImageInfo);
+    var dummy_texel_view: vk.BufferView = .null_handle;
+    const write = if (descriptor_buffer_infos.len > 0) vk.WriteDescriptorSet{
+        .dst_set = if (p.push_descriptor) .null_handle else descriptor_set,
+        .dst_binding = 0,
+        .dst_array_element = 0,
+        .descriptor_count = @intCast(descriptor_buffer_infos.len),
+        .descriptor_type = .storage_buffer,
+        .p_image_info = @ptrCast(&dummy_image_info), // Not used for storage buffers
+        .p_buffer_info = descriptor_buffer_infos.ptr,
+        .p_texel_buffer_view = @ptrCast(&dummy_texel_view), // Not used for storage buffers
+    } else undefined;
+    if (!p.push_descriptor and descriptor_buffer_infos.len > 0) {
         vkd.updateDescriptorSets(device, &.{write}, null);
     }
 
@@ -614,16 +620,22 @@ pub fn dispatch_pipeline(
     // 2. Bind compute pipeline
     vkd.cmdBindPipeline(cmd_buf, .compute, p.pipeline);
 
-    // 3. Bind descriptor set
-    const desc_sets = [_]vk.DescriptorSet{descriptor_set};
-    vkd.cmdBindDescriptorSets(
-        cmd_buf,
-        .compute,
-        p.layout,
-        0, // first set
-        &desc_sets,
-        null, // no dynamic offsets
-    );
+    // 3. Push or bind descriptor set
+    if (p.push_descriptor) {
+        if (descriptor_buffer_infos.len > 0) {
+            vkd.cmdPushDescriptorSetKHR(cmd_buf, .compute, p.layout, 0, &.{write});
+        }
+    } else {
+        const desc_sets = [_]vk.DescriptorSet{descriptor_set};
+        vkd.cmdBindDescriptorSets(
+            cmd_buf,
+            .compute,
+            p.layout,
+            0, // first set
+            &desc_sets,
+            null, // no dynamic offsets
+        );
+    }
 
     // 4. Record dispatch
     vkd.cmdDispatch(cmd_buf, @intCast(wg0), @intCast(wg1), @intCast(wg2));
