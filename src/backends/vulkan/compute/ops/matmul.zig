@@ -2727,7 +2727,7 @@ fn dispatchMulMatNoMSplit(
             const scratch_size: u64 = @intCast(scratch_s1.nbytes());
             const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
             if (ctx.prealloc_y_need_sync) {
-                context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+                context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
                 ctx.prealloc_y_need_sync = false;
             }
             ctx.clearPreallocYCache();
@@ -2735,7 +2735,7 @@ fn dispatchMulMatNoMSplit(
             effective_s1 = &scratch_s1;
             effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
             effective_src1_type = .bf16;
-            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+            context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
             if (ctx.hot_env.trace_matmul_stage) {
                 std.debug.print(
                     "matmul-stage: staged_bf16_rhs A({s}, contig={}) -> {s}, B({s}, contig={}) -> {s}, dims A=({},{},{},{}), B=({},{},{},{})\n",
@@ -2774,7 +2774,7 @@ fn dispatchMulMatNoMSplit(
             const scratch_buf = try ensureMulMatXScratchBuffer(ctx, scratch_size);
 
             if (ctx.prealloc_x_need_sync) {
-                context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+                context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
                 ctx.prealloc_x_need_sync = false;
             }
 
@@ -2791,7 +2791,7 @@ fn dispatchMulMatNoMSplit(
             const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
 
             if (ctx.prealloc_y_need_sync) {
-                context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+                context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
                 ctx.prealloc_y_need_sync = false;
             }
 
@@ -2804,7 +2804,7 @@ fn dispatchMulMatNoMSplit(
         }
 
         if (staged_any) {
-            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+            context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
 
             if (ctx.hot_env.trace_matmul_stage) {
                 std.debug.print(
@@ -2943,7 +2943,7 @@ fn dispatchMulMatNoMSplit(
         const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
         const vkd = dev.vkd orelse return OpError.NoDevice;
         if (ctx.prealloc_split_k_need_sync) {
-            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.split_k_pre_sync", err);
+            context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.split_k_pre_sync", err);
         }
 
         var pc_split = pc;
@@ -2961,7 +2961,7 @@ fn dispatchMulMatNoMSplit(
         const split_m_elems: u32 = @intCast(utils.ceil_div(m_u32, p.wg_denoms[0]) * p.wg_denoms[0] * split_plan.split_k);
         try dispatchPipeline(ctx, p, &split_descs, std.mem.asBytes(&pc_split), .{ split_m_elems, n_u32, batch_u32 });
 
-        context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.split_k_reduce_sync", err);
+        context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.split_k_reduce_sync", err);
         const reduce_pc = push_constants.MatMulSplitKReducePushConstants{
             .ne = @intCast(total_dst_elems),
             .k_num = split_plan.split_k,
@@ -3184,11 +3184,11 @@ pub fn dispatchMulMatId(
         const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
         if (!reuse_q8_1) {
             if (ctx.prealloc_y_need_sync) {
-                context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+                context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
                 ctx.prealloc_y_need_sync = false;
             }
             try dispatchQuantizeQ8_1ToScratchBuffer(ctx, s1, scratch_buf, scratch_size);
-            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+            context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
             recordPreallocYQ8_1(ctx, s1, s1_src_info, s1_src_size, scratch_size, q8_pip);
         }
         effective_s1 = &scratch_s1;
@@ -3210,12 +3210,12 @@ pub fn dispatchMulMatId(
         const scratch_size: u64 = @intCast(scratch_s1.nbytes());
         const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
         if (ctx.prealloc_y_need_sync) {
-            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+            context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
             ctx.prealloc_y_need_sync = false;
         }
         ctx.clearPreallocYCache();
         try dispatchCopyToScratchBuffer(ctx, s1, &scratch_s1, scratch_buf, scratch_size);
-        context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+        context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
         effective_s1 = &scratch_s1;
         effective_src1_type = .bf16;
         effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
@@ -3236,12 +3236,12 @@ pub fn dispatchMulMatId(
         const scratch_size: u64 = @intCast(scratch_s1.nbytes());
         const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
         if (ctx.prealloc_y_need_sync) {
-            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+            context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
             ctx.prealloc_y_need_sync = false;
         }
         ctx.clearPreallocYCache();
         try dispatchCopyToScratchBuffer(ctx, s1, &scratch_s1, scratch_buf, scratch_size);
-        context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+        context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
         effective_s1 = &scratch_s1;
         effective_src1_type = .f16;
         effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
@@ -3478,12 +3478,12 @@ fn dispatchMulMatVecId(
         const scratch_buf = try ensureMulMatXScratchBuffer(ctx, scratch_size);
 
         if (ctx.prealloc_x_need_sync) {
-            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+            context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
             ctx.prealloc_x_need_sync = false;
         }
 
         try dispatchCopyToScratchBuffer(ctx, s0, &scratch_s0, scratch_buf, scratch_size);
-        context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+        context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
         effective_s0 = &scratch_s0;
         effective_src0_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
     }
@@ -3501,12 +3501,12 @@ fn dispatchMulMatVecId(
 
         if (!reuse_q8_1) {
             if (ctx.prealloc_y_need_sync) {
-                context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+                context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
                 ctx.prealloc_y_need_sync = false;
             }
 
             try dispatchQuantizeQ8_1ToScratchBuffer(ctx, s1, scratch_buf, scratch_size);
-            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+            context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
             recordPreallocYQ8_1(ctx, s1, s1_src_info, s1_src_size, scratch_size, q8_pip);
         }
         effective_s1 = &scratch_s1;
@@ -3619,7 +3619,7 @@ fn dispatchQuantizeQ8_1(
     };
 
     try dispatchPipeline(ctx, p, &descriptor_infos, std.mem.asBytes(&pc), .{ pc.ne, 1, 1 });
-    context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("quantize_q8_1.sync_buffers", err);
+    context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("quantize_q8_1.sync_compute_buffers", err);
 }
 
 // ============================================================================

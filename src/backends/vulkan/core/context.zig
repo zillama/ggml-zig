@@ -1103,12 +1103,16 @@ pub fn sync_buffers(
     const cmd_buf = submission.buffer;
     if (cmd_buf == .null_handle) return error.NoActiveCommandBuffer;
 
-    // Determine access and stage flags based on queue type
-    const access_flags: vk.AccessFlags = if (is_transfer_queue)
-        // Transfer-only queue: only transfer read/write access
+    // Only writes need to be made available in srcAccessMask (reads do not dirty caches;
+    // WaR ordering is satisfied by the execution dependency between stages).
+    const src_access_flags: vk.AccessFlags = if (is_transfer_queue)
+        .{ .transfer_write = true }
+    else
+        .{ .shader_write = true, .transfer_write = true };
+
+    const dst_access_flags: vk.AccessFlags = if (is_transfer_queue)
         .{ .transfer_read = true, .transfer_write = true }
     else
-        // Compute queue: shader + transfer read/write access
         .{
             .shader_read = true,
             .shader_write = true,
@@ -1121,21 +1125,44 @@ pub fn sync_buffers(
     else
         .{ .compute_shader = true, .transfer = true };
 
-    // Memory barrier for global synchronization
     const memory_barrier = vk.MemoryBarrier{
-        .src_access_mask = access_flags,
-        .dst_access_mask = access_flags,
+        .src_access_mask = src_access_flags,
+        .dst_access_mask = dst_access_flags,
     };
 
-    // Insert pipeline barrier
     vkd.cmdPipelineBarrier(
         cmd_buf,
-        stage_flags, // srcStageMask
-        stage_flags, // dstStageMask
-        .{}, // dependencyFlags (none)
-        &.{memory_barrier}, // pMemoryBarriers
-        null, // pBufferMemoryBarriers
-        null, // pImageMemoryBarriers
+        stage_flags,
+        stage_flags,
+        .{},
+        &.{memory_barrier},
+        null,
+        null,
+    );
+}
+
+/// Insert a compute-to-compute memory barrier between back-to-back compute dispatches.
+pub fn sync_compute_buffers(
+    subctx: *VkContext,
+    vkd: vk.DeviceWrapper,
+) !void {
+    const submission = subctx.s orelse return error.NoActiveSubmission;
+    const cmd_buf = submission.buffer;
+    if (cmd_buf == .null_handle) return error.NoActiveCommandBuffer;
+
+    const memory_barrier = vk.MemoryBarrier{
+        .src_access_mask = .{ .shader_write = true },
+        .dst_access_mask = .{ .shader_read = true, .shader_write = true },
+    };
+
+    vkd.cmdPipelineBarrier(
+        cmd_buf,
+        .{ .compute_shader = true },
+        .{ .compute_shader = true },
+        .{},
+        &.{memory_barrier},
+        null,
+        null,
     );
 }
 

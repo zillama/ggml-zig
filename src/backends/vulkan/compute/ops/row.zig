@@ -73,22 +73,26 @@ fn calcSetRowsDispatchElements(ne: u64) [3]u32 {
     // starts advancing `y` after 512 elements, which skips later rows for wide
     // multi-index writes (the second row begins at flat offset 1024 in the KV case).
     //
-    // The SET_ROWS pipelines currently use `wg_denoms[0] = 256`, so encode the
-    // desired X workgroup count as `groups * 256` to make
-    // `dispatch_pipeline()` produce the right `vkCmdDispatch(x, y, z)` counts.
+    // The SET_ROWS pipelines use `wg_denoms[0] = 512`, matching `copy_to_quant.comp`.
     const groups = std.math.divCeil(u64, ne, 512) catch 1;
 
     if (groups > 262144) {
         const z = std.math.divCeil(u64, groups, 262144) catch 1;
-        return .{ 512 * 256, 512, @intCast(z) };
+        return .{ 512 * 512, 512, @intCast(z) };
     }
 
     if (groups > 512) {
         const y = std.math.divCeil(u64, groups, 512) catch 1;
-        return .{ 512 * 256, @intCast(y), 1 };
+        return .{ 512 * 512, @intCast(y), 1 };
     }
 
-    return .{ @intCast(groups * 256), 1, 1 };
+    return .{ @intCast(groups * 512), 1, 1 };
+}
+
+test "calcSetRowsDispatchElements aligns directly to wg_denoms=512" {
+    try std.testing.expectEqual([3]u32{ 1024, 1, 1 }, calcSetRowsDispatchElements(1024));
+    try std.testing.expectEqual([3]u32{ 512 * 512, 2, 1 }, calcSetRowsDispatchElements(513 * 512));
+    try std.testing.expectEqual([3]u32{ 512 * 512, 512, 2 }, calcSetRowsDispatchElements(262145 * 512));
 }
 
 /// Dispatch get_rows operation

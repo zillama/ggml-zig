@@ -1548,7 +1548,7 @@ pub const PipelineRegistry = struct {
         if (n_cols == 0 or n_cols > ops.MUL_MAT_VEC_MAX_COLS) return null;
         if (src1_type == .q8_1 and !supportsQ8_1MatVecSrcType(src0_type)) return null;
 
-        const tuning = mulMatVecTuning(dev, src0_type, src1_type, m, k) orelse return null;
+        const tuning = mulMatVecTuning(dev, src0_type, src1_type, m, k, false) orelse return null;
 
         var name_buf: [128]u8 = undefined;
         const base_name = (try mulMatVecPipelineName(name_buf[0..], src0_type, src1_type, dst_type)) orelse return null;
@@ -1656,7 +1656,7 @@ pub const PipelineRegistry = struct {
         if ((src1_type != .f32 and src1_type != .q8_1) or dst_type != .f32) return null;
         if (src1_type == .q8_1 and !supportsQ8_1MatVecSrcType(src0_type)) return null;
 
-        const tuning = mulMatVecTuning(dev, src0_type, src1_type, m, k) orelse return null;
+        const tuning = mulMatVecTuning(dev, src0_type, src1_type, m, k, true) orelse return null;
 
         var name_buf: [128]u8 = undefined;
         const base_name = (try mulMatVecIdPipelineName(name_buf[0..], src0_type, src1_type, dst_type)) orelse return null;
@@ -1949,6 +1949,7 @@ pub const PipelineRegistry = struct {
         src1_type: ops.GgmlType,
         m: u32,
         k: u32,
+        is_mul_mat_id: bool,
     ) ?MulMatVecTuning {
         var rm_stdq: u32 = 1;
         var rm_kq: u32 = 2;
@@ -1989,8 +1990,13 @@ pub const PipelineRegistry = struct {
         // This mirrors vendor's DMMV_WG_SIZE_SUBGROUP choice.
         const subgroup_size_16_available: bool = (subgroup_size >= 16) or (dev.subgroup_size_control and dev.subgroup_min_size <= 16 and dev.subgroup_max_size >= 16);
 
+        const use_rm_id_4: bool = is_mul_mat_id and src1_type == .q8_1 and switch (dev.architecture) {
+            .AMD_RDNA3 => dev.vendor_id == constants.VK_VENDOR_ID_AMD,
+            .NVIDIA_TURING, .NVIDIA_AMPERE, .NVIDIA_ADA_LOVELACE => dev.vendor_id == constants.VK_VENDOR_ID_NVIDIA,
+            else => false,
+        };
         const rows_per_shader: u32 = if (src1_type == .q8_1)
-            switch (src0_type) {
+            if (use_rm_id_4) 4 else switch (src0_type) {
                 .q4_0, .q4_1, .q5_0, .q5_1, .q8_0 => 1 * rm_stdq_int,
                 .mxfp4 => 2 * rm_stdq_int,
                 .q2_k => 2 * rm_kq_int,
@@ -2250,7 +2256,7 @@ pub const PipelineRegistry = struct {
                 .shader_name = shader_name,
                 .push_constant_size = @sizeOf(push_constants.OpBinaryPushConstants),
                 .parameter_count = 3,
-                .wg_denoms = .{ 256, 1, 1 },
+                .wg_denoms = .{ 512, 1, 1 },
                 .alignment = 1,
             },
             spec,
@@ -3656,17 +3662,30 @@ test "mulMatVecTuning uses vendor q8_1 row multipliers" {
     dev.subgroup_max_size = 32;
     dev.max_workgroup_size_log2 = 8;
 
-    const q4_f16 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f16, 4096, 4096) orelse return error.TestUnexpectedResult;
+    const q4_f16 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f16, 4096, 4096, false) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 2), q4_f16.rows_per_shader);
 
-    const q4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096) orelse return error.TestUnexpectedResult;
+    const q4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, false) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 1), q4_q8_1.rows_per_shader);
 
-    const q2k_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q2_k, .q8_1, 4096, 4096) orelse return error.TestUnexpectedResult;
+    const q2k_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q2_k, .q8_1, 4096, 4096, false) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 2), q2k_q8_1.rows_per_shader);
 
-    const q4k_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .q8_1, 4096, 4096) orelse return error.TestUnexpectedResult;
+    const q4k_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .q8_1, 4096, 4096, false) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 1), q4k_q8_1.rows_per_shader);
+
+    const q4_id_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, true) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 4), q4_id_q8_1.rows_per_shader);
+
+    const q4_id_f16 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f16, 4096, 4096, true) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 2), q4_id_f16.rows_per_shader);
+
+    dev.vendor_id = constants.VK_VENDOR_ID_AMD;
+    dev.architecture = .AMD_RDNA3;
+    const rdna3_id_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .q8_1, 4096, 4096, true) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 4), rdna3_id_q8_1.rows_per_shader);
+    const rdna3_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .q8_1, 4096, 4096, false) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), rdna3_q8_1.rows_per_shader);
 }
 
 test "mulMatVecTuning keeps Intel q8_1 multiplier parity" {
@@ -3681,16 +3700,19 @@ test "mulMatVecTuning keeps Intel q8_1 multiplier parity" {
     dev.subgroup_max_size = 32;
     dev.max_workgroup_size_log2 = 8;
 
-    const q4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096) orelse return error.TestUnexpectedResult;
+    const q4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, false) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 2), q4_q8_1.rows_per_shader);
     try std.testing.expectEqual(@as(u32, 16), q4_q8_1.required_subgroup_size);
 
-    const q4_f16 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f16, 4096, 4096) orelse return error.TestUnexpectedResult;
+    const q4_id_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, true) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 2), q4_id_q8_1.rows_per_shader);
+
+    const q4_f16 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f16, 4096, 4096, false) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 4), q4_f16.rows_per_shader);
 
     // Without compute stage support for required_subgroup_size, fall back instead of pinning.
     dev.subgroup_required_size_stages_compute = false;
-    const no_pin = PipelineRegistry.mulMatVecTuning(&dev, .mxfp4, .q8_1, 4096, 4096) orelse return error.TestUnexpectedResult;
+    const no_pin = PipelineRegistry.mulMatVecTuning(&dev, .mxfp4, .q8_1, 4096, 4096, false) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!no_pin.use_subgroup_shader);
     try std.testing.expectEqual(@as(u32, 0), no_pin.required_subgroup_size);
 
@@ -3701,9 +3723,11 @@ test "mulMatVecTuning keeps Intel q8_1 multiplier parity" {
     dev.subgroup_size_control = false;
     dev.subgroup_min_size = 8;
     dev.subgroup_max_size = 8;
-    const mxfp4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .mxfp4, .q8_1, 4096, 4096) orelse return error.TestUnexpectedResult;
+    const mxfp4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .mxfp4, .q8_1, 4096, 4096, false) orelse return error.TestUnexpectedResult;
     try std.testing.expect(mxfp4_q8_1.use_subgroup_shader);
     try std.testing.expectEqual(@as(u32, 8), mxfp4_q8_1.wg_size);
+    const pascal_id_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, true) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), pascal_id_q8_1.rows_per_shader);
 }
 
 test "getRowsPipelineName selects explicit f32 destination variants" {

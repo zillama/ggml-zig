@@ -574,6 +574,13 @@ fn insertComputeBarrier(ctx: *GraphComputeContext) GraphComputeError!void {
     context_mod.sync_buffers(null, barrier_subctx, false, barrier_vkd) catch |err| return logAndMapSyncError("insertComputeBarrier.sync_buffers", err);
 }
 
+fn insertComputeOnlyBarrier(ctx: *GraphComputeContext) GraphComputeError!void {
+    const barrier_dev = ctx.device orelse return GraphComputeError.NoDevice;
+    const barrier_vkd = barrier_dev.vkd orelse return GraphComputeError.NoDevice;
+    const barrier_subctx = ctx.compute_ctx orelse return GraphComputeError.NoComputeContext;
+    context_mod.sync_compute_buffers(barrier_subctx, barrier_vkd) catch |err| return logAndMapSyncError("insertComputeOnlyBarrier.sync_compute_buffers", err);
+}
+
 fn toVkOp(op: types.ggml_op) ?ops.GgmlOp {
     return switch (op) {
         .DUP => .dup,
@@ -1594,7 +1601,7 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
     // On Intel Mesa (and potentially other drivers), there's no implicit execution
     // ordering guarantee between dispatches in the same command buffer.
     // Without this barrier, MUL may read uninitialized/stale data from the RMS output.
-    try insertComputeBarrier(ctx);
+    try insertComputeOnlyBarrier(ctx);
 
     // DEBUG: Trace RMS_NORM output BEFORE MUL
     const trace_post_rms = struct {
@@ -1901,12 +1908,12 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
     try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
 
     // Barrier: RMS_NORM output -> MUL input
-    try insertComputeBarrier(ctx);
+    try insertComputeOnlyBarrier(ctx);
 
     try dispatchMul(ctx, rms_node, scale_tensor, mul_node);
 
     // Barrier: MUL output -> ROPE input
-    try insertComputeBarrier(ctx);
+    try insertComputeOnlyBarrier(ctx);
 
     try dispatchRope(ctx, mul_node, rope_node.src[1], rope_node.src[2], rope_node);
 
@@ -2042,7 +2049,7 @@ fn dispatchRopeSetRows(ctx: *GraphComputeContext, cgraph: *const ComputationGrap
     try dispatchRope(ctx, rope_node.src[0], rope_node.src[1], rope_node.src[2], rope_node);
 
     // Barrier: ROPE output -> SET_ROWS input
-    try insertComputeBarrier(ctx);
+    try insertComputeOnlyBarrier(ctx);
 
     // VIEW is effectively a no-op - just changes tensor shape/stride interpretation
     try dispatchSetRows(ctx, view_node, set_rows_node.src[1], set_rows_node);
@@ -2183,7 +2190,7 @@ fn dispatchMulMatFused(ctx: *GraphComputeContext, cgraph: *const ComputationGrap
     try dispatchMulMat(ctx, mm_node.src[0], mm_node.src[1], mm_node);
 
     // Barrier: MUL_MAT output -> ADD/MUL input
-    try insertComputeBarrier(ctx);
+    try insertComputeOnlyBarrier(ctx);
 
     if (@backingInt(fused_node.op) == @backingInt(types.ggml_op.ADD)) {
         try dispatchAdd(ctx, mm_node, bias_or_scale, fused_node);
