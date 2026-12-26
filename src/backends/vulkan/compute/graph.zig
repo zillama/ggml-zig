@@ -138,8 +138,33 @@ pub const BuildGraphPhasePerfStats = struct {
 // ============================================================================
 
 const BucketLookupCache = struct {
-    buf: ?*buffer.VkBuffer = null,
-    idx: usize = 0,
+    bufs: [4]?*buffer.VkBuffer = @splat(null),
+    idxs: [4]usize = @splat(0),
+    next: usize = 0,
+
+    fn lookup(self: *const BucketLookupCache, buckets: []const UnsyncedBufferRanges, buf: *buffer.VkBuffer) ?usize {
+        inline for (0..4) |i| {
+            if (self.bufs[i] == buf) {
+                const idx = self.idxs[i];
+                if (idx < buckets.len and buckets[idx].buf == buf) {
+                    return idx;
+                }
+            }
+        }
+        return null;
+    }
+
+    fn put(self: *BucketLookupCache, buf: *buffer.VkBuffer, idx: usize) void {
+        inline for (0..4) |i| {
+            if (self.bufs[i] == buf) {
+                self.idxs[i] = idx;
+                return;
+            }
+        }
+        self.bufs[self.next] = buf;
+        self.idxs[self.next] = idx;
+        self.next = (self.next + 1) & 3;
+    }
 };
 
 /// Context for executing a computation graph
@@ -325,13 +350,13 @@ pub const GraphComputeContext = struct {
 pub fn clearTrackedHazardState(ctx: *GraphComputeContext) void {
     ctx.unsynced_nodes_written_active = 0;
     ctx.unsynced_nodes_read_active = 0;
-    ctx.written_bucket_cache = .{};
-    ctx.read_bucket_cache = .{};
     ctx.unsynced_nodes_written_range_count = 0;
     ctx.unsynced_nodes_read_range_count = 0;
     ctx.hazard_gen +%= 1;
     if (ctx.hazard_gen == 0) {
         ctx.hazard_gen = 1;
+        ctx.written_bucket_cache = .{};
+        ctx.read_bucket_cache = .{};
         ctx.unsynced_nodes_written_bucket_map.clearRetainingCapacity();
         ctx.unsynced_nodes_read_bucket_map.clearRetainingCapacity();
     }
@@ -362,6 +387,7 @@ fn overlapsAny(r: UnsyncedRange, list: []const UnsyncedRange) bool {
     // Fast path: `list` is maintained sorted by base and merged (no overlaps/adjoining).
     // Only immediate neighbors around the insertion point can overlap.
     if (list.len == 0 or r.size == 0) return false;
+    if (list.len == 1) return rangesOverlap(r, list[0]);
     const idx = lowerBoundByBase(list, r.base);
     if (idx > 0 and rangesOverlap(r, list[idx - 1])) return true;
     if (idx < list.len and rangesOverlap(r, list[idx])) return true;
@@ -386,6 +412,16 @@ fn recordUnsyncedRange(list: *std.ArrayList(UnsyncedRange), allocator: std.mem.A
     if (r.size == 0) return;
     if (list.items.len == 0) {
         try list.append(allocator, r);
+        return;
+    }
+    if (list.items.len == 1) {
+        if (rangeTouchesOrOverlaps(r, list.items[0])) {
+            list.items[0] = mergeRanges(r, list.items[0]);
+        } else if (r.base > list.items[0].base) {
+            try list.append(allocator, r);
+        } else {
+            try list.insert(allocator, 0, r);
+        }
         return;
     }
 
@@ -450,11 +486,9 @@ fn findBucketCached(
     cache: *BucketLookupCache,
     buf: *buffer.VkBuffer,
 ) ?usize {
-    if (cache.buf == buf and cache.idx < buckets.len and buckets[cache.idx].buf == buf) {
-        return cache.idx;
-    }
+    if (cache.lookup(buckets, buf)) |idx| return idx;
     const idx = findBucket(bucket_map, buf) orelse return null;
-    cache.* = .{ .buf = buf, .idx = idx };
+    cache.put(buf, idx);
     return idx;
 }
 
@@ -499,7 +533,7 @@ fn getOrCreateBucket(
         try buckets.append(allocator, .{ .buf = buf, .gen = hazard_gen, .ranges = .empty });
     }
     try bucket_map.put(buf, idx);
-    cache.* = .{ .buf = buf, .idx = idx };
+    cache.put(buf, idx);
     active_len.* += 1;
     return idx;
 }
@@ -2531,8 +2565,8 @@ test "graph: bucket maps reuse buffer indices" {
     try std.testing.expectEqual(@as(usize, 2), ctx.unsynced_nodes_written_active);
     try std.testing.expectEqual(@as(?usize, 0), findBucket(&ctx.unsynced_nodes_written_bucket_map, &buf_a));
     try std.testing.expectEqual(@as(?usize, 1), findBucket(&ctx.unsynced_nodes_written_bucket_map, &buf_b));
-    try std.testing.expectEqual(@as(?*buffer.VkBuffer, &buf_b), ctx.written_bucket_cache.buf);
-    try std.testing.expectEqual(@as(usize, 1), ctx.written_bucket_cache.idx);
+    try std.testing.expectEqual(@as(?usize, 0), ctx.written_bucket_cache.lookup(ctx.unsynced_nodes_written.items, &buf_a));
+    try std.testing.expectEqual(@as(?usize, 1), ctx.written_bucket_cache.lookup(ctx.unsynced_nodes_written.items, &buf_b));
     try std.testing.expectEqual(@as(usize, 2), ctx.unsynced_nodes_written_bucket_map.count());
     try std.testing.expect(overlapsAnyBucketsCached(
         .{ .buf = &buf_a, .range = .{ .base = 4, .size = 4 } },
@@ -2541,10 +2575,10 @@ test "graph: bucket maps reuse buffer indices" {
         &ctx.written_bucket_cache,
         ctx.hazard_gen,
     ));
-    try std.testing.expectEqual(@as(?*buffer.VkBuffer, &buf_a), ctx.written_bucket_cache.buf);
-    try std.testing.expectEqual(@as(usize, 0), ctx.written_bucket_cache.idx);
     clearTrackedHazardState(&ctx);
-    try std.testing.expect(ctx.written_bucket_cache.buf == null);
+    // Cache stays warm across generation bumps; stale buckets are rejected by gen check.
+    try std.testing.expectEqual(@as(?usize, 0), ctx.written_bucket_cache.lookup(ctx.unsynced_nodes_written.items, &buf_a));
+    try std.testing.expectEqual(@as(?usize, 1), ctx.written_bucket_cache.lookup(ctx.unsynced_nodes_written.items, &buf_b));
     try std.testing.expect(!overlapsAnyBucketsCached(
         .{ .buf = &buf_a, .range = .{ .base = 0, .size = 16 } },
         ctx.unsynced_nodes_written.items,
@@ -2553,9 +2587,10 @@ test "graph: bucket maps reuse buffer indices" {
         ctx.hazard_gen,
     ));
 
-    // Reset must reuse existing bucket slots rather than appending unboundedly.
+    // Reset clears both maps and caches while reusing existing bucket slots.
     const pool_len = ctx.unsynced_nodes_written.items.len;
     try ctx.reset(0);
+    try std.testing.expectEqual(@as(?usize, null), ctx.written_bucket_cache.lookup(ctx.unsynced_nodes_written.items, &buf_a));
     try recordTensorRange(
         &ctx.unsynced_nodes_written,
         &ctx.unsynced_nodes_written_bucket_map,
