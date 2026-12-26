@@ -24,6 +24,7 @@ const graph = @import("compute/graph.zig");
 const context_mod = @import("core/context.zig");
 const env = @import("env.zig");
 const pipeline_registry = @import("pipeline/pipeline_registry.zig");
+const push_constants = @import("pipeline/push_constants.zig");
 const autotune_mul_mat = @import("pipeline/autotune_mul_mat.zig");
 const utils = @import("utils.zig");
 const tensor_mod = @import("../../tensor.zig");
@@ -934,16 +935,25 @@ fn canFuseRmsNormMulBase(
     if (scale.buffer == null) return false;
 
     if (!sameTensorLayoutTensor(rms, mul)) return false;
-    if (!sameTensorLayoutTensor(scale, mul)) return false;
+    // Allow broadcast scale tensors (e.g. [head_dim, 1, 1, 1] over [head_dim, n_heads, 1, 1]);
+    // rms_norm.comp indexes data_b via src1_idx() and fastmod(col, p.ne10).
+    if (scale.type_ != mul.type_) return false;
+    if (scale.strides[0] != @as(usize, @intCast(scale.type_.type_size()))) return false;
+    if (scale.dims[0] <= 0 or scale.dims[1] <= 0 or scale.dims[2] <= 0 or scale.dims[3] <= 0) return false;
+    if (!@constCast(mul).can_repeat(scale)) return false;
+    if (rms.type_ != .F32 or mul.type_ != .F32) return false;
 
     return true;
 }
 
 fn canFuseRmsNormMulRopeBase(
+    dev: *const device_mod.VkDevice,
     cgraph: *const ggml_root.ggml_cgraph,
     start_idx: usize,
     n_nodes: usize,
 ) bool {
+    if (!dev.add_rms_fusion) return false;
+    if (dev.properties.limits.max_push_constants_size < @sizeOf(push_constants.OpRmsNormMulRopePushConstants)) return false;
     if (!canFuseRmsNormMulBase(cgraph, start_idx, n_nodes)) return false;
     if (start_idx + 2 >= n_nodes) return false;
 
@@ -957,18 +967,31 @@ fn canFuseRmsNormMulRopeBase(
     const rope_pos = rope.src[1] orelse return false;
     if (rope_pos.buffer == null) return false;
 
-    if (!isContiguousTensor(rms) or !isContiguousTensor(mul) or !isContiguousTensor(rope)) {
-        return false;
-    }
-
-    if (!isSupportedRopeFusionMode(rope.op_params[2])) return false;
-    if (mul.dims[0] > 1024) return false;
-
+    // Bundled fused kernels are F32-only (`rms_norm_mul_rope_f32_f32` / `rms_norm_mul_rope_neox_f32`).
     const rms_src0 = rms.src[0] orelse return false;
     const other_src = if (mul.src[0] == rms)
         mul.src[1] orelse return false
     else
         mul.src[0] orelse return false;
+    if (rms.type_ != .F32 or mul.type_ != .F32 or rope.type_ != .F32 or rms_src0.type_ != .F32 or other_src.type_ != .F32) {
+        return false;
+    }
+
+    if (!isContiguousTensor(rms) or !isContiguousTensor(mul) or !isContiguousTensor(rope)) {
+        return false;
+    }
+
+    const rope_mode = rope.op_params[2];
+    if (!isSupportedRopeFusionMode(rope_mode)) return false;
+    if (mul.dims[0] > 1024) return false;
+
+    if (!dev.pipeline_registry_initialized) return false;
+    const fused_pip = if (rope_mode == 0)
+        dev.pipeline_registry.pipelines.pipeline_rms_norm_mul_rope_norm
+    else
+        dev.pipeline_registry.pipelines.pipeline_rms_norm_mul_rope_neox;
+    const pip = fused_pip orelse return false;
+    if (!pip.compiled.load(.acquire)) return false;
 
     if (tensorsOverlapButNotEqual(rms_src0, rope) or tensorsOverlapButNotEqual(other_src, rope)) {
         return false;
@@ -3532,11 +3555,16 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
     }.call;
 
     const detectRmsNormMul = struct {
-        fn call(cgraph_: *const ggml_mod.ggml_cgraph, start_idx: usize, n_nodes_: usize, counts: *const TensorUseCountMap) i32 {
+        fn call(dev_: *const device_mod.VkDevice, cgraph_: *const ggml_mod.ggml_cgraph, start_idx: usize, n_nodes_: usize, counts: *const TensorUseCountMap) i32 {
             if (!canFuseRmsNormMulBase(cgraph_, start_idx, n_nodes_)) return 0;
 
             const rms = cgraph_.graph.nodes[start_idx];
             if (tensorHasOtherUsers(counts, rms)) return 0;
+
+            const mul = cgraph_.graph.nodes[start_idx + 1];
+            if (!tensorHasOtherUsers(counts, mul) and canFuseRmsNormMulRopeBase(dev_, cgraph_, start_idx, n_nodes_)) {
+                return 2;
+            }
 
             return 1;
         }
@@ -3568,7 +3596,7 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
             return switch (node.op) {
                 .ADD => detectMultiAdd(cgraph_, start_idx, n_nodes_, counts),
                 .MUL_MAT_ID => detectMulMatIdAdditionalFusedOps(cgraph_, start_idx, n_nodes_, counts),
-                .RMS_NORM => detectRmsNormMul(cgraph_, start_idx, n_nodes_, counts),
+                .RMS_NORM => detectRmsNormMul(dev_, cgraph_, start_idx, n_nodes_, counts),
                 .ROPE => detectRopeSetRows(cgraph_, start_idx, n_nodes_, counts),
                 .SOFT_MAX, .ARGSORT => detectTopkMoeAdditionalFusedOps(dev_, cgraph_, start_idx, n_nodes_, counts),
                 else => 0,
@@ -4404,6 +4432,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
     const detectRmsNormMul = struct {
         fn call(
+            dev_: *const device_mod.VkDevice,
             cgraph_: *const @import("../../ggml.zig").ggml_cgraph,
             start_idx: usize,
             n_nodes_: usize,
@@ -4413,6 +4442,11 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
             const rms = cgraph_.graph.nodes[start_idx];
             if (tensorHasOtherUsers(counts, rms)) return 0;
+
+            const mul = cgraph_.graph.nodes[start_idx + 1];
+            if (!tensorHasOtherUsers(counts, mul) and canFuseRmsNormMulRopeBase(dev_, cgraph_, start_idx, n_nodes_)) {
+                return 2;
+            }
 
             return 1;
         }
@@ -4460,7 +4494,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             const base_extra: i32 = switch (node.op) {
                 .ADD => detectMultiAdd(cgraph_, start_idx, n_nodes_, counts),
                 .MUL_MAT_ID => detectMulMatIdAdditionalFusedOps(cgraph_, start_idx, n_nodes_, counts),
-                .RMS_NORM => detectRmsNormMul(cgraph_, start_idx, n_nodes_, counts),
+                .RMS_NORM => detectRmsNormMul(device, cgraph_, start_idx, n_nodes_, counts),
                 .SOFT_MAX, .ARGSORT => detectTopkMoeAdditionalFusedOps(device, cgraph_, start_idx, n_nodes_, counts),
                 else => 0,
             };
@@ -5627,4 +5661,103 @@ test "fusedWriteMaskForAdditionalOps guards out-of-range shift counts" {
     try std.testing.expectEqual(@as(u32, 1), fusedWriteMaskForAdditionalOps(0));
     try std.testing.expectEqual(@as(u32, (1 << 4) | (1 << 3)), fusedWriteMaskForAdditionalOps(4));
     try std.testing.expectEqual(@as(u32, (1 << 5) | (1 << 1)), fusedWriteMaskForAdditionalOps(5));
+}
+
+test "canFuseRmsNormMulRopeBase validates device caps, types, and pipeline readiness" {
+    const allocator = std.testing.allocator;
+    const makeTensor = struct {
+        fn call(op: ggml_types.ggml_op, type_: ggml_type, dims: [4]i64) ggml_tensor {
+            var t = std.mem.zeroes(ggml_tensor);
+            t.op = op;
+            t.type_ = type_;
+            t.dims = dims;
+            t.buffer = @ptrFromInt(0x1000);
+            const elem_size: usize = @intCast(type_.type_size());
+            t.strides[0] = elem_size;
+            t.strides[1] = t.strides[0] * @as(usize, @intCast(dims[0]));
+            t.strides[2] = t.strides[1] * @as(usize, @intCast(dims[1]));
+            t.strides[3] = t.strides[2] * @as(usize, @intCast(dims[2]));
+            return t;
+        }
+    }.call;
+
+    var x = makeTensor(.NONE, .F32, .{ 64, 4, 1, 1 });
+    var scale = makeTensor(.NONE, .F32, .{ 64, 4, 1, 1 });
+    var pos = makeTensor(.NONE, .I32, .{ 4, 1, 1, 1 });
+    var rms = makeTensor(.RMS_NORM, .F32, .{ 64, 4, 1, 1 });
+    rms.src[0] = &x;
+    var mul = makeTensor(.MUL, .F32, .{ 64, 4, 1, 1 });
+    mul.src[0] = &rms;
+    mul.src[1] = &scale;
+    var rope = makeTensor(.ROPE, .F32, .{ 64, 4, 1, 1 });
+    rope.src[0] = &mul;
+    rope.src[1] = &pos;
+    rope.op_params[2] = 0; // NORMAL
+
+    var nodes = [_]*ggml_tensor{ &rms, &mul, &rope };
+    const cgraph = ggml_root.ggml_cgraph{
+        .graph = .{
+            .size = nodes.len,
+            .n_nodes = nodes.len,
+            .n_leafs = 0,
+            .nodes = &nodes,
+            .leafs = &.{},
+            .use_counts = &.{},
+            .visited_hash_set = std.AutoHashMap(*ggml_tensor, usize).init(allocator),
+            .order = .left_to_right,
+        },
+        .grads = &.{},
+        .grad_accs = &.{},
+    };
+
+    var dev = device_mod.VkDevice.init(allocator, 0);
+    dev.pipeline_registry = pipeline_registry.PipelineRegistry.init(allocator, &dev);
+    defer {
+        dev.pipeline_registry.pipelines.pipeline_rms_norm_mul_rope_norm = null;
+        dev.pipeline_registry.deinit();
+    }
+    dev.pipeline_registry_initialized = true;
+    var fake_pip = @import("pipeline/pipeline.zig").VkPipeline{
+        .name = "rms_norm_mul_rope_f32_f32",
+        .push_constant_size = @sizeOf(push_constants.OpRmsNormMulRopePushConstants),
+        .parameter_count = 7,
+        .wg_denoms = .{ 1, 1, 1 },
+        .alignment = 1,
+    };
+    fake_pip.compiled.store(true, .release);
+    dev.pipeline_registry.pipelines.pipeline_rms_norm_mul_rope_norm = &fake_pip;
+
+    dev.add_rms_fusion = false;
+    dev.properties.limits.max_push_constants_size = 256;
+    try std.testing.expect(!canFuseRmsNormMulRopeBase(&dev, &cgraph, 0, nodes.len));
+
+    dev.add_rms_fusion = true;
+    dev.properties.limits.max_push_constants_size = 128;
+    try std.testing.expect(!canFuseRmsNormMulRopeBase(&dev, &cgraph, 0, nodes.len));
+
+    dev.properties.limits.max_push_constants_size = 256;
+    try std.testing.expect(canFuseRmsNormMulRopeBase(&dev, &cgraph, 0, nodes.len));
+
+    fake_pip.compiled.store(false, .release);
+    try std.testing.expect(!canFuseRmsNormMulRopeBase(&dev, &cgraph, 0, nodes.len));
+
+    fake_pip.compiled.store(true, .release);
+    rope.type_ = .BF16;
+    try std.testing.expect(!canFuseRmsNormMulRopeBase(&dev, &cgraph, 0, nodes.len));
+    rope.type_ = .F32;
+
+    rope.op_params[2] = 2; // NEOX, pipeline not populated
+    try std.testing.expect(!canFuseRmsNormMulRopeBase(&dev, &cgraph, 0, nodes.len));
+
+    // Broadcast 1D scale ([64, 1, 1, 1]) is accepted; incompatible/strided scale is rejected.
+    rope.op_params[2] = 0;
+    scale = makeTensor(.NONE, .F32, .{ 64, 1, 1, 1 });
+    try std.testing.expect(canFuseRmsNormMulRopeBase(&dev, &cgraph, 0, nodes.len));
+
+    scale.dims[0] = 63;
+    try std.testing.expect(!canFuseRmsNormMulRopeBase(&dev, &cgraph, 0, nodes.len));
+
+    scale = makeTensor(.NONE, .F32, .{ 64, 1, 1, 1 });
+    scale.strides[0] = 8;
+    try std.testing.expect(!canFuseRmsNormMulRopeBase(&dev, &cgraph, 0, nodes.len));
 }

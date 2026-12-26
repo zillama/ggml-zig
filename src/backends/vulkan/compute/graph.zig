@@ -1769,6 +1769,20 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
     // Graph traversal should skip it (handled by caller via num_additional_fused_ops)
 }
 
+fn dispatchRmsNormMulRopeFallback(
+    ctx: *GraphComputeContext,
+    rms_node: *GgmlTensor,
+    mul_node: *GgmlTensor,
+    scale_tensor: ?*GgmlTensor,
+    rope_node: *GgmlTensor,
+) GraphComputeError!void {
+    try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
+    try insertComputeOnlyBarrier(ctx);
+    try dispatchMul(ctx, rms_node, scale_tensor, mul_node);
+    try insertComputeOnlyBarrier(ctx);
+    try dispatchRope(ctx, mul_node, rope_node.src[1], rope_node.src[2], rope_node);
+}
+
 fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, node_idx: usize) GraphComputeError!void {
     // Most complex fusion: combines normalization, multiplication, and position embedding
 
@@ -1785,14 +1799,16 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
     const mul_node: *GgmlTensor = @ptrCast(@alignCast(mul_ptr));
     const rope_node: *GgmlTensor = @ptrCast(@alignCast(rope_ptr));
 
+    // Get scale tensor (from MUL, not the RMS output)
+    const mul_src0 = mul_node.src[0];
+    const mul_src1 = mul_node.src[1];
+    const scale_tensor = if (mul_src0 == rms_node) mul_src1 else mul_src0;
+
     // Determine ROPE mode to select appropriate fused shader
     const mode_int = rope_node.op_params[2];
     const mode = fusion.RopeType.fromInt(mode_int) orelse {
         std.log.warn("ggml_vulkan: Unknown ROPE mode {d}, falling back to unfused", .{mode_int});
-        try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
-        try dispatchMul(ctx, mul_node.src[0], mul_node.src[1], mul_node);
-        try dispatchRope(ctx, rope_node.src[0], rope_node.src[1], rope_node.src[2], rope_node);
-        return;
+        return dispatchRmsNormMulRopeFallback(ctx, rms_node, mul_node, scale_tensor, rope_node);
     };
 
     if (mode == .normal) {
@@ -1806,25 +1822,13 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
     } else {
         // Unsupported mode, fall back
         std.log.warn("ggml_vulkan: ROPE mode {any} not supported for fusion, falling back", .{mode});
-        try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
-        try dispatchMul(ctx, mul_node.src[0], mul_node.src[1], mul_node);
-        try dispatchRope(ctx, rope_node.src[0], rope_node.src[1], rope_node.src[2], rope_node);
-        return;
+        return dispatchRmsNormMulRopeFallback(ctx, rms_node, mul_node, scale_tensor, rope_node);
     }
-
-    // Get scale tensor (from MUL, not the RMS output)
-    const mul_src0 = mul_node.src[0];
-    const mul_src1 = mul_node.src[1];
-    const scale_tensor = if (mul_src0 == rms_node) mul_src1 else mul_src0;
 
     // Get mode-specific fused pipeline
     const dev = ctx.device orelse return GraphComputeError.NoDevice;
     if (!dev.add_rms_fusion) {
-        // Fallback: dispatch separately below.
-        try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
-        try dispatchMul(ctx, mul_node.src[0], mul_node.src[1], mul_node);
-        try dispatchRope(ctx, rope_node.src[0], rope_node.src[1], rope_node.src[2], rope_node);
-        return;
+        return dispatchRmsNormMulRopeFallback(ctx, rms_node, mul_node, scale_tensor, rope_node);
     }
     const registry = &dev.pipeline_registry;
     const fused_pipeline = if (mode == .normal)
@@ -1837,28 +1841,19 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
         // Collect input tensors: RMS input, scale weights, position IDs
         const rms_src = rms_node.src[0] orelse {
             std.log.warn("ggml_vulkan: RMS_NORM+MUL+ROPE fusion missing RMS input, falling back", .{});
-            try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
-            try dispatchMul(ctx, rms_node, scale_tensor, mul_node);
-            try dispatchRope(ctx, mul_node, rope_node.src[1], rope_node.src[2], rope_node);
-            return;
+            return dispatchRmsNormMulRopeFallback(ctx, rms_node, mul_node, scale_tensor, rope_node);
         };
 
         const pos_tensor = rope_node.src[1] orelse {
             std.log.warn("ggml_vulkan: RMS_NORM+MUL+ROPE fusion missing position tensor, falling back", .{});
-            try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
-            try dispatchMul(ctx, rms_node, scale_tensor, mul_node);
-            try dispatchRope(ctx, mul_node, rope_node.src[1], rope_node.src[2], rope_node);
-            return;
+            return dispatchRmsNormMulRopeFallback(ctx, rms_node, mul_node, scale_tensor, rope_node);
         };
 
         const ff_tensor = rope_node.src[2];
 
         const scale_t = scale_tensor orelse {
             std.log.warn("ggml_vulkan: RMS_NORM+MUL+ROPE fusion missing scale tensor, falling back", .{});
-            try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
-            try dispatchMul(ctx, rms_node, scale_tensor, mul_node);
-            try dispatchRope(ctx, mul_node, rope_node.src[1], rope_node.src[2], rope_node);
-            return;
+            return dispatchRmsNormMulRopeFallback(ctx, rms_node, mul_node, scale_tensor, rope_node);
         };
 
         const ff_t = if (ff_tensor) |ff_ptr| ff_ptr else pos_tensor;
@@ -1966,16 +1961,13 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
         const elements = [3]u32{ nrows, nchannels, nsamples };
 
         // Vendor RMS_NORM_MUL_ROPE bindings (ggml-vulkan.cpp):
-        // 0=rms->src[0], 1=other_src (mul non-rms input), 2=mul (intermediate), 3=pos, 4=ff, 5=dst, 6=indices (set_rows; unused here)
-        var desc_tensors = [_]*GgmlTensor{ rms_src, scale_t, mul_node, pos_tensor, ff_t, rope_node, rms_src };
+        // 0=rms->src[0], 1=other_src (mul non-rms input), 2=unused (points to src[0]), 3=pos, 4=ff, 5=dst, 6=indices (set_rows; unused here)
+        var desc_tensors = [_]*GgmlTensor{ rms_src, scale_t, rms_src, pos_tensor, ff_t, rope_node, rms_src };
 
         // Dispatch fused 3-op kernel
         op_impl.opDispatchWithDescriptorBuffers(ctx, pipeline_ptr, &desc_tensors, pc_bytes, elements) catch |err| {
             std.log.warn("ggml_vulkan: RMS+MUL+ROPE fusion dispatch failed: {}, falling back", .{err});
-            try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
-            try dispatchMul(ctx, rms_node, scale_tensor, mul_node);
-            try dispatchRope(ctx, mul_node, rope_node.src[1], rope_node.src[2], rope_node);
-            return;
+            return dispatchRmsNormMulRopeFallback(ctx, rms_node, mul_node, scale_tensor, rope_node);
         };
 
         if (ctx.trace_ops) {
@@ -1985,17 +1977,7 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
     }
 
     // Fallback: dispatch separately with barriers between operations
-    try dispatchRmsNorm(ctx, rms_node.src[0], rms_node);
-
-    // Barrier: RMS_NORM output -> MUL input
-    try insertComputeOnlyBarrier(ctx);
-
-    try dispatchMul(ctx, rms_node, scale_tensor, mul_node);
-
-    // Barrier: MUL output -> ROPE input
-    try insertComputeOnlyBarrier(ctx);
-
-    try dispatchRope(ctx, mul_node, rope_node.src[1], rope_node.src[2], rope_node);
+    return dispatchRmsNormMulRopeFallback(ctx, rms_node, mul_node, scale_tensor, rope_node);
 
     // Mark that we've consumed 3 nodes total
     // Graph traversal skips MUL and ROPE (handled by caller)
