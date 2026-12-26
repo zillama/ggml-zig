@@ -351,7 +351,9 @@ fn waitAndRecreateReusableScratch(
         if (buf.size >= size) return buf;
     }
 
-    const new_buf = buffer.createBufferDevice(dev.allocator, dev, size) catch |err| switch (err) {
+    const prev_size: u64 = if (current) |buf| buf.size else 0;
+    const alloc_size = h.growScratchSize(prev_size, size);
+    const new_buf = buffer.createBufferDevice(dev.allocator, dev, alloc_size) catch |err| switch (err) {
         error.OutOfMemory, error.AllocationFailed => return OpError.OutOfMemory,
         else => return OpError.DispatchFailed,
     };
@@ -1387,7 +1389,7 @@ fn dispatchMulMatNoMSplit(
                 // Force sync
                 context_mod.ctx_end(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.p021_out.ctx_end", err);
                 context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("matmul.p021_out.submit", err);
-                context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return h.logAndMapSyncError("matmul.p021_out.deviceWaitIdle", err);
+                context_mod.deviceWaitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.device) catch |err| return h.logAndMapSyncError("matmul.p021_out.deviceWaitIdle", err);
 
                 if (global_buf_ctx) |buf_ctx| {
                     if (buf_ctx.getTensorBuffer(dst)) |dst_gpu_buf| {
@@ -1444,7 +1446,7 @@ fn dispatchMulMatNoMSplit(
                 context_mod.ctx_end(compute_ctx2, vkd2) catch |err| return h.logAndMapSyncError("matmul.p021_check.ctx_end", err);
                 context_mod.execute_staging_inputs(compute_ctx2);
                 context_mod.submit(compute_ctx2, .null_handle, vkd2, trace_dev2.compute_queue.queue) catch |err| return h.logAndMapSyncError("matmul.p021_check.submit", err);
-                context_mod.deviceWaitIdleSerialized(vkd2, trace_dev2.device) catch |err| return h.logAndMapSyncError("matmul.p021_check.deviceWaitIdle", err);
+                context_mod.deviceWaitIdleSerializedWithMutex(&trace_dev2.queue_api_mutex, vkd2, trace_dev2.device) catch |err| return h.logAndMapSyncError("matmul.p021_check.deviceWaitIdle", err);
                 context_mod.ctx_begin(compute_ctx2, trace_dev2.device, vkd2) catch |err| return h.logAndMapSyncError("matmul.p021_check.ctx_begin", err);
                 context_mod.sync_buffers(null, compute_ctx2, false, vkd2) catch |err| return h.logAndMapSyncError("matmul.p021_check.sync_buffers", err);
 
@@ -2129,7 +2131,7 @@ fn dispatchMulMatNoMSplit(
                 // Force sync
                 context_mod.ctx_end(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.kq_nc.ctx_end", err);
                 context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("matmul.kq_nc.submit", err);
-                context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return h.logAndMapSyncError("matmul.kq_nc.deviceWaitIdle", err);
+                context_mod.deviceWaitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.device) catch |err| return h.logAndMapSyncError("matmul.kq_nc.deviceWaitIdle", err);
 
                 // Read KQ scores for tokens 1 and 3 (head 0)
                 // KQ tensor: [5, 5, 32, 1] with strides=[4, 20, 100, 3200]
@@ -2410,7 +2412,7 @@ fn dispatchMulMatNoMSplit(
             // Force sync
             context_mod.ctx_end(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.logits_out.ctx_end", err);
             context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("matmul.logits_out.submit", err);
-            context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return h.logAndMapSyncError("matmul.logits_out.deviceWaitIdle", err);
+            context_mod.deviceWaitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.device) catch |err| return h.logAndMapSyncError("matmul.logits_out.deviceWaitIdle", err);
 
             if (global_buf_ctx) |buf_ctx| {
                 if (buf_ctx.getTensorBuffer(dst)) |dst_gpu_buf| {
@@ -2459,7 +2461,7 @@ fn dispatchMulMatNoMSplit(
             // Force sync
             context_mod.ctx_end(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.kq.ctx_end", err);
             context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("matmul.kq.submit", err);
-            context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return h.logAndMapSyncError("matmul.kq.deviceWaitIdle", err);
+            context_mod.deviceWaitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.device) catch |err| return h.logAndMapSyncError("matmul.kq.deviceWaitIdle", err);
 
             // Read KQ scores for tokens 1 and 3 (head 0)
             // KQ tensor: [5, 5, 32, 1] with strides=[4, 20, 100, 3200]
@@ -2517,7 +2519,7 @@ fn dispatchMulMatNoMSplit(
             // Force sync to ensure shader completes
             context_mod.ctx_end(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.shader_out.ctx_end", err);
             context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("matmul.shader_out.submit", err);
-            context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return h.logAndMapSyncError("matmul.shader_out.deviceWaitIdle", err);
+            context_mod.deviceWaitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.device) catch |err| return h.logAndMapSyncError("matmul.shader_out.deviceWaitIdle", err);
 
             // Read back first 10 elements from each column
             if (global_buf_ctx) |buf_ctx| {

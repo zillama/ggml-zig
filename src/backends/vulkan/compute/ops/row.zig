@@ -391,7 +391,7 @@ pub fn dispatchGetRows(
         // before submitting the command buffer.
         context_mod.execute_staging_inputs(compute_ctx);
         context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("get_rows.trace.submit", err);
-        context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("get_rows.trace.deviceWaitIdle", err);
+        context_mod.deviceWaitIdleSerializedWithMutex(&trace_dev.queue_api_mutex, vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("get_rows.trace.deviceWaitIdle", err);
 
         // Resume recording for subsequent ops.
         context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("get_rows.trace.ctx_begin", err);
@@ -733,7 +733,7 @@ pub fn dispatchSetRows(
         context_mod.ctx_end(compute_ctx2, vkd2) catch |err| return h.logAndMapSyncError("set_rows.trace.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx2);
         context_mod.submit(compute_ctx2, .null_handle, vkd2, dev2.compute_queue.queue) catch |err| return h.logAndMapSyncError("set_rows.trace.submit", err);
-        context_mod.deviceWaitIdleSerialized(vkd2, dev2.device) catch |err| return h.logAndMapSyncError("set_rows.trace.deviceWaitIdle", err);
+        context_mod.deviceWaitIdleSerializedWithMutex(&dev2.queue_api_mutex, vkd2, dev2.device) catch |err| return h.logAndMapSyncError("set_rows.trace.deviceWaitIdle", err);
         context_mod.ctx_begin(compute_ctx2, dev2.device, vkd2) catch |err| return h.logAndMapSyncError("set_rows.trace.ctx_begin", err);
         context_mod.sync_buffers(null, compute_ctx2, false, vkd2) catch |err| return h.logAndMapSyncError("set_rows.trace.sync_buffers", err);
 

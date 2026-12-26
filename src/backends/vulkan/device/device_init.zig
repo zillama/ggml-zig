@@ -1526,6 +1526,19 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
         }
     }
 
+    // Create shared in-memory pipeline cache (best-effort)
+    const cache_info: vk.PipelineCacheCreateInfo = .{
+        .s_type = .pipeline_cache_create_info,
+        .p_next = null,
+        .flags = .{},
+        .initial_data_size = 0,
+        .p_initial_data = null,
+    };
+    device.pipeline_cache = vkd.createPipelineCache(device.device, &cache_info, null) catch |err| blk: {
+        std.log.debug("ggml_vulkan: createPipelineCache failed (continuing without cache): {}", .{err});
+        break :blk .null_handle;
+    };
+
     // Create fence
     const fence_info: vk.FenceCreateInfo = .{
         .s_type = .fence_create_info,

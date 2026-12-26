@@ -104,7 +104,7 @@ pub const TestExecutionContext = struct {
             try buf_ctx.flushDeferredZeros();
         }
 
-        try context_mod.deviceWaitIdleSerialized(vkd, self.device.device);
+        try context_mod.deviceWaitIdleSerializedWithMutex(&self.device.queue_api_mutex, vkd, self.device.device);
         if (self.device.descriptor_pool_initialized) {
             self.device.descriptor_pool.reset();
         }
@@ -140,7 +140,7 @@ pub const TestExecutionContext = struct {
         context_mod.submit(compute_ctx, .null_handle, vkd, self.device.compute_queue.queue) catch {
             return ExecutionError.SubmitFailed;
         };
-        try queue.waitIdleSerialized(vkd, self.device.compute_queue.queue);
+        try queue.waitIdleSerializedWithMutex(&self.device.queue_api_mutex, vkd, self.device.compute_queue.queue);
         context_mod.queue_command_pools_cleanup(self.device, vkd) catch {};
     }
 
@@ -335,8 +335,8 @@ pub const TestExecutionContext = struct {
             .signal_semaphore_count = 0,
             .p_signal_semaphores = undefined,
         };
-        try queue.submitSerialized(vkd, self.device.compute_queue.queue, &.{submit_info}, .null_handle);
-        try queue.waitIdleSerialized(vkd, self.device.compute_queue.queue);
+        try queue.submitSerializedWithMutex(&self.device.queue_api_mutex, vkd, self.device.compute_queue.queue, &.{submit_info}, .null_handle);
+        try queue.waitIdleSerializedWithMutex(&self.device.queue_api_mutex, vkd, self.device.compute_queue.queue);
 
         vkd.freeCommandBuffers(self.device.device, self.command_pool.?, &.{cmd_buffer});
         try vkd.freeDescriptorSets(self.device.device, self.descriptor_pool.?, &.{desc_set});
@@ -736,7 +736,7 @@ pub const TestExecutionContext = struct {
     pub fn synchronize(self: *TestExecutionContext) !void {
         const vkd = self.device.vkd orelse return;
         if (self.device.compute_queue.queue != .null_handle) {
-            try queue.waitIdleSerialized(vkd, self.device.compute_queue.queue);
+            try queue.waitIdleSerializedWithMutex(&self.device.queue_api_mutex, vkd, self.device.compute_queue.queue);
         }
     }
 };
@@ -807,10 +807,10 @@ pub fn dispatchComputeSimple(
         .signal_semaphore_count = 0,
         .p_signal_semaphores = undefined,
     };
-    try queue.submitSerialized(vkd, device.compute_queue.queue, &.{submit_info}, .null_handle);
+    try queue.submitSerializedWithMutex(&device.queue_api_mutex, vkd, device.compute_queue.queue, &.{submit_info}, .null_handle);
 
     // 10. Wait for completion
-    try queue.waitIdleSerialized(vkd, device.compute_queue.queue);
+    try queue.waitIdleSerializedWithMutex(&device.queue_api_mutex, vkd, device.compute_queue.queue);
 
     // Free command buffer
     vkd.freeCommandBuffers(device.device, command_pool, &.{cmd_buffer});

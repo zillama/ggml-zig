@@ -907,9 +907,37 @@ pub fn getBufferInfo(t: *const graph.GgmlTensor, dev: *device_mod.VkDevice) vk.D
     };
 }
 
+pub fn growScratchSize(prev: u64, needed: u64) u64 {
+    if (needed == 0) return 0;
+    const min_align: u64 = 4096;
+    const large_align: u64 = 1024 * 1024;
+    const roundUp = struct {
+        fn call(val: u64, step: u64) u64 {
+            if (val > std.math.maxInt(u64) - (step - 1)) return val;
+            return std.mem.alignForward(u64, val, step);
+        }
+    }.call;
+
+    const needed_aligned = roundUp(needed, if (needed >= large_align) large_align else min_align);
+    if (prev == 0) return needed_aligned;
+    const grown = prev +| (prev / 2);
+    const target = @max(needed_aligned, grown);
+    return roundUp(target, if (target >= large_align) large_align else min_align);
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
+
+test "growScratchSize grows geometrically and aligns buckets" {
+    try std.testing.expectEqual(@as(u64, 0), growScratchSize(0, 0));
+    try std.testing.expectEqual(@as(u64, 4096), growScratchSize(0, 128));
+    try std.testing.expectEqual(@as(u64, 8192), growScratchSize(4096, 5000));
+    try std.testing.expectEqual(@as(u64, 2 * 1024 * 1024), growScratchSize(1024 * 1024, 1024 * 1024 + 1));
+    try std.testing.expectEqual(@as(u64, 4 * 1024 * 1024), growScratchSize(1024 * 1024, 3 * 1024 * 1024 + 5));
+    try std.testing.expectEqual(@as(u64, 1024 * 1024), growScratchSize(0, 1024 * 1024));
+    try std.testing.expectEqual(std.math.maxInt(u64), growScratchSize(1024 * 1024, std.math.maxInt(u64)));
+}
 
 test "getTypeSize" {
     try std.testing.expectEqual(@as(u32, 4), getTypeSize(.f32));

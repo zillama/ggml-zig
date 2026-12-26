@@ -81,7 +81,7 @@ fn submitAndWait(dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper, cmd: vk.Comma
     const fence = try vkd.createFence(dev.device, &fence_info, null);
     defer vkd.destroyFence(dev.device, fence, null);
 
-    try queue_mod.submitSerialized(vkd, queue, &.{submit}, fence);
+    try queue_mod.submitSerializedWithMutex(&dev.queue_api_mutex, vkd, queue, &.{submit}, fence);
     _ = try vkd.waitForFences(dev.device, &.{fence}, vk.Bool32.true, std.math.maxInt(u64));
 }
 

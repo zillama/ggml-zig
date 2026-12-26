@@ -178,7 +178,7 @@ fn submitAndWait(dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper, cmd: vk.Comma
     const q = dev.transfer_queue.queue;
     if (q == .null_handle) return error.NoQueue;
 
-    try queue_mod.submitSerialized(vkd, q, &.{submit}, fence);
+    try queue_mod.submitSerializedWithMutex(&dev.queue_api_mutex, vkd, q, &.{submit}, fence);
     _ = try vkd.waitForFences(dev.device, &.{fence}, @as(vk.Bool32, @fromBackingInt(@intCast(1))), std.math.maxInt(u64));
 }
 

@@ -162,7 +162,7 @@ pub fn dispatchDiagMaskInf(
             context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("diagmask.ctx_end", err);
             context_mod.execute_staging_inputs(compute_ctx);
             context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("diagmask.submit", err);
-            context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("diagmask.deviceWaitIdle", err);
+            context_mod.deviceWaitIdleSerializedWithMutex(&trace_dev.queue_api_mutex, vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("diagmask.deviceWaitIdle", err);
             context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("diagmask.ctx_begin", err);
             context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("diagmask.sync_buffers", err);
 
@@ -423,7 +423,7 @@ pub fn dispatchSoftMax(
         context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("softmax.check.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx);
         context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("softmax.check.submit", err);
-        context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("softmax.check.deviceWaitIdle", err);
+        context_mod.deviceWaitIdleSerializedWithMutex(&trace_dev.queue_api_mutex, vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("softmax.check.deviceWaitIdle", err);
         context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("softmax.check.ctx_begin", err);
         context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("softmax.check.sync_buffers", err);
 
@@ -735,7 +735,7 @@ pub fn dispatchRope(
         context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("rope.out.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx);
         context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("rope.out.submit", err);
-        context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("rope.out.deviceWaitIdle", err);
+        context_mod.deviceWaitIdleSerializedWithMutex(&trace_dev.queue_api_mutex, vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("rope.out.deviceWaitIdle", err);
 
         if (buffer_context.getGlobalContext()) |buf_ctx| {
             if (buf_ctx.getTensorBuffer(dst)) |out_buf| {
@@ -805,7 +805,7 @@ pub fn dispatchRope(
         context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("rope.ref.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx);
         context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("rope.ref.submit", err);
-        context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("rope.ref.deviceWaitIdle", err);
+        context_mod.deviceWaitIdleSerializedWithMutex(&trace_dev.queue_api_mutex, vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("rope.ref.deviceWaitIdle", err);
         context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("rope.ref.ctx_begin", err);
         context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("rope.ref.sync_buffers", err);
 
@@ -1017,7 +1017,7 @@ pub fn dispatchRope(
         context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("rope.inv.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx);
         context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("rope.inv.submit", err);
-        context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("rope.inv.deviceWaitIdle", err);
+        context_mod.deviceWaitIdleSerializedWithMutex(&trace_dev.queue_api_mutex, vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("rope.inv.deviceWaitIdle", err);
         context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("rope.inv.ctx_begin", err);
         context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("rope.inv.sync_buffers", err);
 
@@ -1411,7 +1411,7 @@ pub fn dispatchFlashAttn(
         context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("attn.out.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx);
         context_mod.submit(compute_ctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("attn.out.submit", err);
-        context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return h.logAndMapSyncError("attn.out.deviceWaitIdle", err);
+        context_mod.deviceWaitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.device) catch |err| return h.logAndMapSyncError("attn.out.deviceWaitIdle", err);
 
         if (buffer_context.getGlobalContext()) |buf_ctx| {
             if (buf_ctx.getTensorBuffer(dst)) |out_buf| {

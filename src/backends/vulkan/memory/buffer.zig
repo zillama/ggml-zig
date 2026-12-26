@@ -212,7 +212,7 @@ const SyncTransferResources = struct {
             if (err == error.DeviceLost) self.device_lost = true;
             return self.mapError(err);
         };
-        queue_mod.submitSerialized(vkd, queue, &.{submit_info}, self.fence) catch |err| {
+        queue_mod.submitSerializedWithMutex(&self.dev.queue_api_mutex, vkd, queue, &.{submit_info}, self.fence) catch |err| {
             if (err == error.DeviceLost) {
                 // A device-lost submit is treated as submitted for resource lifetime.
                 self.device_lost = true;
@@ -370,7 +370,10 @@ pub fn deinitGlobalSyncTransferCache() bool {
 fn transferStagingSize(max_batch_bytes: u64, regions: anytype) u64 {
     var total_bytes: u64 = 0;
     for (regions) |region| total_bytes +|= region.size;
-    return @min(max_batch_bytes, total_bytes);
+    if (total_bytes == 0) return 0;
+    if (total_bytes >= max_batch_bytes) return max_batch_bytes;
+    const bucket = std.math.ceilPowerOfTwo(u64, total_bytes) catch max_batch_bytes;
+    return @min(max_batch_bytes, bucket);
 }
 
 const PipelinedLane = struct {
@@ -554,7 +557,7 @@ const PipelinedWriteResources = struct {
             if (err == error.DeviceLost) self.device_lost = true;
             return mapPipelinedTransferError(err);
         };
-        queue_mod.submitSerialized(vkd, queue, &.{submit_info}, lane.fence) catch |err| {
+        queue_mod.submitSerializedWithMutex(&self.dev.queue_api_mutex, vkd, queue, &.{submit_info}, lane.fence) catch |err| {
             if (err == error.DeviceLost) {
                 self.device_lost = true;
                 lane.fence_pending = true;
@@ -2682,7 +2685,7 @@ pub fn bufferCopyHostStagedManySyncPipelined(
             std.log.err("vk transfer: migration source-fence reset failed device={} error={s}", .{ src_dev.idx, @errorName(err) });
             return mapPipelinedTransferError(err);
         };
-        queue_mod.submitSerialized(src_vkd, src_queue, &.{src_submit}, lane.src_fence) catch |err| {
+        queue_mod.submitSerializedWithMutex(&src_dev.queue_api_mutex, src_vkd, src_queue, &.{src_submit}, lane.src_fence) catch |err| {
             if (err == error.DeviceLost) {
                 res.src_device_lost = true;
                 lane.src_pending = true;
@@ -2715,7 +2718,7 @@ pub fn bufferCopyHostStagedManySyncPipelined(
             std.log.err("vk transfer: migration destination-fence reset failed device={} error={s}", .{ dst_dev.idx, @errorName(err) });
             return mapPipelinedTransferError(err);
         };
-        queue_mod.submitSerialized(dst_vkd, dst_queue, &.{dst_submit}, lane.dst_fence) catch |err| {
+        queue_mod.submitSerializedWithMutex(&dst_dev.queue_api_mutex, dst_vkd, dst_queue, &.{dst_submit}, lane.dst_fence) catch |err| {
             if (err == error.DeviceLost) {
                 res.dst_device_lost = true;
                 lane.dst_pending = true;
@@ -3150,9 +3153,11 @@ test "buffer: pipelined transfer staging follows payload size and max batch" {
     const large = [_]struct { size: u64 }{ .{ .size = 1024 }, .{ .size = 512 } };
     const empty = [_]struct { size: u64 }{};
 
-    try std.testing.expectEqual(@as(u64, 24), transferStagingSize(256, &small));
+    try std.testing.expectEqual(@as(u64, 32), transferStagingSize(256, &small));
     try std.testing.expectEqual(@as(u64, 256), transferStagingSize(256, &large));
     try std.testing.expectEqual(@as(u64, 0), transferStagingSize(256, &empty));
+    const medium = [_]struct { size: u64 }{.{ .size = 1025 }};
+    try std.testing.expectEqual(@as(u64, 2048), transferStagingSize(4096, &medium));
 }
 
 test "buffer: transfer-write barrier waits for prior compute and transfer accesses" {

@@ -378,7 +378,15 @@ pub fn create_pipeline(
 
     var pipelines: [1]vk.Pipeline = undefined;
     const infos = [1]vk.ComputePipelineCreateInfo{pipeline_info};
-    _ = vkd.createComputePipelines(dev.device, .null_handle, &infos, null, &pipelines) catch |err| {
+    const create_result = blk: {
+        if (dev.pipeline_cache != .null_handle) {
+            std.Io.Threaded.mutexLockUncancelable(&dev.pipeline_cache_mutex);
+            defer std.Io.Threaded.mutexUnlock(&dev.pipeline_cache_mutex);
+            break :blk vkd.createComputePipelines(dev.device, dev.pipeline_cache, &infos, null, &pipelines);
+        }
+        break :blk vkd.createComputePipelines(dev.device, .null_handle, &infos, null, &pipelines);
+    };
+    _ = create_result catch |err| {
         std.log.err("Failed to create compute pipeline '{s}': {}", .{ p.name, err });
         return error.ComputePipelineCreationFailed;
     };

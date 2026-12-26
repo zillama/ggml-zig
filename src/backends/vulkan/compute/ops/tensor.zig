@@ -73,7 +73,9 @@ fn waitAndRecreateReusableScratch(
         if (buf.size >= size) return buf;
     }
 
-    const new_buf = buffer.createBufferDevice(dev.allocator, dev, size) catch |err| switch (err) {
+    const prev_size: u64 = if (current) |buf| buf.size else 0;
+    const alloc_size = h.growScratchSize(prev_size, size);
+    const new_buf = buffer.createBufferDevice(dev.allocator, dev, alloc_size) catch |err| switch (err) {
         error.OutOfMemory, error.AllocationFailed => return OpError.OutOfMemory,
         else => return OpError.DispatchFailed,
     };
@@ -248,7 +250,7 @@ pub fn dispatchRepeat(
             context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("repeat.check.ctx_end", err);
             context_mod.execute_staging_inputs(compute_ctx);
             context_mod.submit(compute_ctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("repeat.check.submit", err);
-            context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return h.logAndMapSyncError("repeat.check.deviceWaitIdle", err);
+            context_mod.deviceWaitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.device) catch |err| return h.logAndMapSyncError("repeat.check.deviceWaitIdle", err);
             context_mod.ctx_begin(compute_ctx, dev.device, vkd) catch |err| return h.logAndMapSyncError("repeat.check.ctx_begin", err);
             context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("repeat.check.sync_buffers", err);
 
@@ -444,7 +446,7 @@ pub fn dispatchRepeat(
                 std.debug.print("[CHECK_REPEAT_SRC #{}] submit error: {}\n", .{ check_count.n, e });
                 return OpError.SyncFailed;
             };
-            context_mod.deviceWaitIdleSerialized(vkd_check, dev_check.device) catch |err| return h.logAndMapSyncError("repeat.src_check.deviceWaitIdle", err);
+            context_mod.deviceWaitIdleSerializedWithMutex(&dev_check.queue_api_mutex, vkd_check, dev_check.device) catch |err| return h.logAndMapSyncError("repeat.src_check.deviceWaitIdle", err);
             context_mod.ctx_begin(compute_check, dev_check.device, vkd_check) catch |err| return h.logAndMapSyncError("repeat.src_check.ctx_begin", err);
             context_mod.sync_buffers(null, compute_check, false, vkd_check) catch |err| return h.logAndMapSyncError("repeat.src_check.sync_buffers", err);
 
@@ -652,7 +654,7 @@ pub fn dispatchRepeat(
         context_mod.ctx_end(compute_ctx2, vkd2) catch |err| return h.logAndMapSyncError("repeat.f16_check.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx2);
         context_mod.submit(compute_ctx2, .null_handle, vkd2, trace_dev2.compute_queue.queue) catch |err| return h.logAndMapSyncError("repeat.f16_check.submit", err);
-        context_mod.deviceWaitIdleSerialized(vkd2, trace_dev2.device) catch |err| return h.logAndMapSyncError("repeat.f16_check.deviceWaitIdle", err);
+        context_mod.deviceWaitIdleSerializedWithMutex(&trace_dev2.queue_api_mutex, vkd2, trace_dev2.device) catch |err| return h.logAndMapSyncError("repeat.f16_check.deviceWaitIdle", err);
         context_mod.ctx_begin(compute_ctx2, trace_dev2.device, vkd2) catch |err| return h.logAndMapSyncError("repeat.f16_check.ctx_begin", err);
         context_mod.sync_buffers(null, compute_ctx2, false, vkd2) catch |err| return h.logAndMapSyncError("repeat.f16_check.sync_buffers", err);
 

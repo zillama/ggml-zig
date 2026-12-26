@@ -121,6 +121,11 @@ pub const VkDevice = struct {
     memory_properties: vk.PhysicalDeviceMemoryProperties = std.mem.zeroes(vk.PhysicalDeviceMemoryProperties),
     has_memory_properties: bool = false,
 
+    // -- Per-device host synchronization and shared pipeline cache --
+    queue_api_mutex: std.Io.Mutex = .init,
+    pipeline_cache: vk.PipelineCache = .null_handle,
+    pipeline_cache_mutex: std.Io.Mutex = .init,
+
     // -- Cooperative matrix support --
     coopmat_support: bool = false, // VK_KHR_cooperative_matrix
     coopmat_acc_f32_support: bool = false,
@@ -299,6 +304,10 @@ pub const VkDevice = struct {
                 self.transfer_queue.cmd_pool.deinit();
             }
 
+            if (self.pipeline_cache != .null_handle) {
+                vkd.destroyPipelineCache(self.device, self.pipeline_cache, null);
+                self.pipeline_cache = .null_handle;
+            }
             if (self.fence != .null_handle) {
                 vkd.destroyFence(self.device, self.fence, null);
             }

@@ -804,7 +804,7 @@ pub fn buildGraph(
                 context_mod.ctx_end(subctx, vkd) catch |err| return logAndMapSyncError("legacy_forced_sync.ctx_end", err);
                 context_mod.execute_staging_inputs(subctx);
                 context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return logAndMapSyncError("legacy_forced_sync.submit", err);
-                context_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| return logAndMapSyncError("legacy_forced_sync.deviceWaitIdle", err);
+                context_mod.deviceWaitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.device) catch |err| return logAndMapSyncError("legacy_forced_sync.deviceWaitIdle", err);
                 context_mod.queue_command_pools_cleanup(dev, vkd) catch |err| return logAndMapSyncError("legacy_forced_sync.pool_cleanup", err);
                 context_mod.ctx_begin(subctx, dev.device, vkd) catch |err| return logAndMapSyncError("legacy_forced_sync.ctx_begin", err);
             } else {
@@ -1575,7 +1575,7 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
         // Sync GPU to ensure RMS_NORM is complete
         const vk_dev = ctx.device orelse return GraphComputeError.NoDevice;
         const vkd = vk_dev.vkd orelse return GraphComputeError.NoDevice;
-        context_mod.deviceWaitIdleSerialized(vkd, vk_dev.device) catch |err| return logAndMapSyncError("debug_check.deviceWaitIdle", err);
+        context_mod.deviceWaitIdleSerializedWithMutex(&vk_dev.queue_api_mutex, vkd, vk_dev.device) catch |err| return logAndMapSyncError("debug_check.deviceWaitIdle", err);
         std.debug.print("[POST_RMS] (after deviceWaitIdle)\n", .{});
         // Read rms_node buffer
         if (buffer_context.getGlobalContext()) |buf_ctx| {

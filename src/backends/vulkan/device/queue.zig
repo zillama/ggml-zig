@@ -10,27 +10,45 @@ const vk = vk_mod.vk;
 // across all queues and users of this Zig port for the same guarantee.
 var queue_api_mutex: std.Io.Mutex = .init;
 
+pub fn submitSerializedWithMutex(
+    mutex: *std.Io.Mutex,
+    vkd: vk.DeviceWrapper,
+    queue: vk.Queue,
+    submits: ?[]const vk.SubmitInfo,
+    fence: vk.Fence,
+) !void {
+    std.Io.Threaded.mutexLockUncancelable(mutex);
+    defer std.Io.Threaded.mutexUnlock(mutex);
+    try vkd.queueSubmit(queue, submits, fence);
+}
+
+pub fn waitIdleSerializedWithMutex(mutex: *std.Io.Mutex, vkd: vk.DeviceWrapper, queue: vk.Queue) !void {
+    std.Io.Threaded.mutexLockUncancelable(mutex);
+    defer std.Io.Threaded.mutexUnlock(mutex);
+    try vkd.queueWaitIdle(queue);
+}
+
+pub fn deviceWaitIdleSerializedWithMutex(mutex: *std.Io.Mutex, vkd: vk.DeviceWrapper, device: vk.Device) !void {
+    std.Io.Threaded.mutexLockUncancelable(mutex);
+    defer std.Io.Threaded.mutexUnlock(mutex);
+    try vkd.deviceWaitIdle(device);
+}
+
 pub fn submitSerialized(
     vkd: vk.DeviceWrapper,
     queue: vk.Queue,
     submits: ?[]const vk.SubmitInfo,
     fence: vk.Fence,
 ) !void {
-    std.Io.Threaded.mutexLockUncancelable(&queue_api_mutex);
-    defer std.Io.Threaded.mutexUnlock(&queue_api_mutex);
-    try vkd.queueSubmit(queue, submits, fence);
+    try submitSerializedWithMutex(&queue_api_mutex, vkd, queue, submits, fence);
 }
 
 pub fn waitIdleSerialized(vkd: vk.DeviceWrapper, queue: vk.Queue) !void {
-    std.Io.Threaded.mutexLockUncancelable(&queue_api_mutex);
-    defer std.Io.Threaded.mutexUnlock(&queue_api_mutex);
-    try vkd.queueWaitIdle(queue);
+    try waitIdleSerializedWithMutex(&queue_api_mutex, vkd, queue);
 }
 
 pub fn deviceWaitIdleSerialized(vkd: vk.DeviceWrapper, device: vk.Device) !void {
-    std.Io.Threaded.mutexLockUncancelable(&queue_api_mutex);
-    defer std.Io.Threaded.mutexUnlock(&queue_api_mutex);
-    try vkd.deviceWaitIdle(device);
+    try deviceWaitIdleSerializedWithMutex(&queue_api_mutex, vkd, device);
 }
 
 pub const VkCommandPool = struct {

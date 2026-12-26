@@ -130,7 +130,7 @@ pub fn dispatchRmsNorm(
             context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("norm.in.ctx_end", err);
             context_mod.execute_staging_inputs(compute_ctx);
             context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("norm.in.submit", err);
-            context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("norm.in.deviceWaitIdle", err);
+            context_mod.deviceWaitIdleSerializedWithMutex(&trace_dev.queue_api_mutex, vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("norm.in.deviceWaitIdle", err);
 
             if (buffer_context.getGlobalContext()) |buf_ctx| {
                 if (buf_ctx.getTensorBuffer(s0)) |in_buf| {
@@ -277,7 +277,7 @@ pub fn dispatchRmsNorm(
             context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("norm.out.ctx_end", err);
             context_mod.execute_staging_inputs(compute_ctx);
             context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("norm.out.submit", err);
-            context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("norm.out.deviceWaitIdle", err);
+            context_mod.deviceWaitIdleSerializedWithMutex(&trace_dev.queue_api_mutex, vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("norm.out.deviceWaitIdle", err);
 
             // Read back output columns 1 and 3
             if (buffer_context.getGlobalContext()) |buf_ctx| {
@@ -343,7 +343,7 @@ pub fn dispatchRmsNorm(
         context_mod.ctx_end(compute_ctx, vkd) catch |err| return h.logAndMapSyncError("norm.check.ctx_end", err);
         context_mod.execute_staging_inputs(compute_ctx);
         context_mod.submit(compute_ctx, .null_handle, vkd, trace_dev.compute_queue.queue) catch |err| return h.logAndMapSyncError("norm.check.submit", err);
-        context_mod.deviceWaitIdleSerialized(vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("norm.check.deviceWaitIdle", err);
+        context_mod.deviceWaitIdleSerializedWithMutex(&trace_dev.queue_api_mutex, vkd, trace_dev.device) catch |err| return h.logAndMapSyncError("norm.check.deviceWaitIdle", err);
         context_mod.ctx_begin(compute_ctx, trace_dev.device, vkd) catch |err| return h.logAndMapSyncError("norm.check.ctx_begin", err);
         context_mod.sync_buffers(null, compute_ctx, false, vkd) catch |err| return h.logAndMapSyncError("norm.check.sync_buffers", err);
 

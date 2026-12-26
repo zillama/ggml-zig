@@ -3037,7 +3037,7 @@ pub fn drainPendingDeviceWork(device_idx: usize) bool {
     const dev = device_mod.getDevice(device_idx) orelse return false;
     const vkd = dev.vkd orelse return false;
     const pending_gen = pendingDeviceWorkGen(device_idx);
-    queue_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| {
+    queue_mod.deviceWaitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.device) catch |err| {
         if (err != error.DeviceLost) {
             std.log.err("vk cleanup: device-wide drain failed device={} error={s}", .{ device_idx, @errorName(err) });
             return false;

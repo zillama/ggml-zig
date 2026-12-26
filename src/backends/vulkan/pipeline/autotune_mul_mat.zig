@@ -259,8 +259,8 @@ fn submitAndWait(dev: *device_mod.VkDevice, vkd: vk.DeviceWrapper, cmd: vk.Comma
         .p_signal_semaphores = undefined,
     };
 
-    try queue_mod.submitSerialized(vkd, dev.compute_queue.queue, &.{submit}, .null_handle);
-    try queue_mod.waitIdleSerialized(vkd, dev.compute_queue.queue);
+    try queue_mod.submitSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.compute_queue.queue, &.{submit}, .null_handle);
+    try queue_mod.waitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.compute_queue.queue);
 }
 
 fn updateDescriptorSet3(

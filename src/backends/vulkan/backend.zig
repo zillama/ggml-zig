@@ -248,6 +248,8 @@ pub const VkBackendContext = struct {
     fence_pending: bool = false,
     almost_ready_fence: vk.Fence = .null_handle,
     pending_exec_fence: vk.Fence = .null_handle,
+    multi_device_fences: [instance.GGML_VK_MAX_DEVICES]vk.Fence = @splat(.null_handle),
+    multi_device_sched_arena: ?std.heap.ArenaAllocator = null,
     semaphore_idx: u32 = 0,
     event_idx: u32 = 0,
 
@@ -1151,8 +1153,11 @@ pub fn backendVkInit(allocator: std.mem.Allocator, dev_num: usize) BackendError!
     // Create a Vulkan submission context for graph compute.
     if (compute_ctx.compute_ctx == null) {
         const vkctx = context_mod.create_temporary_context(allocator, &dev.compute_queue.cmd_pool) catch return BackendError.OutOfMemory;
+        vkctx.queue_api_mutex = &dev.queue_api_mutex;
         compute_ctx.compute_ctx = vkctx;
         compute_ctx.owns_compute_ctx = true;
+    } else if (compute_ctx.compute_ctx) |vkctx| {
+        vkctx.queue_api_mutex = &dev.queue_api_mutex;
     }
 
     // Create a reusable fence for queue submissions so we can synchronize without
@@ -1893,10 +1898,10 @@ fn readTensorF32Alloc(
     if (buf.device) |dev| {
         const vkd = dev.vkd orelse return error.NoDeviceWrapper;
         if (dev.compute_queue.queue != .null_handle) {
-            try queue_mod.waitIdleSerialized(vkd, dev.compute_queue.queue);
+            try queue_mod.waitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.compute_queue.queue);
         }
         if (!dev.single_queue and dev.transfer_queue.queue != .null_handle) {
-            try queue_mod.waitIdleSerialized(vkd, dev.transfer_queue.queue);
+            try queue_mod.waitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.transfer_queue.queue);
         }
     }
     const base_off: u64 = buf_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs));
@@ -1923,10 +1928,10 @@ fn readTensorF32AllocAny(
         if (buf.device) |dev| {
             const vkd = dev.vkd orelse return error.NoDeviceWrapper;
             if (dev.compute_queue.queue != .null_handle) {
-                try queue_mod.waitIdleSerialized(vkd, dev.compute_queue.queue);
+                try queue_mod.waitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.compute_queue.queue);
             }
             if (!dev.single_queue and dev.transfer_queue.queue != .null_handle) {
-                try queue_mod.waitIdleSerialized(vkd, dev.transfer_queue.queue);
+                try queue_mod.waitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.transfer_queue.queue);
             }
         }
         try buffer.bufferRead(buf, base_off, @ptrCast(result.ptr), @intCast(data_size));
@@ -1986,7 +1991,7 @@ fn drainBackendBeforeFree(ctx: *VkBackendContext) bool {
     };
 
     const pending_gen = buffer_context.pendingDeviceWorkGen(ctx.device_idx);
-    queue_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |err| {
+    queue_mod.deviceWaitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.device) catch |err| {
         if (err != error.DeviceLost) {
             buffer_context.markDeviceWorkPending(ctx.device_idx);
             std.log.err(
@@ -2044,6 +2049,23 @@ pub fn backendVkFree(allocator: std.mem.Allocator, ctx: *VkBackendContext) void 
             }
         }
         ctx.pending_exec_fence = .null_handle;
+    }
+
+    for (&ctx.multi_device_fences, 0..) |*fence_slot, dev_idx| {
+        if (fence_slot.* == .null_handle) continue;
+        if (device_mod.getDevice(dev_idx)) |dev| {
+            if (dev.vkd) |vkd| {
+                if (dev.device != .null_handle) {
+                    vkd.destroyFence(dev.device, fence_slot.*, null);
+                }
+            }
+        }
+        fence_slot.* = .null_handle;
+    }
+
+    if (ctx.multi_device_sched_arena) |*arena| {
+        arena.deinit();
+        ctx.multi_device_sched_arena = null;
     }
 
     // Cleanup compute context
@@ -3799,10 +3821,13 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         break :blk compute_ctx.allocator;
     };
 
-    // Arena for per-call scheduling containers (per_device, exec_state, owned).
-    // These are all freed together at the end of the graph compute call.
-    var sched_arena = std.heap.ArenaAllocator.init(sched_alloc);
-    defer sched_arena.deinit();
+    // Reuse a persistent arena for per-call scheduling containers (per_device, exec_state, owned).
+    // Reset defer is declared before owned/exec_state defers so LIFO resets it last.
+    if (root_ctx.multi_device_sched_arena == null) {
+        root_ctx.multi_device_sched_arena = std.heap.ArenaAllocator.init(sched_alloc);
+    }
+    const sched_arena = &root_ctx.multi_device_sched_arena.?;
+    defer _ = sched_arena.reset(.retain_capacity);
     const arena_alloc = sched_arena.allocator();
 
     // Map device_idx -> backend context. We reuse the provided context for its device.
@@ -3873,29 +3898,49 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             const dev_idx = entry.key_ptr.*;
             const state = entry.value_ptr;
             if (state.fence_pending) {
-                // An error-path wait may have failed (for example, device lost).
-                // Keep the fence alive rather than destroy it while work is pending.
+                // Keep pending fences alive and drop them from the reusable slot.
+                if (dev_idx < root_ctx.multi_device_fences.len and root_ctx.multi_device_fences[dev_idx] == state.fence) {
+                    root_ctx.multi_device_fences[dev_idx] = .null_handle;
+                }
                 std.log.err("vk multi-device: retaining pending device {} fence during teardown", .{dev_idx});
-                continue;
-            }
-            const fence = state.fence;
-            if (fence == .null_handle) continue;
-            const dev_ctx = per_device.get(dev_idx) orelse continue;
-            const dev = dev_ctx.device orelse continue;
-            const vkd = dev.vkd orelse continue;
-            if (dev.device != .null_handle) {
-                vkd.destroyFence(dev.device, fence, null);
+            } else if (state.fence != .null_handle) {
+                const is_cached = dev_idx < root_ctx.multi_device_fences.len and
+                    root_ctx.multi_device_fences[dev_idx] == state.fence;
+                if (!is_cached) {
+                    if (per_device.get(dev_idx)) |dev_ctx| {
+                        if (dev_ctx.device) |dev| {
+                            if (dev.vkd) |vkd| {
+                                if (dev.device != .null_handle) {
+                                    vkd.destroyFence(dev.device, state.fence, null);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
     const ensureDeviceFence = struct {
-        fn call(states: *std.AutoHashMap(usize, DeviceExecState), backend_ctx: *VkBackendContext) BackendError!*DeviceExecState {
+        fn call(
+            states: *std.AutoHashMap(usize, DeviceExecState),
+            root: *VkBackendContext,
+            backend_ctx: *VkBackendContext,
+        ) BackendError!*DeviceExecState {
             const dev = backend_ctx.device orelse return BackendError.NotInitialized;
             const vkd = dev.vkd orelse return BackendError.NotInitialized;
 
             const gop = states.getOrPut(backend_ctx.device_idx) catch return BackendError.OutOfMemory;
             if (!gop.found_existing) {
-                const fence = vkd.createFence(dev.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch |err| return logAndMapVulkanError("multi_device.createFence", backend_ctx.device_idx, err);
+                const dev_idx = backend_ctx.device_idx;
+                const fence = if (dev_idx < root.multi_device_fences.len and root.multi_device_fences[dev_idx] != .null_handle)
+                    root.multi_device_fences[dev_idx]
+                else blk: {
+                    const created = vkd.createFence(dev.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch |err| return logAndMapVulkanError("multi_device.createFence", dev_idx, err);
+                    if (dev_idx < root.multi_device_fences.len) {
+                        root.multi_device_fences[dev_idx] = created;
+                    }
+                    break :blk created;
+                };
                 gop.value_ptr.* = .{ .fence = fence, .fence_pending = false };
             }
             return gop.value_ptr;
@@ -4073,7 +4118,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                     };
 
                     const pending_gen = buffer_context.pendingDeviceWorkGen(dev_idx);
-                    queue_mod.deviceWaitIdleSerialized(vkd, dev.device) catch |idle_err| {
+                    queue_mod.deviceWaitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.device) catch |idle_err| {
                         if (idle_err == error.DeviceLost) {
                             // A lost device makes pending resources safe to release.
                             entry.value_ptr.fence_pending = false;
@@ -4113,6 +4158,10 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                 const state = entry.value_ptr;
                 if (!state.fence_pending) continue;
                 const dev_backend = per_device.get(entry.key_ptr.*) orelse continue;
+                const dev_idx = entry.key_ptr.*;
+                if (dev_idx < root_ctx.multi_device_fences.len and root_ctx.multi_device_fences[dev_idx] == state.fence) {
+                    root_ctx.multi_device_fences[dev_idx] = .null_handle;
+                }
                 if (dev_backend.pending_exec_fence != .null_handle) {
                     std.log.err(
                         "vk multi-device: device {} already retains a pending graph fence; keeping the additional fence alive",
@@ -4309,6 +4358,8 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         }
     }.call;
 
+    var to_ensure = std.ArrayList(*Tensor).empty;
+
     var i: usize = 0;
     while (i < n_nodes) : (i += 1) {
         const t = cgraph.graph.nodes[i];
@@ -4450,7 +4501,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
                     context_mod.ctx_end(prev_vkctx, prev_vkd) catch |err| return logAndMapVulkanError("multi_device.switch.ctx_end", prev_backend.device_idx, err);
                     if (prev_vkctx.submission_count != 0) {
-                        const prev_state = try ensureDeviceFence(&exec_state, prev_backend);
+                        const prev_state = try ensureDeviceFence(&exec_state, root_ctx, prev_backend);
                         const node_range = SubmittedNodeRange{
                             .first = pending_node_first orelse i,
                             .last = pending_node_last orelse i,
@@ -4561,8 +4612,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         // Ensure *all* source tensors needed by this fused group exist on the active device.
         // Note: additional fused ops (e.g. multi-add chain, rms_norm+mul) can reference
         // extra sources not present in the base node's `t.src`.
-        var to_ensure = std.ArrayList(*Tensor).empty;
-        defer to_ensure.deinit(sched_alloc);
+        to_ensure.clearRetainingCapacity();
 
         var fuse_node_idx: usize = 0;
         while (fuse_node_idx <= fused_extra and (i + fuse_node_idx) < n_nodes) : (fuse_node_idx += 1) {
@@ -4584,7 +4634,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                         // If we're about to read data produced on another device, ensure its
                         // most recent submission has completed before host-staged migration.
                         if (per_device.get(src_dev)) |producer_backend| {
-                            const producer_state = try ensureDeviceFence(&exec_state, producer_backend);
+                            const producer_state = try ensureDeviceFence(&exec_state, root_ctx, producer_backend);
                             try waitFenceIfPending(producer_state, producer_backend, fence_wait_timeout_ns);
                         }
                     }
@@ -4597,7 +4647,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                         break;
                     }
                 }
-                if (!seen) to_ensure.append(sched_alloc, src_t) catch return BackendError.OutOfMemory;
+                if (!seen) to_ensure.append(arena_alloc, src_t) catch return BackendError.OutOfMemory;
             }
         }
 
@@ -4703,7 +4753,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
         if ((reached_batch or is_end) and has_work) {
             context_mod.ctx_end(vkctx, vkd) catch |err| return logAndMapVulkanError("multi_device.batch.ctx_end", active_backend.device_idx, err);
-            const st = try ensureDeviceFence(&exec_state, active_backend);
+            const st = try ensureDeviceFence(&exec_state, root_ctx, active_backend);
             const node_range = SubmittedNodeRange{
                 .first = pending_node_first orelse i,
                 .last = pending_node_last orelse i,
@@ -4879,7 +4929,7 @@ pub fn backendSynchronize(ctx: *VkBackendContext) BackendError!void {
         if (sync_log) {
             std.debug.print("vk queueWaitIdle(compute): begin\n", .{});
         }
-        queue_mod.waitIdleSerialized(vkd, dev.compute_queue.queue) catch |err| return logAndMapSyncError("sync.waitIdle_compute", ctx.device_idx, err);
+        queue_mod.waitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.compute_queue.queue) catch |err| return logAndMapSyncError("sync.waitIdle_compute", ctx.device_idx, err);
         if (ctx.trace_graph_perf) {
             if (compute_wait_timer) |t| {
                 ctx.graph_perf_stats.wait_queue_compute_ns += t.read();
@@ -4893,7 +4943,7 @@ pub fn backendSynchronize(ctx: *VkBackendContext) BackendError!void {
             if (sync_log) {
                 std.debug.print("vk queueWaitIdle(transfer): begin\n", .{});
             }
-            queue_mod.waitIdleSerialized(vkd, dev.transfer_queue.queue) catch |err| return logAndMapSyncError("sync.waitIdle_transfer", ctx.device_idx, err);
+            queue_mod.waitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.transfer_queue.queue) catch |err| return logAndMapSyncError("sync.waitIdle_transfer", ctx.device_idx, err);
             if (ctx.trace_graph_perf) {
                 if (transfer_wait_timer) |t| {
                     ctx.graph_perf_stats.wait_queue_transfer_ns += t.read();

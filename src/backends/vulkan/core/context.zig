@@ -10,6 +10,10 @@ const vk = vk_mod.vk;
 const device_mod = @import("../device/device.zig");
 const queue_mod = @import("../device/queue.zig");
 
+pub fn deviceWaitIdleSerializedWithMutex(mutex: *std.Io.Mutex, vkd: vk.DeviceWrapper, device: vk.Device) !void {
+    try queue_mod.deviceWaitIdleSerializedWithMutex(mutex, vkd, device);
+}
+
 pub fn deviceWaitIdleSerialized(vkd: vk.DeviceWrapper, device: vk.Device) !void {
     try queue_mod.deviceWaitIdleSerialized(vkd, device);
 }
@@ -350,6 +354,9 @@ pub const VkContext = struct {
     // re-allocating nested vectors on every submit.
     submit_scratch: SubmitScratch = .{},
 
+    // Optional pointer to the owning device's queue mutex for per-device serialization.
+    queue_api_mutex: ?*std.Io.Mutex = null,
+
     // Cached dispatch trace flags (updated once per graph compute).
     trace_descriptor_updates: bool = false,
     trace_dispatch: bool = false,
@@ -614,7 +621,11 @@ pub fn submit(
     if (ctx.submission_count == 0) {
         if (fence != .null_handle) {
             // Submit empty batch with fence
-            queue_mod.submitSerialized(vkd, queue, null, fence) catch |err| {
+            const submit_res = if (ctx.queue_api_mutex) |mu|
+                queue_mod.submitSerializedWithMutex(mu, vkd, queue, null, fence)
+            else
+                queue_mod.submitSerialized(vkd, queue, null, fence);
+            submit_res catch |err| {
                 std.log.err("Empty queue submit failed: {}", .{err});
                 if (err == error.DeviceLost) return error.DeviceLost;
                 return error.QueueSubmitFailed;
@@ -693,7 +704,11 @@ pub fn submit(
 
     // Submit all submissions to the queue
     const submits: ?[]const vk.SubmitInfo = if (scratch.submit_infos.items.len == 0) null else scratch.submit_infos.items;
-    queue_mod.submitSerialized(vkd, queue, submits, fence) catch |err| {
+    const submit_res = if (ctx.queue_api_mutex) |mu|
+        queue_mod.submitSerializedWithMutex(mu, vkd, queue, submits, fence)
+    else
+        queue_mod.submitSerialized(vkd, queue, submits, fence);
+    submit_res catch |err| {
         std.log.err("Queue submit failed: {}", .{err});
         if (err == error.DeviceLost) return error.DeviceLost;
         return error.QueueSubmitFailed;
