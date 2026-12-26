@@ -55,6 +55,7 @@ pub const DeviceMemoryCapabilities = struct {
 
     // Memory type preferences
     uma: bool = false, // Unified Memory Architecture (integrated GPU)
+    has_rebar: bool = true, // Full-size host-visible VRAM BAR detected on discrete GPU
     prefer_host_memory: bool = false, // Force host memory (env: GGML_VK_PREFER_HOST_MEMORY)
     disable_host_visible_vidmem: bool = false, // Disable rebar (env: GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM)
     allow_sysmem_fallback: bool = false, // Allow system memory fallback (env: GGML_VK_ALLOW_SYSMEM_FALLBACK)
@@ -73,10 +74,52 @@ pub const DeviceMemoryCapabilities = struct {
     }
 
     pub fn supportsRebar(self: *const DeviceMemoryCapabilities) bool {
-        // REBAR (Resizable BAR) is available on discrete GPUs with host-visible VRAM
-        return !self.uma and !self.disable_host_visible_vidmem;
+        return !self.uma and !self.disable_host_visible_vidmem and self.has_rebar;
     }
 };
+
+pub const RebarInfo = struct {
+    has_full_rebar: bool = false,
+    bar_size_bytes: u64 = 0,
+};
+
+/// Inspect Vulkan memory heaps/types to measure the largest usable host-visible
+/// VRAM BAR and distinguish full ReBAR from a small (e.g. 256 MiB) PCIe BAR.
+pub fn detectRebar(mem_props: *const PhysicalDeviceMemoryProperties) RebarInfo {
+    const type_count: usize = @min(@as(usize, mem_props.memory_type_count), mem_props.memory_types.len);
+    const heap_count: usize = @min(@as(usize, mem_props.memory_heap_count), mem_props.memory_heaps.len);
+
+    var vram_heap_idx: ?u32 = null;
+    var vram_heap_size: u64 = 0;
+    var bar_heap_idx: ?u32 = null;
+    var bar_size_bytes: u64 = 0;
+
+    for (mem_props.memory_types[0..type_count]) |mem_type| {
+        const heap_idx = mem_type.heap_index;
+        if (@as(usize, heap_idx) >= heap_count) continue;
+        const heap_size = mem_props.memory_heaps[heap_idx].size;
+        const flags = mem_type.property_flags;
+
+        if (flags.device_local and heap_size > vram_heap_size) {
+            vram_heap_idx = heap_idx;
+            vram_heap_size = heap_size;
+        }
+        if (flags.device_local and flags.host_visible and flags.host_coherent and heap_size > bar_size_bytes) {
+            bar_heap_idx = heap_idx;
+            bar_size_bytes = heap_size;
+        }
+    }
+
+    const has_full_rebar = if (vram_heap_idx != null and bar_heap_idx != null and vram_heap_size > 0)
+        bar_heap_idx.? == vram_heap_idx.? or bar_size_bytes >= (vram_heap_size / 10) * 9
+    else
+        false;
+
+    return .{
+        .has_full_rebar = has_full_rebar,
+        .bar_size_bytes = bar_size_bytes,
+    };
+}
 
 // =============================================================================
 // Memory Type Selection
@@ -190,8 +233,8 @@ pub fn buildDeviceMemoryStrategy(caps: *const DeviceMemoryCapabilities) MemoryAl
         // UMA: prefer device local, fall back to host visible
         strategy.add(MemoryPropertyPresets.DeviceLocal);
         strategy.add(MemoryPropertyPresets.HostVisibleCoherent);
-    } else if (caps.disable_host_visible_vidmem) {
-        // Discrete GPU with rebar disabled
+    } else if (caps.disable_host_visible_vidmem or !caps.has_rebar) {
+        // Discrete GPU without full ReBAR (or BAR disabled): prefer full VRAM first.
         strategy.add(MemoryPropertyPresets.DeviceLocal);
         if (caps.allow_sysmem_fallback) {
             strategy.add(MemoryPropertyPresets.HostVisibleCoherent);
@@ -412,6 +455,14 @@ test "memory: helper predicates reflect caps and access paths" {
     caps.disable_host_visible_vidmem = true;
     try std.testing.expect(!caps.supportsRebar());
 
+    caps.disable_host_visible_vidmem = false;
+    caps.has_rebar = false;
+    try std.testing.expect(!caps.supportsRebar());
+    const small_bar_strategy = buildDeviceMemoryStrategy(&caps);
+    try std.testing.expectEqual(@as(usize, 1), small_bar_strategy.count);
+    try std.testing.expect(small_bar_strategy.flags[0].device_local);
+    try std.testing.expect(!small_bar_strategy.flags[0].host_visible);
+
     const host_visible = MemoryPropertyPresets.HostVisibleCoherent.toInt();
     const device_local = MemoryPropertyPresets.DeviceLocal.toInt();
 
@@ -451,4 +502,54 @@ test "memory: strategy helpers preserve order and empty matches" {
     var matches = try findMemoryProperties(&mem_props, &mem_req, MemoryPropertyPresets.DeviceLocal, allocator);
     defer matches.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), matches.items.len);
+}
+
+test "memory: detectRebar distinguishes small PCIe BAR from full ReBAR" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    const mib: u64 = 1024 * 1024;
+
+    // Small 256 MiB BAR listed FIRST before 8 GiB VRAM must NOT report full ReBAR.
+    var small_bar: PhysicalDeviceMemoryProperties = std.mem.zeroes(PhysicalDeviceMemoryProperties);
+    small_bar.memory_heap_count = 2;
+    small_bar.memory_heaps[0] = .{ .size = 8 * gib, .flags = .{ .device_local = true } };
+    small_bar.memory_heaps[1] = .{ .size = 256 * mib, .flags = .{ .device_local = true } };
+    small_bar.memory_type_count = 2;
+    small_bar.memory_types[0] = .{ .property_flags = MemoryPropertyPresets.DeviceLocalHostVisible, .heap_index = 1 };
+    small_bar.memory_types[1] = .{ .property_flags = MemoryPropertyPresets.DeviceLocal, .heap_index = 0 };
+    const small_info = detectRebar(&small_bar);
+    try std.testing.expect(!small_info.has_full_rebar);
+    try std.testing.expectEqual(@as(u64, 256 * mib), small_info.bar_size_bytes);
+
+    // Shared 16 GiB VRAM heap exposes full ReBAR.
+    var shared_rebar: PhysicalDeviceMemoryProperties = std.mem.zeroes(PhysicalDeviceMemoryProperties);
+    shared_rebar.memory_heap_count = 1;
+    shared_rebar.memory_heaps[0] = .{ .size = 16 * gib, .flags = .{ .device_local = true } };
+    shared_rebar.memory_type_count = 2;
+    shared_rebar.memory_types[0] = .{ .property_flags = MemoryPropertyPresets.DeviceLocal, .heap_index = 0 };
+    shared_rebar.memory_types[1] = .{ .property_flags = MemoryPropertyPresets.DeviceLocalHostVisible, .heap_index = 0 };
+    const shared_info = detectRebar(&shared_rebar);
+    try std.testing.expect(shared_info.has_full_rebar);
+    try std.testing.expectEqual(@as(u64, 16 * gib), shared_info.bar_size_bytes);
+
+    // Separate BAR heap >= 90% of largest VRAM heap still counts as full ReBAR.
+    var separate_rebar: PhysicalDeviceMemoryProperties = std.mem.zeroes(PhysicalDeviceMemoryProperties);
+    separate_rebar.memory_heap_count = 2;
+    separate_rebar.memory_heaps[0] = .{ .size = 16 * gib, .flags = .{ .device_local = true } };
+    separate_rebar.memory_heaps[1] = .{ .size = 15 * gib, .flags = .{ .device_local = true } };
+    separate_rebar.memory_type_count = 2;
+    separate_rebar.memory_types[0] = .{ .property_flags = MemoryPropertyPresets.DeviceLocal, .heap_index = 0 };
+    separate_rebar.memory_types[1] = .{ .property_flags = MemoryPropertyPresets.DeviceLocalHostVisible, .heap_index = 1 };
+    const separate_info = detectRebar(&separate_rebar);
+    try std.testing.expect(separate_info.has_full_rebar);
+    try std.testing.expectEqual(@as(u64, 15 * gib), separate_info.bar_size_bytes);
+
+    // Host-only heaps report no ReBAR and 0 BAR size.
+    var no_vram: PhysicalDeviceMemoryProperties = std.mem.zeroes(PhysicalDeviceMemoryProperties);
+    no_vram.memory_heap_count = 1;
+    no_vram.memory_heaps[0] = .{ .size = 16 * gib, .flags = .{} };
+    no_vram.memory_type_count = 1;
+    no_vram.memory_types[0] = .{ .property_flags = MemoryPropertyPresets.HostVisibleCoherent, .heap_index = 0 };
+    const no_vram_info = detectRebar(&no_vram);
+    try std.testing.expect(!no_vram_info.has_full_rebar);
+    try std.testing.expectEqual(@as(u64, 0), no_vram_info.bar_size_bytes);
 }

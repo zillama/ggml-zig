@@ -121,6 +121,49 @@ pub const SuballocError = error{
 
 const default_initial_slab_bytes: u64 = 16 * 1024 * 1024;
 const min_retry_slab_bytes: u64 = 4 * 1024 * 1024;
+pub const HeapBudgetSource = struct {
+    vki: ?vk_mod.InstanceWrapper = null,
+    physical_device: vk.PhysicalDevice = .null_handle,
+    memory_budget_supported: bool = false,
+    heap_index: u32 = 0,
+
+    fn queryFreeBytes(self: HeapBudgetSource) ?u64 {
+        if (!self.memory_budget_supported or self.physical_device == .null_handle) return null;
+        const vki = self.vki orelse return null;
+
+        var mem_props2: vk.PhysicalDeviceMemoryProperties2 = std.mem.zeroes(vk.PhysicalDeviceMemoryProperties2);
+        mem_props2.s_type = .physical_device_memory_properties_2;
+        var membudget_props: vk.PhysicalDeviceMemoryBudgetPropertiesEXT = std.mem.zeroes(vk.PhysicalDeviceMemoryBudgetPropertiesEXT);
+        membudget_props.s_type = .physical_device_memory_budget_properties_ext;
+        mem_props2.p_next = &membudget_props;
+
+        if (vki.dispatch.vkGetPhysicalDeviceMemoryProperties2) |f| {
+            f(self.physical_device, &mem_props2);
+        } else if (vki.dispatch.vkGetPhysicalDeviceMemoryProperties2KHR) |f| {
+            f(self.physical_device, &mem_props2);
+        } else {
+            return null;
+        }
+
+        const idx: usize = @intCast(self.heap_index);
+        if (idx >= mem_props2.memory_properties.memory_heap_count or idx >= membudget_props.heap_budget.len) {
+            return null;
+        }
+        const budget = membudget_props.heap_budget[idx];
+        const usage = membudget_props.heap_usage[idx];
+        return if (budget > usage) budget - usage else 0;
+    }
+};
+
+fn clampSlabSizeToBudget(slab_size: u64, min_slab_size: u64, eff_align: u64, heap_free_bytes: ?u64) ?u64 {
+    const free_bytes = heap_free_bytes orelse return slab_size;
+    if (free_bytes < min_slab_size) return null;
+    if (free_bytes >= slab_size) return slab_size;
+    const align_val: u64 = @max(1, eff_align);
+    const aligned_free = free_bytes - (free_bytes % align_val);
+    if (aligned_free < min_slab_size) return null;
+    return aligned_free;
+}
 
 pub fn alignUp(value: u64, alignment: u64) ?u64 {
     if (alignment <= 1) return value;
@@ -199,6 +242,7 @@ pub const MemorySuballocator = struct {
         req_alignment: u64,
         non_coherent_atom_size: u64,
         max_slab_bytes: u64,
+        budget_source: HeapBudgetSource,
     ) SuballocError!?Allocation {
         if (!shouldSuballocate(req_size, max_slab_bytes)) return null;
 
@@ -230,8 +274,10 @@ pub const MemorySuballocator = struct {
             }
         }
 
-        var slab_size = alignUp(progressiveSlabSize(matching_slabs, aligned_size, max_slab_bytes), eff_align) orelse return null;
-        const min_slab_size = alignUp(@max(aligned_size *| 2, min_retry_slab_bytes), eff_align) orelse slab_size;
+        const min_retry = @min(min_retry_slab_bytes, max_slab_bytes);
+        const min_slab_size = alignUp(@max(aligned_size *| 2, min_retry), eff_align) orelse return null;
+        const target_slab_size = alignUp(progressiveSlabSize(matching_slabs, aligned_size, max_slab_bytes), eff_align) orelse return null;
+        var slab_size = clampSlabSizeToBudget(target_slab_size, min_slab_size, eff_align, budget_source.queryFreeBytes()) orelse return null;
 
         const mem_priority_info = vk.MemoryPriorityAllocateInfoEXT{ .priority = 1.0 };
         var mem_flags_info = vk.MemoryAllocateFlagsInfo{
@@ -372,4 +418,13 @@ test "suballocation threshold and progressive slab sizing" {
     try std.testing.expectEqual(@as(u64, 64 * 1024 * 1024), progressiveSlabSize(5, 4096, 64 * 1024 * 1024));
     try std.testing.expectEqual(@as(u64, 128 * 1024 * 1024), progressiveSlabSize(3, 4096, 256 * 1024 * 1024));
     try std.testing.expectEqual(@as(u64, 8 * 1024 * 1024), progressiveSlabSize(0, 4096, 8 * 1024 * 1024));
+}
+
+test "clampSlabSizeToBudget respects free budget and alignment" {
+    const mib: u64 = 1024 * 1024;
+    try std.testing.expectEqual(@as(?u64, 16 * mib), clampSlabSizeToBudget(16 * mib, 4 * mib, 4096, null));
+    try std.testing.expectEqual(@as(?u64, 16 * mib), clampSlabSizeToBudget(16 * mib, 4 * mib, 4096, 64 * mib));
+    try std.testing.expectEqual(@as(?u64, 10 * mib), clampSlabSizeToBudget(16 * mib, 4 * mib, 4096, 10 * mib + 123));
+    try std.testing.expectEqual(@as(?u64, null), clampSlabSizeToBudget(16 * mib, 4 * mib, 4096, 4 * mib - 1));
+    try std.testing.expectEqual(@as(?u64, null), clampSlabSizeToBudget(16 * mib, 4 * mib, 4096, 0));
 }

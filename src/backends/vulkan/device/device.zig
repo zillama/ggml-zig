@@ -74,6 +74,8 @@ pub const VkDevice = struct {
     subgroup_size_log2: u32 = 5, // floor(log2(subgroup_size))
     shader_core_count: u32 = 0, // from SM builtins or AMD shader core props
     uma: bool = false, // unified memory architecture (integrated GPU)
+    rebar: bool = false, // discrete GPU with full-size host-visible VRAM BAR
+    bar_size_bytes: u64 = 0, // largest DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT heap
     prefer_host_memory: bool = false, // GGML_VK_PREFER_HOST_MEMORY
     float_controls_rte_fp16: bool = false, // shaderRoundingModeRTEFloat16
 

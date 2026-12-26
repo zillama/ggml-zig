@@ -1269,6 +1269,7 @@ pub const BufferContext = struct {
         // Ported behavior: pick a fallback chain based on device/env toggles.
         const caps = memory.DeviceMemoryCapabilities{
             .uma = dev.uma,
+            .has_rebar = dev.rebar,
             .prefer_host_memory = dev.prefer_host_memory,
             .disable_host_visible_vidmem = dev.disable_host_visible_vidmem,
             .allow_sysmem_fallback = dev.allow_sysmem_fallback,

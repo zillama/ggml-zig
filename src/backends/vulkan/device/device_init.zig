@@ -17,6 +17,7 @@ const queue_mod = @import("queue.zig");
 const constants = @import("../core/constants.zig");
 const env = @import("../env.zig");
 const descriptor = @import("../pipeline/descriptor.zig");
+const memory = @import("../memory/memory.zig");
 
 fn vkBoolToBool(v: anytype) bool {
     return switch (@typeInfo(@TypeOf(v))) {
@@ -1306,7 +1307,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     device.subgroup_size_log2 = 5;
 
     // Populate memory heap device-local flags (used for budget-based reporting)
-    const mem_props = vki.getPhysicalDeviceMemoryProperties(physical_device);
+    const mem_props = device.memory_properties;
     device.memory_heap_count = mem_props.memory_heap_count;
     for (0..@as(usize, mem_props.memory_heap_count)) |i| {
         const heap = mem_props.memory_heaps[i];
@@ -1314,6 +1315,10 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
             device.memory_heap_device_local[i] = heap.flags.device_local;
         }
     }
+
+    const rebar_info = memory.detectRebar(&mem_props);
+    device.rebar = !device.uma and rebar_info.has_full_rebar;
+    device.bar_size_bytes = rebar_info.bar_size_bytes;
 
     // Populate accurate properties/features and compute derived caps.
     try queryDeviceCaps(device, vki, physical_device);
@@ -1811,11 +1816,28 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
         // Continue without vendored shaders - compiled shaders will still work.
     };
 
-    std.log.info("ggml_vulkan: Initialized device {}: {s} ({s})", .{
-        idx,
-        device.getName(),
-        @tagName(device.architecture),
-    });
+    std.log.info(
+        "ggml_vulkan: Initialized device {}: {s} ({s}, driver={s}, arch={s}, uma={}, rebar={}, bar_mb={}, fp16={}, bf16={}, sg={} ({}..{}), coopmat={}, int_dot={}, single_queue={}, mem_budget={})",
+        .{
+            idx,
+            device.getName(),
+            device_name,
+            device.getDriverName(),
+            @tagName(device.architecture),
+            device.uma,
+            device.rebar,
+            device.bar_size_bytes / (1024 * 1024),
+            device.fp16,
+            device.bf16,
+            device.subgroup_size,
+            device.subgroup_min_size,
+            device.subgroup_max_size,
+            device.coopmat_support,
+            device.integer_dot_product,
+            device.single_queue,
+            device.memory_budget_supported,
+        },
+    );
 
     return device;
 }

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const memory = @import("memory.zig");
+const suballocator_mod = @import("suballocator.zig");
 const vk_mod = @import("../core/vk.zig");
 const vk = vk_mod.vk;
 const device_mod = @import("../device/device.zig");
@@ -1310,6 +1311,13 @@ pub fn createBuffer(
                 else
                     dev.suballoc_slab_max_bytes;
                 const atom_size: u64 = @as(u64, @intCast(dev.properties.limits.non_coherent_atom_size));
+                const heap_index = mem_props.memory_types[type_idx].heap_index;
+                const budget_source = suballocator_mod.HeapBudgetSource{
+                    .vki = dev.vki,
+                    .physical_device = dev.physical_device,
+                    .memory_budget_supported = dev.memory_budget_supported,
+                    .heap_index = heap_index,
+                };
                 const sub_opt = dev.suballocator.tryAllocate(
                     vkd,
                     dev.device,
@@ -1322,6 +1330,7 @@ pub fn createBuffer(
                     mem_req.alignment,
                     atom_size,
                     slab_cap,
+                    budget_source,
                 ) catch |err| switch (err) {
                     error.DeviceLost => return BufferError.DeviceLost,
                 };
@@ -1509,29 +1518,14 @@ pub fn createBufferDevice(
     dev: *device_mod.VkDevice,
     size: u64,
 ) BufferError!*VkBuffer {
-    var strategy = memory.MemoryAllocationStrategy.init();
-
-    if (dev.prefer_host_memory) {
-        // Integrated GPU: prefer host visible memory first
-        strategy.add(memory.MemoryPropertyPresets.HostVisibleCoherent);
-        strategy.add(memory.MemoryPropertyPresets.DeviceLocal);
-    } else if (dev.uma) {
-        // UMA: prefer device local, fallback to host
-        strategy.add(memory.MemoryPropertyPresets.DeviceLocal);
-        strategy.add(memory.MemoryPropertyPresets.HostVisibleCoherent);
-    } else if (dev.disable_host_visible_vidmem) {
-        // Disable BAR: device local only, maybe sysmem fallback
-        strategy.add(memory.MemoryPropertyPresets.DeviceLocal);
-        if (dev.allow_sysmem_fallback) {
-            strategy.add(memory.MemoryPropertyPresets.HostVisibleCoherent);
-        }
-    } else {
-        // Default (with rebar): try device+host first, then device, then host
-        strategy.add(memory.MemoryPropertyPresets.DeviceLocalHostVisible);
-        strategy.add(memory.MemoryPropertyPresets.DeviceLocal);
-        strategy.add(memory.MemoryPropertyPresets.HostVisibleCoherent);
-    }
-
+    const caps = memory.DeviceMemoryCapabilities{
+        .uma = dev.uma,
+        .has_rebar = dev.rebar,
+        .prefer_host_memory = dev.prefer_host_memory,
+        .disable_host_visible_vidmem = dev.disable_host_visible_vidmem,
+        .allow_sysmem_fallback = dev.allow_sysmem_fallback,
+    };
+    const strategy = memory.buildDeviceMemoryStrategy(&caps);
     return createBuffer(allocator, dev, size, &strategy);
 }
 
