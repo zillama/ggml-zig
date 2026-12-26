@@ -707,14 +707,14 @@ pub fn create_pipeline_from_shader(
     const u32_count: usize = shader_data.data.len / @sizeOf(u32);
     var tmp_u32: ?[]u32 = null;
     const spv_u32: []const u32 = blk: {
-        if ((@intFromPtr(shader_data.data.ptr) & (@alignOf(u32) - 1)) == 0) {
+        if (std.mem.isAligned(@intFromPtr(shader_data.data.ptr), @alignOf(u32))) {
             const ptr: [*]const u32 = @ptrCast(@alignCast(shader_data.data.ptr));
             break :blk ptr[0..u32_count];
         }
 
         const owned = try allocator.alignedAlloc(
             u32,
-            comptime @fromBackingInt(@intCast(std.math.log2_int(usize, @as(usize, @alignOf(u32))))),
+            comptime std.mem.Alignment.fromByteUnits(@alignOf(u32)),
             u32_count,
         );
         tmp_u32 = owned;

@@ -134,8 +134,54 @@ fn hashMatVecKey(dev_idx: usize, fields: []const u32) u64 {
     return hasher.final();
 }
 
+const TopkMoeKey = packed struct(u32) {
+    mode: u2,
+    pipeline_log2: u30,
+};
+
+const SolveTriKey = packed struct(u64) {
+    k: u32,
+    n: u32,
+};
+
+const TypePairKey = packed struct(u64) {
+    second: u32,
+    first: u32,
+};
+
+const BinaryElementwiseKey = packed struct(u64) {
+    used_rte: u8,
+    dst_type: u8,
+    src1_type: u8,
+    src0_type: u8,
+    op: u32,
+};
+
+const UnaryElementwiseKey = packed struct(u64) {
+    used_rte: u16,
+    dst_type: u16,
+    src_type: u16,
+    unary_op: u16,
+};
+
+const SetRowsKey = packed struct(u64) {
+    use_rte: u1,
+    idx_type: u31,
+    dst_type: u32,
+};
+
+const QuantizeQ8_1Key = packed struct(u64) {
+    subgroup_size: u32,
+    use_subgroup: u1,
+    can_pin: u1,
+    _pad: u30 = 0,
+};
+
 fn topkMoePipelineKey(pipeline_log2: u32, mode: ops.TopkMoeMode) u32 {
-    return (pipeline_log2 << 2) | @backingInt(mode);
+    return @bitCast(TopkMoeKey{
+        .mode = @intCast(@backingInt(mode)),
+        .pipeline_log2 = @intCast(pipeline_log2),
+    });
 }
 
 fn topkMoeModeSuffix(mode: ops.TopkMoeMode) []const u8 {
@@ -148,7 +194,7 @@ fn topkMoeModeSuffix(mode: ops.TopkMoeMode) []const u8 {
 }
 
 fn solveTriPipelineKey(n: u32, k: u32) u64 {
-    return (@as(u64, n) << 32) | k;
+    return @bitCast(SolveTriKey{ .k = k, .n = n });
 }
 
 // ============================================================================
@@ -630,12 +676,18 @@ pub const PipelineRegistry = struct {
 
         const want_rte = dev.float_controls_rte_fp16 and
             (src0_type == .f16 or src1_type == .f16 or dst_type == .f16);
-        const key_base: u64 = (@as(u64, @backingInt(op)) << 32) |
-            (@as(u64, @backingInt(src0_type)) << 24) |
-            (@as(u64, @backingInt(src1_type)) << 16) |
-            (@as(u64, @backingInt(dst_type)) << 8);
+        const key_base_struct = BinaryElementwiseKey{
+            .used_rte = 0,
+            .dst_type = @intCast(@backingInt(dst_type)),
+            .src1_type = @intCast(@backingInt(src1_type)),
+            .src0_type = @intCast(@backingInt(src0_type)),
+            .op = @backingInt(op),
+        };
+        const key_base: u64 = @bitCast(key_base_struct);
         if (want_rte) {
-            if (self.dynamic_pipelines.binary_elementwise.get(key_base | 1)) |p| return p;
+            var key_rte = key_base_struct;
+            key_rte.used_rte = 1;
+            if (self.dynamic_pipelines.binary_elementwise.get(@bitCast(key_rte))) |p| return p;
         }
         if (self.dynamic_pipelines.binary_elementwise.get(key_base)) |p| return p;
 
@@ -651,7 +703,9 @@ pub const PipelineRegistry = struct {
             rte_buf[0..],
         ) orelse return null;
 
-        const key: u64 = key_base | resolved.used_rte;
+        var final_key = key_base_struct;
+        final_key.used_rte = @intCast(resolved.used_rte);
+        const key: u64 = @bitCast(final_key);
         var spec = shader.SpecializationConstants.init(self.allocator);
         defer spec.deinit();
         try spec.append(@as(u32, 0));
@@ -2030,9 +2084,16 @@ pub const PipelineRegistry = struct {
             dev.subgroup_require_full_support and
             (!dev.subgroup_size_control or can_pin) and
             dev.fitsComputeWorkgroupX(subgroup_size, if (can_pin) subgroup_size else 0);
-        const key_pin: u64 = @as(u64, @intFromBool(can_pin)) << 33;
-        const key_subgroup: u64 = key_pin | (@as(u64, 1) << 32) | subgroup_size;
-        const key_base: u64 = key_pin | subgroup_size;
+        const key_base: u64 = @bitCast(QuantizeQ8_1Key{
+            .subgroup_size = subgroup_size,
+            .use_subgroup = 0,
+            .can_pin = @intFromBool(can_pin),
+        });
+        const key_subgroup: u64 = @bitCast(QuantizeQ8_1Key{
+            .subgroup_size = subgroup_size,
+            .use_subgroup = 1,
+            .can_pin = @intFromBool(can_pin),
+        });
         if (want_subgroup) {
             if (self.dynamic_pipelines.quantize_q8_1.get(key_subgroup)) |pipeline_ptr| {
                 return pipeline_ptr;
@@ -2149,7 +2210,10 @@ pub const PipelineRegistry = struct {
     ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
         if (src0_type != .f16 or src1_type != .f32) return null;
 
-        const key: u64 = (@as(u64, @backingInt(src0_type)) << 32) | (@as(u64, @backingInt(src1_type)));
+        const key: u64 = @bitCast(TypePairKey{
+            .second = @backingInt(src1_type),
+            .first = @backingInt(src0_type),
+        });
 
         if (self.dynamic_pipelines.mul_mat_vec_nc.get(key)) |pipeline_ptr| {
             return pipeline_ptr;
@@ -2457,7 +2521,10 @@ pub const PipelineRegistry = struct {
             }
         }
 
-        const key: u64 = (@as(u64, @backingInt(src_type)) << 32) | @as(u64, @backingInt(dst_type));
+        const key: u64 = @bitCast(TypePairKey{
+            .second = @backingInt(dst_type),
+            .first = @backingInt(src_type),
+        });
 
         if (self.dynamic_pipelines.get_rows.get(key)) |pipeline_ptr| {
             return pipeline_ptr;
@@ -2511,9 +2578,11 @@ pub const PipelineRegistry = struct {
     ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
         const use_rte = dev.float_controls_rte_fp16;
 
-        const key: u64 = (@as(u64, @backingInt(dst_type)) << 32) |
-            (@as(u64, @backingInt(idx_type)) << 1) |
-            @as(u64, if (use_rte) 1 else 0);
+        const key: u64 = @bitCast(SetRowsKey{
+            .use_rte = @intFromBool(use_rte),
+            .idx_type = @intCast(@backingInt(idx_type)),
+            .dst_type = @backingInt(dst_type),
+        });
 
         if (self.dynamic_pipelines.set_rows.get(key)) |pipeline_ptr| {
             return pipeline_ptr;
@@ -2565,11 +2634,17 @@ pub const PipelineRegistry = struct {
         const src_name = supportedTypeName(src_type) orelse return null;
         const dst_name = supportedTypeName(dst_type) orelse return null;
         const want_rte = (src_type == .f16 or dst_type == .f16) and dev.float_controls_rte_fp16;
-        const key_base: u64 = (@as(u64, @backingInt(unary_op)) << 48) |
-            (@as(u64, @backingInt(src_type)) << 32) |
-            (@as(u64, @backingInt(dst_type)) << 16);
+        const key_base_struct = UnaryElementwiseKey{
+            .used_rte = 0,
+            .dst_type = @intCast(@backingInt(dst_type)),
+            .src_type = @intCast(@backingInt(src_type)),
+            .unary_op = @intCast(@backingInt(unary_op)),
+        };
+        const key_base: u64 = @bitCast(key_base_struct);
         if (want_rte) {
-            if (self.dynamic_pipelines.unary_elementwise.get(key_base | 1)) |p| return p;
+            var key_rte = key_base_struct;
+            key_rte.used_rte = 1;
+            if (self.dynamic_pipelines.unary_elementwise.get(@bitCast(key_rte))) |p| return p;
         }
         if (self.dynamic_pipelines.unary_elementwise.get(key_base)) |p| return p;
 
@@ -2593,8 +2668,9 @@ pub const PipelineRegistry = struct {
         };
         if (chosen_name.len == 0) return null;
 
-        const used_rte: u64 = if (want_rte and std.mem.eql(u8, chosen_name, shader_name)) 1 else 0;
-        const key: u64 = key_base | used_rte;
+        var final_key = key_base_struct;
+        final_key.used_rte = @intFromBool(want_rte and std.mem.eql(u8, chosen_name, shader_name));
+        const key: u64 = @bitCast(final_key);
 
         var spec = shader.SpecializationConstants.init(self.allocator);
         defer spec.deinit();
@@ -2738,10 +2814,8 @@ pub const PipelineRegistry = struct {
         if (batch_n_u64 == 0) return null;
         const batch_n: u32 = @intCast(batch_n_u64);
 
-        var block_size: u32 = 128;
-        while (block_size < k) : (block_size <<= 1) {
-            if (block_size >= max_workgroup_size) return null;
-        }
+        const target_block: u32 = @max(@as(u32, 128), k);
+        const block_size: u32 = std.math.ceilPowerOfTwo(u32, target_block) catch return null;
         if (block_size > max_workgroup_size) return null;
 
         var name_buf: [96]u8 = undefined;
@@ -4360,4 +4434,40 @@ test "pipeline_registry: lazy matmul_f16 and matmul_id attempted masks are idemp
     reg.destroyPipelines();
     try std.testing.expect(!reg.matmul_f16_input_attempted[mxfp4_idx]);
     try std.testing.expect(!reg.matmul_id_attempted[1][mxfp4_idx]);
+}
+
+test "pipeline_registry: packed dynamic key layouts match bit shifts" {
+    try std.testing.expectEqual((@as(u32, 5) << 2) | 2, topkMoePipelineKey(5, .late_softmax));
+    try std.testing.expectEqual((@as(u64, 17) << 32) | 9, solveTriPipelineKey(17, 9));
+
+    const bin_key: u64 = @bitCast(BinaryElementwiseKey{
+        .used_rte = 1,
+        .dst_type = 2,
+        .src1_type = 3,
+        .src0_type = 4,
+        .op = 5,
+    });
+    try std.testing.expectEqual((@as(u64, 5) << 32) | (@as(u64, 4) << 24) | (@as(u64, 3) << 16) | (@as(u64, 2) << 8) | 1, bin_key);
+
+    const unary_key: u64 = @bitCast(UnaryElementwiseKey{
+        .used_rte = 1,
+        .dst_type = 2,
+        .src_type = 3,
+        .unary_op = 4,
+    });
+    try std.testing.expectEqual((@as(u64, 4) << 48) | (@as(u64, 3) << 32) | (@as(u64, 2) << 16) | 1, unary_key);
+
+    const set_rows_key: u64 = @bitCast(SetRowsKey{
+        .use_rte = 1,
+        .idx_type = 3,
+        .dst_type = 7,
+    });
+    try std.testing.expectEqual((@as(u64, 7) << 32) | (@as(u64, 3) << 1) | 1, set_rows_key);
+
+    const q8_key: u64 = @bitCast(QuantizeQ8_1Key{
+        .subgroup_size = 32,
+        .use_subgroup = 1,
+        .can_pin = 1,
+    });
+    try std.testing.expectEqual((@as(u64, 1) << 33) | (@as(u64, 1) << 32) | 32, q8_key);
 }

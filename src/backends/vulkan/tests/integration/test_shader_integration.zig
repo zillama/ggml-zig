@@ -75,7 +75,7 @@ test "shader data u32 slice conversion" {
         .source = .compiled,
     };
 
-    const u32_slice = shader.asU32Slice();
+    const u32_slice = shader.asU32Slice() orelse return error.TestUnexpectedResult;
 
     // Verify conversion
     try std.testing.expect(u32_slice.len == spv_data.len / 4);

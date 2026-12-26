@@ -28,7 +28,7 @@ pub const ggml_cgraph_eval_order = graph.ggml_cgraph_eval_order;
 pub const GGML_MEM_ALIGN = types.GGML_MEM_ALIGN;
 // Alignment to use when allocating tensor headers/data so casts to `ggml_tensor_struct`
 // remain valid across allocators.
-pub const GGML_TENSOR_ALIGNMENT: std.mem.Alignment = @as(std.mem.Alignment, @fromBackingInt(@intCast(std.math.log2_int(usize, @alignOf(ggml_tensor_struct)))));
+pub const GGML_TENSOR_ALIGNMENT: std.mem.Alignment = .fromByteUnits(@alignOf(ggml_tensor_struct));
 // Raw alignment value for use in aligned slice types
 pub const GGML_TENSOR_ALIGN_VALUE: comptime_int = @alignOf(ggml_tensor_struct);
 
@@ -1262,7 +1262,7 @@ pub const ggml_context_struct = struct {
         std.debug.assert(a.is_contiguous());
 
         const result = if (inplace) try ctx.view_tensor(a) else try ctx.dup_tensor(a);
-        result.*.op_params[0] = @as(i32, @bitCast(@as(u32, @bitCast(value))));
+        result.*.op_params[0] = @bitCast(value);
         result.*.op = ggml_op.FILL;
         result.*.src[0] = a;
         return result;

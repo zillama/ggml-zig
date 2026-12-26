@@ -178,6 +178,7 @@ pub fn dispatchUnary(
     const s0 = src0 orelse return OpError.InvalidTensor;
 
     // Get unary op type from dst.op_params[0]
+    if (dst.op_params[0] < 0) return OpError.InvalidType;
     const unary_op: u32 = @intCast(dst.op_params[0]);
 
     // Map unary op to GGML op enum
@@ -324,17 +325,17 @@ pub fn dispatchGlu(
     // mode: 0=normal, 1=swapped, 2=split
     const mode: u32 = if (split) 2 else if (swapped) 1 else 0;
 
+    const ne = h.tensorNElements(dst);
+    const elements = h.calcStandardElements(ne);
+
     var pc = push_constants.GluPushConstants{
-        .ne = @intCast(h.tensorNElements(dst)),
+        .N = @intCast(ne),
         .ne00 = @intCast(s0.dims[0]),
-        .ne0 = @intCast(dst.dims[0]),
+        .ne20 = @intCast(dst.dims[0]),
         .mode = mode,
         .alpha = alpha,
         .limit = limit,
     };
-
-    const ne = h.tensorNElements(dst);
-    const elements = h.calcStandardElements(ne);
 
     const pip = h.getPipelineForOp(ctx, .glu, h.toVkType(s0.type_), h.toVkType(dst.type_)) orelse {
         return OpError.NoPipeline;

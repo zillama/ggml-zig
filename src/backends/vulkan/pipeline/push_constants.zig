@@ -229,17 +229,25 @@ pub const OpPushConstants = extern struct {
     param2: f32 = 0.0,
 };
 
-// struct vk_op_glu_push_constants
+// struct vk_op_glu_push_constants (matches shaders/src/glu_head.glsl, 24 bytes)
 pub const OpGluPushConstants = extern struct {
     N: u32 = 0,
-    ne: u32 = 0,
-    ne0: u32 = 0,
     ne00: u32 = 0,
     ne20: u32 = 0,
     mode: u32 = 0, // 0: default, 1: swapped, 2: split
     alpha: f32 = 0.0, // for swiglu_oai
     limit: f32 = 0.0,
 };
+
+comptime {
+    std.debug.assert(@sizeOf(OpGluPushConstants) == 24);
+    std.debug.assert(@offsetOf(OpGluPushConstants, "N") == 0);
+    std.debug.assert(@offsetOf(OpGluPushConstants, "ne00") == 4);
+    std.debug.assert(@offsetOf(OpGluPushConstants, "ne20") == 8);
+    std.debug.assert(@offsetOf(OpGluPushConstants, "mode") == 12);
+    std.debug.assert(@offsetOf(OpGluPushConstants, "alpha") == 16);
+    std.debug.assert(@offsetOf(OpGluPushConstants, "limit") == 20);
+}
 
 // Alias for compatibility
 pub const GluPushConstants = OpGluPushConstants;
@@ -734,10 +742,7 @@ pub fn initFastdivValues(d: u32) struct { mp: u32, L: u32 } {
     if (d == 0) return .{ .mp = 0, .L = 0 };
 
     // Compute L = ceil(log2(d))
-    var L: u32 = 0;
-    while (L < 32 and (@as(u32, 1) << @intCast(L)) < d) {
-        L += 1;
-    }
+    const L: u32 = std.math.log2_int_ceil(u32, d);
 
     // mp = (2^32 * (2^L - d)) / d + 1
     const two_power_L: u64 = @as(u64, 1) << @intCast(L);

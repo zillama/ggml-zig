@@ -37,8 +37,11 @@ pub const ShaderData = struct {
         return true;
     }
 
-    /// Get SPIR-V data as u32 slice for Vulkan API
-    pub fn asU32Slice(self: *const ShaderData) []const u32 {
+    /// Get SPIR-V data as u32 slice when length and pointer are 4-byte aligned.
+    pub fn asU32Slice(self: *const ShaderData) ?[]const u32 {
+        if (self.data.len % 4 != 0 or !std.mem.isAligned(@intFromPtr(self.data.ptr), @alignOf(u32))) {
+            return null;
+        }
         const ptr: [*]const u32 = @ptrCast(@alignCast(self.data.ptr));
         return ptr[0 .. self.data.len / 4];
     }

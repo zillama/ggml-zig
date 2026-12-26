@@ -31,7 +31,7 @@ const utils = @import("../utils.zig");
 /// Convert ggml_type to Vulkan GgmlType
 /// The main tensor uses ggml_type (i32-based enum) but Vulkan backend uses GgmlType (u32-based)
 fn toVkType(t: @import("../../../types.zig").ggml_type) ops.GgmlType {
-    return @fromBackingInt(@intCast(@as(u32, @intCast(@backingInt(t)))));
+    return ops.GgmlType.fromGgmlType(t);
 }
 
 // ============================================================================
@@ -2157,7 +2157,7 @@ fn dispatchTopkMoe(ctx: *GraphComputeContext, cgraph: *const ComputationGraph, n
     }
 
     const n_experts: u32 = @intCast(logits.dims[0]);
-    if (n_experts == 0 or (n_experts & (n_experts - 1)) != 0) {
+    if (!std.math.isPowerOfTwo(n_experts)) {
         return GraphComputeError.DispatchFailed;
     }
 

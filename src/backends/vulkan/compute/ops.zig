@@ -207,11 +207,13 @@ pub const GgmlScaleMode = enum(u32) {
     bicubic = 2,
 };
 
-/// ROPE mode flags
+/// ROPE mode flags (mirrors `types.ggml_rope_type`).
 pub const RopeType = struct {
-    pub const NEOX: u32 = 0x1;
-    pub const MROPE: u32 = 0x10;
-    pub const VISION: u32 = 0x11; // MROPE | NEOX
+    pub const NORMAL: u32 = @intCast(@backingInt(ggml_types.ggml_rope_type.NORMAL));
+    pub const NEOX: u32 = @intCast(@backingInt(ggml_types.ggml_rope_type.NEOX));
+    pub const MROPE: u32 = @intCast(@backingInt(ggml_types.ggml_rope_type.MROPE));
+    pub const VISION: u32 = @intCast(@backingInt(ggml_types.ggml_rope_type.VISION));
+    pub const IMROPE: u32 = @intCast(@backingInt(ggml_types.ggml_rope_type.IMROPE));
 
     /// Check if mode is NeoX style
     pub fn isNeox(mode: u32) bool {
@@ -225,7 +227,7 @@ pub const RopeType = struct {
 
     /// Check if mode is vision rope
     pub fn isVision(mode: u32) bool {
-        return mode == VISION;
+        return (mode & VISION) == VISION;
     }
 };
 
@@ -235,6 +237,13 @@ pub const RopeType = struct {
 
 /// GGML tensor data types
 pub const GgmlType = enum(u32) {
+    /// Map from `types.ggml_type` to the Vulkan backend enum.
+    pub fn fromGgmlType(t: ggml_types.ggml_type) GgmlType {
+        const raw = @backingInt(t);
+        std.debug.assert(raw >= 0);
+        return @fromBackingInt(@intCast(raw));
+    }
+
     /// Map to `types.ggml_type`, returning null for removed repacked variants and `count`.
     pub fn toGgmlType(self: GgmlType) ?ggml_types.ggml_type {
         return switch (self) {

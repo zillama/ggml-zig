@@ -125,7 +125,7 @@ pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
     }
 
     const api_ver_12: u32 = @bitCast(vk_mod.API_VERSION_1_2);
-    if (@as(u32, @bitCast(api_version)) < api_ver_12) {
+    if (api_version < api_ver_12) {
         std.log.err("ggml_vulkan: Error: Vulkan 1.2 required (found {}.{})", .{
             (api_version >> 22) & 0x7F,
             (api_version >> 12) & 0x3FF,

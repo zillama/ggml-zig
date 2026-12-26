@@ -117,14 +117,17 @@ pub const SubgroupConfig = struct {
     fn determineSupportedSizes(dev: *const device_mod.VkDevice) u32 {
         var sizes: u32 = 0;
         if (dev.subgroup_size_control) {
-            // Query actual supported sizes
+            if (dev.subgroup_min_size == 0) return 0;
+            // Query actual supported sizes without looping past u32 bit width.
             var test_size: u32 = dev.subgroup_min_size;
-            while (test_size <= dev.subgroup_max_size) : (test_size *= 2) {
-                sizes |= (@as(u32, 1) << @intCast(@ctz(test_size)));
+            while (test_size <= dev.subgroup_max_size) {
+                sizes |= @as(u32, 1) << std.math.log2_int(u32, test_size);
+                if (test_size > std.math.maxInt(u32) / 2) break;
+                test_size *= 2;
             }
-        } else {
+        } else if (dev.subgroup_size > 0) {
             // Only optimal size supported
-            sizes = @as(u32, 1) << @intCast(@ctz(dev.subgroup_size));
+            sizes = @as(u32, 1) << std.math.log2_int(u32, dev.subgroup_size);
         }
         return sizes;
     }

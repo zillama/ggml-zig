@@ -1034,10 +1034,10 @@ pub const VkBuffer = struct {
     fn alignedNonCoherentRange(self: *const VkBuffer, offset: u64, size: u64) ?struct { off: u64, size: u64 } {
         const dev = self.device orelse return null;
         const atom: u64 = @as(u64, @intCast(dev.properties.limits.non_coherent_atom_size));
-        if (atom == 0) return null;
+        if (atom == 0 or !std.math.isPowerOfTwo(atom)) return null;
 
-        const end_in: u64 = offset + size;
-        const off_aligned: u64 = offset & ~(atom - 1);
+        const end_in = std.math.add(u64, offset, size) catch return null;
+        const off_aligned: u64 = std.mem.alignBackward(u64, offset, atom);
         const end_aligned: u64 = std.mem.alignForward(u64, end_in, atom);
 
         const max_span: u64 = if (self.alloc_size > 0) self.alloc_size else self.size;
@@ -3258,6 +3258,7 @@ pub fn bufferMemset(
     if (buf.isHostVisible() and dev.uma) {
         const dst_ptr = try mappedPtrOrError(buf);
         fillHostPatternU32(dst_ptr, offset, size, value);
+        try buf.flushIfNeeded(offset, size);
         return;
     }
 
@@ -3453,6 +3454,26 @@ test "buffer: fillHostPatternU32 handles uniform, non-uniform, offset, and tail 
 test "buffer: host-visible memset rejects an unmapped buffer" {
     const buf = VkBuffer{};
     try std.testing.expectError(error.NotMapped, mappedPtrOrError(&buf));
+}
+
+test "buffer: alignedNonCoherentRange guards atom pow2 and offset+size overflow" {
+    var dev: device_mod.VkDevice = undefined;
+    dev.properties.limits.non_coherent_atom_size = 64;
+    const buf = VkBuffer{
+        .device = &dev,
+        .size = 256,
+        .alloc_size = 256,
+        .memory_offset = 16,
+    };
+
+    const r = buf.alignedNonCoherentRange(70, 20).?;
+    try std.testing.expectEqual(@as(u64, 16 + 64), r.off);
+    try std.testing.expectEqual(@as(u64, 64), r.size);
+
+    try std.testing.expect(buf.alignedNonCoherentRange(std.math.maxInt(u64) - 4, 8) == null);
+
+    dev.properties.limits.non_coherent_atom_size = 48;
+    try std.testing.expect(buf.alignedNonCoherentRange(0, 64) == null);
 }
 
 test "BufferUsageFlags" {

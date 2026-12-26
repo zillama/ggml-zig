@@ -233,11 +233,9 @@ pub fn Tensor(comptime MAX_DIMS: usize, comptime MAX_SRC: usize, comptime MAX_OP
             return out[0..count];
         }
 
-        // Lightweight leaf check that avoids depending on ggml enums to
-        // prevent circular imports. `op == 0` means no op assigned; `flags`
-        // bit 2 (0x4) is PARAM in the ggml API.
+        // `op == .NONE` means no op assigned.
         pub fn is_leaf_node(self: *const @This()) bool {
-            return @backingInt(self.*.op) == 0 and (self.*.flags & 0x4) == 0;
+            return self.*.op == .NONE and (self.*.flags & @backingInt(types.ggml_tensor_flag.PARAM)) == 0;
         }
 
         // Helper for broadcasting: check if other can be broadcasted to self
@@ -286,7 +284,7 @@ fn makeTestTensor(type_: types.ggml_type, dims: [4]i64, strides: [4]usize) TestT
         .buffer = null,
         .dims = dims,
         .strides = strides,
-        .op = @fromBackingInt(@intCast(0)),
+        .op = .NONE,
         .op_params = @as([(types.GGML_MAX_OP_PARAMS / @sizeOf(i32))]i32, @splat(0)),
         .flags = 0,
         .src = @as([types.GGML_MAX_SRC]?*TestTensor, @splat(null)),

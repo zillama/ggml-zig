@@ -4,7 +4,6 @@
 // Extracted from op_impl.zig for better code organization.
 
 const std = @import("std");
-const builtin = @import("builtin");
 pub const env = @import("../../env.zig");
 pub const vk_mod = @import("../../core/vk.zig");
 pub const vk = vk_mod.vk;
@@ -65,7 +64,7 @@ pub fn ensureSparseDstClearedOnce(ctx: *graph.GraphComputeContext, dst: *graph.G
 /// Convert ggml_type to Vulkan GgmlType
 /// The main tensor uses ggml_type (i32-based enum) but Vulkan backend uses GgmlType (u32-based)
 pub fn toVkType(t: @import("../../../../types.zig").ggml_type) ops.GgmlType {
-    return @fromBackingInt(@intCast(@as(u32, @intCast(@backingInt(t)))));
+    return ops.GgmlType.fromGgmlType(t);
 }
 
 /// Get type size in bytes for stride calculation
@@ -220,28 +219,17 @@ pub const MisalignInfo = struct {
     byte_offset: u32,
 };
 
-const BinaryMisalignOffsets = switch (builtin.target.cpu.arch.endian()) {
-    .little => packed struct(u32) {
-        d: u8,
-        b: u8,
-        a: u16,
-    },
-    .big => packed struct(u32) {
-        a: u16,
-        b: u8,
-        d: u8,
-    },
+// Zig `packed struct(u32)` always orders fields LSB-to-MSB in the backing integer,
+// matching GLSL bit shifts regardless of host endianness.
+const BinaryMisalignOffsets = packed struct(u32) {
+    d: u8,
+    b: u8,
+    a: u16,
 };
 
-const UnaryMisalignOffsets = switch (builtin.target.cpu.arch.endian()) {
-    .little => packed struct(u32) {
-        d: u16,
-        a: u16,
-    },
-    .big => packed struct(u32) {
-        a: u16,
-        d: u16,
-    },
+const UnaryMisalignOffsets = packed struct(u32) {
+    d: u16,
+    a: u16,
 };
 
 pub fn minStorageAlignBytes(dev: *const device_mod.VkDevice) u64 {
@@ -259,8 +247,10 @@ pub fn computeMisalignInfo(
     if (info.buffer == .null_handle) return OpError.InvalidTensor;
 
     const alignment_bytes = minStorageAlignBytes(dev);
+    if (!std.math.isPowerOfTwo(alignment_bytes)) return OpError.InvalidTensor;
+    const align_mask = alignment_bytes - 1;
     const eff_off: u64 = info.offset;
-    const mis_bytes_u64: u64 = if (alignment_bytes == 1) 0 else (eff_off % alignment_bytes);
+    const mis_bytes_u64: u64 = if (alignment_bytes == 1) 0 else (eff_off & align_mask);
     const mis_bytes: u32 = @intCast(mis_bytes_u64);
 
     if (mis_bytes != 0) {
@@ -277,7 +267,7 @@ pub fn computeMisalignInfo(
     const elem_off: u32 = mis_bytes / type_size_bytes;
 
     // Sanity: the descriptor offset must now satisfy Vulkan alignment.
-    if (alignment_bytes != 1 and (info.offset % alignment_bytes) != 0) {
+    if (alignment_bytes != 1 and (info.offset & align_mask) != 0) {
         return OpError.InvalidTensor;
     }
 

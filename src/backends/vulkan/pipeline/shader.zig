@@ -534,8 +534,8 @@ pub const PipelineCache = struct {
 // Returns: VkShaderModule handle
 // Error: ShaderModuleCreationFailed if vkCreateShaderModule fails
 pub fn createShaderModule(vkd: vk.DeviceWrapper, spv_data: []const u8) !vk.ShaderModule {
-    // SPIR-V must be u32-aligned
-    if (spv_data.len % 4 != 0) {
+    // SPIR-V must be 4-byte aligned in both length and pointer address.
+    if (spv_data.len % 4 != 0 or !std.mem.isAligned(@intFromPtr(spv_data.ptr), @alignOf(u32))) {
         return error.InvalidSpirVAlignment;
     }
 

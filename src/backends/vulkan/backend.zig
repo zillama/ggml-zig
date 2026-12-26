@@ -74,11 +74,82 @@ fn waitFenceWithTimeout(
 fn opFromOpaque(op_ptr: *anyopaque) ?struct { op: GgmlOp, ne1: i64, ne2: i64 } {
     // Vendor API passes a `ggml_tensor *` here. Avoid pointer-tagging (non-portable).
     const addr = @intFromPtr(op_ptr);
-    if ((addr & (@alignOf(ggml_tensor) - 1)) != 0) return null;
+    if (!std.mem.isAligned(addr, @alignOf(ggml_tensor))) return null;
 
     const t: *const ggml_tensor = @ptrCast(@alignCast(op_ptr));
-    const op_u32: u32 = @intCast(@backingInt(t.op));
-    const op: GgmlOp = @fromBackingInt(@intCast(op_u32));
+    const op: GgmlOp = switch (t.op) {
+        .NONE => .none,
+        .DUP => .dup,
+        .ADD => .add,
+        .ADD_ID => .add_id,
+        .SUB => .sub,
+        .MUL => .mul,
+        .DIV => .div,
+        .SQRT => .sqrt,
+        .LOG => .log,
+        .SUM => .sum,
+        .SUM_ROWS => .sum_rows,
+        .MEAN => .mean,
+        .ARGMAX => .argmax,
+        .COUNT_EQUAL => .count_equal,
+        .REPEAT => .repeat,
+        .REPEAT_BACK => .repeat_back,
+        .CONCAT => .concat,
+        .SILU_BACK => .silu_back,
+        .NORM => .norm,
+        .RMS_NORM => .rms_norm,
+        .GROUP_NORM => .group_norm,
+        .MUL_MAT => .mul_mat,
+        .MUL_MAT_ID => .mul_mat_id,
+        .OUT_PROD => .out_prod,
+        .SCALE => .scale,
+        .SET => .set,
+        .CPY => .cpy,
+        .CONT => .cont,
+        .RESHAPE => .reshape,
+        .VIEW => .view,
+        .PERMUTE => .permute,
+        .TRANSPOSE => .transpose,
+        .GET_ROWS => .get_rows,
+        .GET_ROWS_BACK => .get_rows_back,
+        .SET_ROWS => .set_rows,
+        .DIAG => .diag,
+        .DIAG_MASK_INF => .diag_mask_inf,
+        .DIAG_MASK_ZERO => .diag_mask_zero,
+        .SOFT_MAX => .soft_max,
+        .SOFT_MAX_BACK => .soft_max_back,
+        .ROPE => .rope,
+        .ROPE_BACK => .rope_back,
+        .CLAMP => .clamp,
+        .CONV_TRANSPOSE_1D => .conv_transpose_1d,
+        .IM2COL => .im2col,
+        .CONV_TRANSPOSE_2D => .conv_transpose_2d,
+        .POOL_1D => .pool_1d,
+        .POOL_2D => .pool_2d,
+        .UPSCALE => .upscale,
+        .PAD => .pad,
+        .ARANGE => .arange,
+        .TIMESTEP_EMBEDDING => .timestep_embedding,
+        .ARGSORT => .argsort,
+        .LEAKY_RELU => .leaky_relu,
+        .FLASH_ATTN => .flash_attn_ext,
+        .FLASH_ATTN_BACK => .flash_attn_back,
+        .SSM_CONV => .ssm_conv,
+        .SSM_SCAN => .ssm_scan,
+        .WIN_PART => .win_part,
+        .WIN_UNPART => .win_unpart,
+        .GET_REL_POS => .get_rel_pos,
+        .ADD_REL_POS => .add_rel_pos,
+        .GATED_LINEAR_ATTN => .gated,
+        .UNARY => .unary,
+        .OPT_STEP_ADAMW => .opt_step_adamw,
+        .FILL => .fill,
+        .CUMSUM => .cumsum,
+        .L2_NORM => .l2_norm,
+        .SOLVE_TRI => .solve_tri,
+        .TRI => .tri,
+        else => return null,
+    };
     return .{ .op = op, .ne1 = t.dims[1], .ne2 = t.dims[2] };
 }
 
@@ -356,7 +427,7 @@ pub const DeviceInterface = struct {
     get_memory: ?*const fn (*VkDeviceContext, *u64, *u64) void = null,
     get_type: ?*const fn (*VkDeviceContext) BackendDevType = null,
     get_props: ?*const fn (*VkDeviceContext) BackendDevProps = null,
-    init_backend: ?*const fn (*VkDeviceContext, ?[]const u8) BackendError!*VkBackendContext = null,
+    init_backend: ?*const fn (*VkDeviceContext, ?[]const u8, std.mem.Allocator) BackendError!*VkBackendContext = null,
     get_buffer_type: ?*const fn (*VkDeviceContext) ?*buffer_type.VkBufferTypeContext = null,
     get_host_buffer_type: ?*const fn (*VkDeviceContext) ?*buffer_type.VkBufferTypeContext = null,
     supports_op: ?*const fn (*VkDeviceContext, *anyopaque) bool = null,
@@ -650,10 +721,6 @@ fn finishSynchronizeCleanup(ctx: *VkBackendContext, dev: *device_mod.VkDevice, v
     }
 }
 
-fn isPowerOfTwoU32(value: u32) bool {
-    return value != 0 and (value & (value - 1)) == 0;
-}
-
 fn isContiguousTensor(t: *const ggml_root.ggml_tensor_struct) bool {
     return @constCast(t).is_contiguous();
 }
@@ -669,7 +736,7 @@ fn trackedMulMatBytes(node: *const ggml_root.ggml_tensor_struct) u64 {
 }
 
 fn toComputeType(t: ggml_type) compute_ops.GgmlType {
-    return @fromBackingInt(@intCast(@as(u32, @intCast(@backingInt(t)))));
+    return compute_ops.GgmlType.fromGgmlType(t);
 }
 
 const supportsQ8_1MatVecSrcTypeBackend = compute_ops.supportsQ8_1MatVecSrcType;
@@ -974,7 +1041,7 @@ fn canFuseTopkMoeCommon(
     }
 
     const n_expert: u32 = @intCast(softmax.dims[0]);
-    if (!isPowerOfTwoU32(n_expert) or n_expert > (@as(u32, 1) << @intCast(compute_ops.NUM_TOPK_MOE_PIPELINES - 1))) {
+    if (!std.math.isPowerOfTwo(n_expert) or n_expert > (@as(u32, 1) << @intCast(compute_ops.NUM_TOPK_MOE_PIPELINES - 1))) {
         return false;
     }
 
@@ -1104,7 +1171,7 @@ fn detectTopkMoeAdditionalFusedOps(
 }
 
 fn fusedWriteMaskForAdditionalOps(additional_ops: i32) u32 {
-    if (additional_ops < 0) return 0;
+    if (additional_ops < 0 or additional_ops >= 32) return 0;
 
     var mask: u32 = @as(u32, 1) << @as(u5, @intCast(additional_ops));
     if (compute_ops.numAdditionalOpsToTopkMoeMode(@intCast(additional_ops))) |mode| {
@@ -2374,9 +2441,9 @@ pub const vk_device_interface: DeviceInterface = .{
     .get_memory = deviceGetMemory,
     .get_type = deviceGetType,
     .get_props = deviceGetProps,
-    .init_backend = @ptrCast(&deviceInitBackend),
-    .get_buffer_type = @ptrCast(&deviceGetBufferType),
-    .get_host_buffer_type = @ptrCast(&deviceGetHostBufferType),
+    .init_backend = deviceInitBackend,
+    .get_buffer_type = deviceGetBufferType,
+    .get_host_buffer_type = deviceGetHostBufferType,
     .supports_op = deviceSupportsOpFn,
     .supports_buft = deviceSupportsBuft,
     .offload_op = deviceOffloadOp,
@@ -4908,25 +4975,22 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             // authoritative can cause `getTensorDeviceIdx()` to prefer a stale copy on another
             // device, which then leads to incorrect host-staged migrations and wrong logits.
             var write_mask = compute_ctx.fused_ops_write_mask;
-            var write_rel_idx: usize = 0;
-            while (write_mask != 0) : (write_rel_idx += 1) {
-                if ((write_mask & 1) != 0) {
-                    const out_idx = i + write_rel_idx;
-                    const out_t = if (out_idx < n_nodes) cgraph.graph.nodes[out_idx] else t;
-                    // For non-fused nodes, `ensureTensorAllocatedOnDeviceForWrite*` already ensured `t`'s owner.
-                    if (fused_extra != 0 or out_t != t) {
-                        buffer_context.setTensorOwner(out_t, current_device.?) catch |err| {
-                            std.log.err(
-                                "vk multi-device: failed to record tensor owner node={} device={} error={s}",
-                                .{ out_idx, current_device.?, @errorName(err) },
-                            );
-                            return mapMultiDeviceFailure(err);
-                        };
-                    }
-                    // Note: do not remove `{current_device, out_base}` from `runtime_uploaded`
-                    // on GPU writes, otherwise a later read re-uploads stale host `out_base.data`.
+            while (write_mask != 0) : (write_mask &= write_mask - 1) {
+                const write_rel_idx: usize = @ctz(write_mask);
+                const out_idx = i + write_rel_idx;
+                const out_t = if (out_idx < n_nodes) cgraph.graph.nodes[out_idx] else t;
+                // For non-fused nodes, `ensureTensorAllocatedOnDeviceForWrite*` already ensured `t`'s owner.
+                if (fused_extra != 0 or out_t != t) {
+                    buffer_context.setTensorOwner(out_t, current_device.?) catch |err| {
+                        std.log.err(
+                            "vk multi-device: failed to record tensor owner node={} device={} error={s}",
+                            .{ out_idx, current_device.?, @errorName(err) },
+                        );
+                        return mapMultiDeviceFailure(err);
+                    };
                 }
-                write_mask >>= 1;
+                // Note: do not remove `{current_device, out_base}` from `runtime_uploaded`
+                // on GPU writes, otherwise a later read re-uploads stale host `out_base.data`.
             }
             submitted_nodes += 1;
             has_work = true;
@@ -5351,6 +5415,12 @@ test "backend: opFromOpaque decodes aligned tensors and rejects misaligned point
     try std.testing.expectEqual(@as(i64, 4), parsed.ne1);
     try std.testing.expectEqual(@as(i64, 2), parsed.ne2);
 
+    // Regression: `types.ggml_op` numeric values diverge from `backend.GgmlOp` after ADD.
+    tensor.op = .MUL_MAT;
+    try std.testing.expectEqual(GgmlOp.mul_mat, (opFromOpaque(@ptrCast(&tensor)) orelse return error.TestUnexpectedResult).op);
+    tensor.op = .RMS_NORM;
+    try std.testing.expectEqual(GgmlOp.rms_norm, (opFromOpaque(@ptrCast(&tensor)) orelse return error.TestUnexpectedResult).op);
+
     const misaligned_ptr: *anyopaque = @ptrFromInt(@intFromPtr(&tensor) + 1);
     try std.testing.expect(opFromOpaque(misaligned_ptr) == null);
 }
@@ -5534,4 +5604,13 @@ test "getDeviceMemory uses memory budget when available" {
 
     // Clean up
     device_mod.deinitAllDevices(allocator);
+}
+
+test "fusedWriteMaskForAdditionalOps guards out-of-range shift counts" {
+    try std.testing.expectEqual(@as(u32, 0), fusedWriteMaskForAdditionalOps(-1));
+    try std.testing.expectEqual(@as(u32, 0), fusedWriteMaskForAdditionalOps(32));
+    try std.testing.expectEqual(@as(u32, 0), fusedWriteMaskForAdditionalOps(100));
+    try std.testing.expectEqual(@as(u32, 1), fusedWriteMaskForAdditionalOps(0));
+    try std.testing.expectEqual(@as(u32, (1 << 4) | (1 << 3)), fusedWriteMaskForAdditionalOps(4));
+    try std.testing.expectEqual(@as(u32, (1 << 5) | (1 << 1)), fusedWriteMaskForAdditionalOps(5));
 }

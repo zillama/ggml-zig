@@ -28,16 +28,9 @@ const getPipelineForOp = h.getPipelineForOp;
 const getBufferInfo = h.getBufferInfo;
 const dispatchPipeline = h.dispatchPipeline;
 
-fn floorLog2(value: u32) u32 {
-    std.debug.assert(value > 0);
-    return 31 - @clz(value);
-}
-
-fn ceilLog2(value: u32) u32 {
-    if (value <= 1) return 0;
-
-    const floor = floorLog2(value);
-    return if ((@as(u32, 1) << @intCast(floor)) == value) floor else floor + 1;
+fn checkedNonNegU32(value: i32) OpError!u32 {
+    if (value < 0) return OpError.InvalidTensor;
+    return @intCast(value);
 }
 
 fn checkedU32(value: i64) OpError!u32 {
@@ -242,11 +235,8 @@ pub fn dispatchArgsort(
     const ncols: u32 = @intCast(s0.dims[0]);
     if (ncols == 0) return OpError.InvalidTensor;
 
-    var ncols_padded: u32 = 1;
-    var ncols_padded_log2: u32 = 0;
-    while (ncols_padded < ncols) : (ncols_padded_log2 += 1) {
-        ncols_padded <<= 1;
-    }
+    const ncols_padded: u32 = std.math.ceilPowerOfTwo(u32, ncols) catch return OpError.InvalidTensor;
+    const ncols_padded_log2: u32 = std.math.log2_int(u32, ncols_padded);
 
     const pipeline_idx = @min(ncols_padded_log2, constants.NUM_ARGSORT_PIPELINES - 1);
     const small_pipeline = registry.getOrCreateArgsortPipeline(pipeline_idx);
@@ -259,7 +249,7 @@ pub fn dispatchArgsort(
 
     const nrows: u32 = @intCast(tensorNElements(s0) / ncols);
     const max_groups_y: u32 = @intCast(dev.properties.limits.max_compute_work_group_count[1]);
-    const order: u32 = @intCast(dst.op_params[0]);
+    const order: u32 = try checkedNonNegU32(dst.op_params[0]);
     const base_pc = push_constants.OpArgsortPushConstants{
         .ncols = ncols,
         .ncols_padded = ncols_padded,
@@ -422,8 +412,8 @@ pub fn dispatchTimestepEmbedding(
         return OpError.NoPipeline;
     };
 
-    const dim: u32 = @intCast(dst.op_params[0]);
-    const max_period: u32 = @intCast(dst.op_params[1]);
+    const dim: u32 = try checkedNonNegU32(dst.op_params[0]);
+    const max_period: u32 = try checkedNonNegU32(dst.op_params[1]);
     const dst_type_size = getTypeSize(toVkType(dst.type_));
 
     const pc = push_constants.OpTimestepEmbeddingPushConstants{
@@ -452,7 +442,7 @@ pub fn dispatchPool(
         return OpError.NoPipeline;
     };
 
-    const op_type: u32 = @intCast(dst.op_params[0]);
+    const op_type: u32 = try checkedNonNegU32(dst.op_params[0]);
     const k1 = dst.op_params[1];
     const k0 = dst.op_params[2];
     const s1 = dst.op_params[3];
@@ -693,12 +683,13 @@ pub fn dispatchTopK(
 
     while (num_elements > k or !done_one_iter) {
         var max_pipeline = constants.NUM_TOPK_PIPELINES - 1;
-        const preferred_pipeline = @max(constants.NUM_TOPK_PIPELINES - 3, floorLog2(k) + 2);
+        const k_log2: u32 = std.math.log2_int(u32, k);
+        const preferred_pipeline = @max(constants.NUM_TOPK_PIPELINES - 3, k_log2 + 2);
         max_pipeline = @min(preferred_pipeline, max_pipeline);
 
-        const min_pipeline = @max(floorLog2(k) + 1, dev.subgroup_size_log2);
+        const min_pipeline = @max(k_log2 + 1, dev.subgroup_size_log2);
 
-        var pipeline_idx = ceilLog2(num_elements);
+        var pipeline_idx: u32 = std.math.log2_int_ceil(u32, num_elements);
         pipeline_idx = @min(pipeline_idx, max_pipeline);
         pipeline_idx = @max(pipeline_idx, min_pipeline);
 

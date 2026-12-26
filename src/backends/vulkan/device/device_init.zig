@@ -81,7 +81,7 @@ fn boolToVkBool(comptime T: type, b: bool) T {
 
 fn floorLog2U32(v: u32) u32 {
     if (v == 0) return 0;
-    return 31 - @clz(v);
+    return std.math.log2_int(u32, v);
 }
 
 fn copyFixedCStr(dst: []u8, src: []const u8) usize {

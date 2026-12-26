@@ -269,6 +269,28 @@ pub fn dispatchDiagMaskInf(
     }
 }
 
+fn alibiHeadLog2(n_head_kv: u32) OpError!u32 {
+    if (n_head_kv == 0) return OpError.InvalidTensor;
+    return std.math.floorPowerOfTwo(u32, n_head_kv);
+}
+
+const FlashAttnMaskNHeadLog2 = packed struct(u32) {
+    n_head_log2: u16,
+    has_mask: bool,
+    _pad17_23: u7 = 0,
+    has_sinks: bool,
+    _pad25_31: u7 = 0,
+};
+
+fn packFlashAttnMaskNHeadLog2(n_head_log2: u32, has_mask: bool, has_sinks: bool) OpError!u32 {
+    if (n_head_log2 > std.math.maxInt(u16)) return OpError.InvalidTensor;
+    return @bitCast(FlashAttnMaskNHeadLog2{
+        .n_head_log2 = @intCast(n_head_log2),
+        .has_mask = has_mask,
+        .has_sinks = has_sinks,
+    });
+}
+
 /// Dispatch softmax operation
 pub fn dispatchSoftMax(
     ctx: *graph.GraphComputeContext,
@@ -342,7 +364,7 @@ pub fn dispatchSoftMax(
 
     // ALiBi parameters
     const n_head_kv: u32 = @intCast(s0.dims[2]);
-    const n_head_log2: u32 = @as(u32, 1) << @intFromFloat(@floor(std.math.log2(@as(f32, @floatFromInt(n_head_kv)))));
+    const n_head_log2: u32 = try alibiHeadLog2(n_head_kv);
     const m0 = std.math.pow(f32, 2.0, -max_bias / @as(f32, @floatFromInt(n_head_log2)));
     const m1 = std.math.pow(f32, 2.0, -(max_bias / 2.0) / @as(f32, @floatFromInt(n_head_log2)));
 
@@ -1325,13 +1347,11 @@ pub fn dispatchFlashAttn(
 
     // ALiBi parameters (matches vendor math)
     const n_head_kv: u32 = @intCast(neq2);
-    const n_head_log2: u32 = @as(u32, 1) << @intCast(@as(u32, @intFromFloat(@floor(@log2(@as(f32, @floatFromInt(n_head_kv)))))));
+    const n_head_log2: u32 = try alibiHeadLog2(n_head_kv);
     const m0: f32 = std.math.pow(f32, 2.0, -max_bias / @as(f32, @floatFromInt(n_head_log2)));
     const m1: f32 = std.math.pow(f32, 2.0, -(max_bias / 2.0) / @as(f32, @floatFromInt(n_head_log2)));
 
-    const mask_n_head_log2: u32 = (@as(u32, @intFromBool(sinks != null)) << 24) |
-        (@as(u32, @intFromBool(mask != null)) << 16) |
-        n_head_log2;
+    const mask_n_head_log2: u32 = try packFlashAttnMaskNHeadLog2(n_head_log2, mask != null, sinks != null);
 
     const split_kv: u32 = KV;
     const k_num: u32 = 1;
@@ -1879,4 +1899,16 @@ test "dispatchSoftMax with scale" {
         std.debug.print("Scaled softmax ratio {d:.6} too high, expected more uniform\n", .{ratio});
         return error.TestFailed;
     }
+}
+
+test "alibiHeadLog2 and packFlashAttnMaskNHeadLog2 validate bounds and bit positions" {
+    try testing.expectError(OpError.InvalidTensor, alibiHeadLog2(0));
+    try testing.expectEqual(@as(u32, 1), try alibiHeadLog2(1));
+    try testing.expectEqual(@as(u32, 4), try alibiHeadLog2(6));
+    try testing.expectEqual(@as(u32, 32), try alibiHeadLog2(32));
+
+    try testing.expectEqual(@as(u32, 8), try packFlashAttnMaskNHeadLog2(8, false, false));
+    try testing.expectEqual(@as(u32, (1 << 16) | 8), try packFlashAttnMaskNHeadLog2(8, true, false));
+    try testing.expectEqual(@as(u32, (1 << 24) | (1 << 16) | 0xFFFF), try packFlashAttnMaskNHeadLog2(0xFFFF, true, true));
+    try testing.expectError(OpError.InvalidTensor, packFlashAttnMaskNHeadLog2(0x10000, false, false));
 }

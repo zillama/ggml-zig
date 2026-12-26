@@ -739,6 +739,16 @@ pub fn dispatchRepeatBack(
     try opDispatchUnaryPc(ctx, pip, s0, dst, &pc, elements);
 }
 
+fn checkedAccParamElements(raw: i32) OpError!u32 {
+    if (raw < 0 or (raw & 3) != 0) return OpError.InvalidTensor;
+    return @intCast(@divExact(raw, 4));
+}
+
+fn checkedConcatDim(raw: i32) OpError!u32 {
+    if (raw < 0 or raw >= 4) return OpError.InvalidTensor;
+    return @intCast(raw);
+}
+
 /// Dispatch acc operation
 pub fn dispatchAcc(
     ctx: *graph.GraphComputeContext,
@@ -754,10 +764,10 @@ pub fn dispatchAcc(
     const dst_type_size = getTypeSize(toVkType(dst.type_));
 
     // Extract acc parameters from op_params
-    const nb1: u32 = @intCast(@as(u32, @bitCast(dst.op_params[0])) / 4); // 4 bytes of float32
-    const nb2: u32 = @intCast(@as(u32, @bitCast(dst.op_params[1])) / 4);
+    const nb1: u32 = try checkedAccParamElements(dst.op_params[0]); // 4 bytes of float32
+    const nb2: u32 = try checkedAccParamElements(dst.op_params[1]);
     // nb3 unused
-    const offset: u32 = @intCast(@as(u32, @bitCast(dst.op_params[3])) / 4);
+    const offset: u32 = try checkedAccParamElements(dst.op_params[3]);
 
     var pc = push_constants.OpBinaryPushConstants{
         .ne = @intCast(tensorNElements(s0)),
@@ -816,7 +826,7 @@ pub fn dispatchConcat(
     const dst_type_size = getTypeSize(toVkType(dst.type_));
 
     // Concat dimension from op_params
-    const dim: u32 = @intCast(@as(u32, @bitCast(dst.op_params[0])));
+    const dim: u32 = try checkedConcatDim(dst.op_params[0]);
 
     var pc = push_constants.OpBinaryPushConstants{
         .ne = @intCast(tensorNElements(dst)),
@@ -1024,4 +1034,16 @@ test "repeat scratch stats capture f16 fallback usage" {
     try std.testing.expectEqual(@as(u64, 0), cleared.f16_fallback_calls);
     try std.testing.expectEqual(@as(u64, 0), cleared.src_scratch_bytes);
     try std.testing.expectEqual(@as(u64, 0), cleared.dst_scratch_bytes);
+}
+
+test "checkedAccParamElements and checkedConcatDim reject invalid op_params" {
+    try std.testing.expectEqual(@as(u32, 0), try checkedAccParamElements(0));
+    try std.testing.expectEqual(@as(u32, 3), try checkedAccParamElements(12));
+    try std.testing.expectError(OpError.InvalidTensor, checkedAccParamElements(-4));
+    try std.testing.expectError(OpError.InvalidTensor, checkedAccParamElements(6));
+
+    try std.testing.expectEqual(@as(u32, 0), try checkedConcatDim(0));
+    try std.testing.expectEqual(@as(u32, 3), try checkedConcatDim(3));
+    try std.testing.expectError(OpError.InvalidTensor, checkedConcatDim(-1));
+    try std.testing.expectError(OpError.InvalidTensor, checkedConcatDim(4));
 }

@@ -34,11 +34,8 @@ pub const Timer = struct {
 };
 
 /// Round up m to the next multiple of n (n must be power of 2).
-/// Uses std.mem.alignForward internally.
 pub inline fn roundup_pow2(m: usize, n: usize) usize {
-    // std.mem.alignForward requires alignment as log2, but we have raw value.
-    // Keep original formula for simplicity and vendor compatibility.
-    return (m + n - 1) & ~(n - 1);
+    return std.mem.alignForward(usize, m, n);
 }
 
 /// Ceiling division: returns ceil(m / n).

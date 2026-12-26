@@ -310,6 +310,8 @@ pub fn dispatchGetRows(
 
     if (global_buf_ctx) |buf_ctx| {
         const alignment_bytes = minStorageAlignBytes(dev);
+        if (!std.math.isPowerOfTwo(alignment_bytes)) return OpError.InvalidTensor;
+        const align_mask = alignment_bytes - 1;
 
         const info0 = getBufferInfo(s0, dev);
         const info1 = getBufferInfo(s1, dev);
@@ -320,7 +322,7 @@ pub fn dispatchGetRows(
         resolved_infos = .{ info0, info1, info2 };
 
         // Avoid doing a huge scratch copy for the embedding weights: treat misalignment as an error.
-        if (alignment_bytes != 1 and (info0.offset % alignment_bytes) != 0) {
+        if (alignment_bytes != 1 and (info0.offset & align_mask) != 0) {
             return OpError.InvalidTensor;
         }
 
@@ -334,7 +336,7 @@ pub fn dispatchGetRows(
         const dst_bytes: u64 = tensorNElements(dst) * @as(u64, dst_type_size);
 
         // Scratch-copy indices if their effective offset is misaligned.
-        if (alignment_bytes != 1 and (info1.offset % alignment_bytes) != 0) {
+        if (alignment_bytes != 1 and (info1.offset & align_mask) != 0) {
             scratch_s1 = s1.*;
             scratch_s1.view_src = null;
             scratch_s1.view_offs = 0;
@@ -359,7 +361,7 @@ pub fn dispatchGetRows(
         }
 
         // Scratch-copy dst if its effective offset is misaligned.
-        if (alignment_bytes != 1 and (info2.offset % alignment_bytes) != 0) {
+        if (alignment_bytes != 1 and (info2.offset & align_mask) != 0) {
             scratch_dst = dst.*;
             scratch_dst.view_src = null;
             scratch_dst.view_offs = 0;
