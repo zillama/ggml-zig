@@ -1286,8 +1286,8 @@ pub const PipelineRegistry = struct {
 
         const cm1_name = std.fmt.bufPrint(cm1_buf, "{s}_cm1", .{base_name}) catch return null;
         // Prefer cm1 with capability-based subgroup pinning (cm1SubgroupSize
-        // selects SIMD16 whenever Vulkan 1.3 subgroup size control allows it,
-        // avoiding SIMD32 hangs/spills such as Intel ARL q5_k ecode 12:1:85def5fb).
+        // picks the smallest legal power-of-2 width below default, avoiding
+        // SIMD32 hangs/spills such as Intel ARL q5_k ecode 12:1:85def5fb).
         const skip_cm1 = !allow_cm1 or
             (is_bf16_family and !dev.coopmat_bf16_support) or
             (is_id_subgroup_bf16 and !dev.subgroup_ballot);
@@ -1423,17 +1423,17 @@ pub const PipelineRegistry = struct {
     }
 
     fn cm1SubgroupSize(dev: *const device_mod.VkDevice) ?u32 {
-        // Capability-based pinning (no vendor/arch switch): under Vulkan 1.3
-        // subgroup size control, devices whose hardware supports SIMD16 (e.g.
-        // Intel [8..32]/[16..32]) pin cm1 to 16 to avoid SIMD32 register
-        // pressure/hangs, while fixed wave32/wave64 GPUs stay unpinned.
-        if ((dev.coopmat_m == 0 or dev.coopmat_m <= 16) and
-            (dev.coopmat_n == 0 or dev.coopmat_n <= 16) and
-            dev.canRequireSubgroupSize(16))
-        {
-            return 16;
-        }
-        return null;
+        // Capability-based pinning (no vendor/arch switch): pick the smallest
+        // legal power-of-2 width >= max(coopmat_m, coopmat_n, 8) when narrower
+        // than default. Intel ARL ([8..32], 8x8) gets SIMD8 (2.2-2.5x faster
+        // than SIMD16, 5-6x faster than SIMD32 on q4_k/q5_k); Xe2 ([16..32])
+        // gets SIMD16; fixed wave32/wave64 GPUs stay unpinned.
+        if (!dev.subgroup_size_control) return null;
+        const min_coop = @max(dev.coopmat_m, dev.coopmat_n);
+        const min_legal = @max(dev.subgroup_min_size, @max(min_coop, 8));
+        const candidate = std.math.ceilPowerOfTwo(u32, min_legal) catch return null;
+        if (candidate >= dev.subgroup_size) return null;
+        return if (dev.canRequireSubgroupSize(candidate)) candidate else null;
     }
 
     fn buildVendorF32MatmulSpec(
@@ -5012,32 +5012,44 @@ test "PipelineRegistry cm1 subgroup sizing is capability-based and enables q5_k 
     dev.subgroup_size_control = true;
     dev.subgroup_required_size_stages_compute = true;
 
-    // Any vendor with [8..32] + <=16x16 coopmat pins SIMD16 without vendor checks.
-    try std.testing.expectEqual(@as(?u32, 16), PipelineRegistry.cm1SubgroupSize(&dev));
+    // [8..32] + 8x8 coopmat picks SIMD8 (smallest legal power-of-2 width).
+    try std.testing.expectEqual(@as(?u32, 8), PipelineRegistry.cm1SubgroupSize(&dev));
 
     var cm2_buf: [160]u8 = undefined;
     var cm1_buf: [160]u8 = undefined;
     var fp32_buf: [160]u8 = undefined;
-    const resolved_sg16 = PipelineRegistry.resolveVendorMatmulShaderNameFull(&dev, "matmul_q5_k_f32_aligned", &cm2_buf, &cm1_buf, &fp32_buf, false, true, alwaysHasShader) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(PipelineRegistry.VendorF32MatmulKind.cm1, resolved_sg16.kind);
-    try std.testing.expectEqualStrings("matmul_q5_k_f32_aligned_cm1", resolved_sg16.name);
+    const resolved_sg8 = PipelineRegistry.resolveVendorMatmulShaderNameFull(&dev, "matmul_q5_k_f32_aligned", &cm2_buf, &cm1_buf, &fp32_buf, false, true, alwaysHasShader) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(PipelineRegistry.VendorF32MatmulKind.cm1, resolved_sg8.kind);
+    try std.testing.expectEqualStrings("matmul_q5_k_f32_aligned_cm1", resolved_sg8.name);
 
     const family: PipelineRegistry.VendorMatmulShaderNames = .{ .kind = .cm1, .base = "matmul_q5_k_f32_cm1", .aligned = "matmul_q5_k_f32_aligned_cm1" };
     var spec_s = try PipelineRegistry.buildVendorF32MatmulSpec(allocator, &dev, family, .small);
     defer spec_s.deinit();
-    try std.testing.expectEqualSlices(u32, &.{ 64, 32, 32, 16, 16, 16, 2, 8, 8, 16, 16 }, spec_s.values.items);
+    try std.testing.expectEqualSlices(u32, &.{ 32, 32, 32, 16, 8, 32, 2, 8, 8, 16, 8 }, spec_s.values.items);
 
     var spec_m = try PipelineRegistry.buildVendorF32MatmulSpec(allocator, &dev, family, .medium);
     defer spec_m.deinit();
-    try std.testing.expectEqual(@as(u32, 16), spec_m.values.items[4]);
+    try std.testing.expectEqual(@as(u32, 8), spec_m.values.items[4]);
     try std.testing.expectEqual(@as(u32, 32), spec_m.values.items[5]);
-    try std.testing.expectEqual(@as(u32, 16), spec_m.values.items[10]);
+    try std.testing.expectEqual(@as(u32, 8), spec_m.values.items[10]);
 
     var spec_l = try PipelineRegistry.buildVendorF32MatmulSpec(allocator, &dev, family, .large);
     defer spec_l.deinit();
-    try std.testing.expectEqual(@as(u32, 32), spec_l.values.items[4]);
+    try std.testing.expectEqual(@as(u32, 16), spec_l.values.items[4]);
     try std.testing.expectEqual(@as(u32, 64), spec_l.values.items[5]);
-    try std.testing.expectEqual(@as(u32, 16), spec_l.values.items[10]);
+    try std.testing.expectEqual(@as(u32, 8), spec_l.values.items[10]);
+
+    // [16..32] (Xe2) or 16x16 coopmat picks SIMD16.
+    dev.subgroup_min_size = 16;
+    try std.testing.expectEqual(@as(?u32, 16), PipelineRegistry.cm1SubgroupSize(&dev));
+    var spec_s16 = try PipelineRegistry.buildVendorF32MatmulSpec(allocator, &dev, family, .small);
+    defer spec_s16.deinit();
+    try std.testing.expectEqualSlices(u32, &.{ 64, 32, 32, 16, 16, 16, 2, 8, 8, 16, 16 }, spec_s16.values.items);
+
+    dev.subgroup_min_size = 8;
+    dev.coopmat_n = 16;
+    try std.testing.expectEqual(@as(?u32, 16), PipelineRegistry.cm1SubgroupSize(&dev));
+    dev.coopmat_n = 8;
 
     // Fixed wave32/wave64 devices stay unpinned at default subgroup_size.
     dev.subgroup_min_size = 32;
