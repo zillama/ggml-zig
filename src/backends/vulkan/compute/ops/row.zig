@@ -328,14 +328,16 @@ pub fn dispatchGetRows(
 
             // Prefer host upload when available (token indices almost always originate on CPU).
             // This avoids relying on implicit visibility between transfer and compute queues.
-            if (s1.data != null) {
-                scratch_s1.data = s1.data;
+            if (s1.data) |src_ptr| {
+                // Write directly to recyclable scratch so stack `&scratch_s1` never enters `uploaded_params`/`tensor_owner`.
+                scratch_s1.data = null;
                 recordGetRowsScratchS1HostUpload(s1_bytes);
-                scratch_s1_buf = buf_ctx.allocateAndUpload(&scratch_s1) catch |err| return h.logAndMapAllocError("get_rows.scratch_s1_upload", err);
+                scratch_s1_buf = buf_ctx.allocateScratchForTensor(&scratch_s1) catch |err| return h.logAndMapAllocError("get_rows.scratch_s1_alloc", err);
+                buffer.bufferWrite(scratch_s1_buf.?, 0, @ptrCast(src_ptr), s1_bytes) catch |err| return h.logAndMapSyncError("get_rows.scratch_s1_upload", err);
             } else {
                 scratch_s1.data = null;
                 recordGetRowsScratchS1DeviceCopy(s1_bytes);
-                scratch_s1_buf = buf_ctx.allocateForTensor(&scratch_s1) catch |err| return h.logAndMapAllocError("get_rows.scratch_s1_alloc", err);
+                scratch_s1_buf = buf_ctx.allocateScratchForTensor(&scratch_s1) catch |err| return h.logAndMapAllocError("get_rows.scratch_s1_alloc", err);
                 const src1_buf = buf_ctx.getTensorBuffer(s1) orelse return OpError.InvalidTensor;
                 buffer.bufferCopy(scratch_s1_buf.?, 0, src1_buf, info1.offset, s1_bytes) catch |err| return h.logAndMapSyncError("get_rows.copy_s1_scratch", err);
             }
@@ -350,7 +352,7 @@ pub fn dispatchGetRows(
             scratch_dst.buffer = null;
             scratch_dst.data = null;
 
-            scratch_dst_buf = buf_ctx.allocateForTensor(&scratch_dst) catch |err| return h.logAndMapAllocError("get_rows.scratch_dst_alloc", err);
+            scratch_dst_buf = buf_ctx.allocateScratchForTensor(&scratch_dst) catch |err| return h.logAndMapAllocError("get_rows.scratch_dst_alloc", err);
             effective_dst = &scratch_dst;
 
             dst_copy_back.buf = buf_ctx.getTensorBuffer(dst) orelse return OpError.InvalidTensor;

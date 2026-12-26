@@ -624,22 +624,7 @@ fn toComputeType(t: ggml_type) compute_ops.GgmlType {
     return @fromBackingInt(@intCast(@as(u32, @intCast(@backingInt(t)))));
 }
 
-fn supportsQ8_1MatVecSrcTypeBackend(src0_type: compute_ops.GgmlType) bool {
-    return switch (src0_type) {
-        .q4_0,
-        .q4_1,
-        .q5_0,
-        .q5_1,
-        .q8_0,
-        .q2_k,
-        .q3_k,
-        .q4_k,
-        .q5_k,
-        .q6_k,
-        => true,
-        else => false,
-    };
-}
+const supportsQ8_1MatVecSrcTypeBackend = compute_ops.supportsQ8_1MatVecSrcType;
 
 fn canUseMulMatVecIdFusionPath(mmid: *const ggml_root.ggml_tensor_struct) bool {
     const src0 = mmid.src[0] orelse return false;

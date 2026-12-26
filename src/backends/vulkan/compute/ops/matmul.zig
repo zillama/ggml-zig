@@ -637,22 +637,7 @@ fn matVecNcDispatchElements(ne01: i64, ne03: i64, ne12: i64) [3]u32 {
     };
 }
 
-fn supportsQ8_1MatVecSrcType(src0_type: ops.GgmlType) bool {
-    return switch (src0_type) {
-        .q4_0,
-        .q4_1,
-        .q5_0,
-        .q5_1,
-        .q8_0,
-        .q2_k,
-        .q3_k,
-        .q4_k,
-        .q5_k,
-        .q6_k,
-        => true,
-        else => false,
-    };
-}
+const supportsQ8_1MatVecSrcType = ops.supportsQ8_1MatVecSrcType;
 
 fn shouldUseMmvq(
     dev: *const device_mod.VkDevice,
@@ -1881,22 +1866,28 @@ fn dispatchMulMatNoMSplit(
                 dst_temp.buffer = null;
 
                 if (s0_temp.dims[0] > 0) {
-                    _ = buf_ctx.allocateForTensor(&s0_temp) catch |err| return h.logAndMapAllocError("mul_mat.s0_temp_alloc", err);
+                    const s0_temp_buf = buf_ctx.allocateScratchForTensor(&s0_temp) catch |err| return h.logAndMapAllocError("mul_mat.s0_temp_alloc", err);
                     have_s0_temp = true;
-                    if (s0.data != null) {
-                        // Upload data for source tensors only.
-                        _ = buf_ctx.allocateAndUpload(&s0_temp) catch |err| return h.logAndMapAllocError("mul_mat.s0_temp_upload", err);
+                    if (s0.data) |src_ptr| {
+                        // Write directly instead of allocateAndUpload so stack `&s0_temp` never enters `uploaded_params`/`tensor_owner`.
+                        const s0_bytes: u64 = @intCast(s0_temp.nbytes());
+                        if (s0_bytes > 0) {
+                            buffer.bufferWrite(s0_temp_buf, 0, @ptrCast(src_ptr), s0_bytes) catch |err| return h.logAndMapSyncError("mul_mat.s0_temp_upload", err);
+                        }
                     }
                 }
                 if (s1_temp.dims[0] > 0) {
-                    _ = buf_ctx.allocateForTensor(&s1_temp) catch |err| return h.logAndMapAllocError("mul_mat.s1_temp_alloc", err);
+                    const s1_temp_buf = buf_ctx.allocateScratchForTensor(&s1_temp) catch |err| return h.logAndMapAllocError("mul_mat.s1_temp_alloc", err);
                     have_s1_temp = true;
-                    if (s1.data != null) {
-                        _ = buf_ctx.allocateAndUpload(&s1_temp) catch |err| return h.logAndMapAllocError("mul_mat.s1_temp_upload", err);
+                    if (s1.data) |src_ptr| {
+                        const s1_bytes: u64 = @intCast(s1_temp.nbytes());
+                        if (s1_bytes > 0) {
+                            buffer.bufferWrite(s1_temp_buf, 0, @ptrCast(src_ptr), s1_bytes) catch |err| return h.logAndMapSyncError("mul_mat.s1_temp_upload", err);
+                        }
                     }
                 }
                 if (dst_temp.dims[0] > 0) {
-                    _ = buf_ctx.allocateForTensor(&dst_temp) catch |err| return h.logAndMapAllocError("mul_mat.dst_temp_alloc", err);
+                    _ = buf_ctx.allocateScratchForTensor(&dst_temp) catch |err| return h.logAndMapAllocError("mul_mat.dst_temp_alloc", err);
                     have_dst_temp = true;
                 }
 

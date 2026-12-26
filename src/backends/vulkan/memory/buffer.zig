@@ -999,6 +999,9 @@ pub const VkBuffer = struct {
     /// Set once the buffer has been zero-cleared for sparse `set_rows` writes.
     set_rows_cleared: bool = false,
 
+    /// Set for short-lived scratch buffers that may be recycled in `BufferContext.flushDeferredDestroys`.
+    recyclable: bool = false,
+
     // Check if buffer is host visible
     pub fn isHostVisible(self: *const VkBuffer) bool {
         return memory.isHostVisible(self.memory_property_flags);

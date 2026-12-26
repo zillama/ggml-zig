@@ -251,6 +251,7 @@ pub const ggml_context_struct = struct {
     // Context-owned objects: the vendor stores all allocations here so the
     // entire context can be freed in one step.
     objects: std.ArrayList(*ggml_object),
+    objects_arena: std.heap.ArenaAllocator,
     // If the context owns a large blob (e.g. model weights in a single
     // buffer), `owned_slice` holds that slice so `new_object` can carve
     // smaller objects from it.
@@ -266,8 +267,7 @@ pub const ggml_context_struct = struct {
     pub fn new_object(self: *ggml_context, size: usize) !*ggml_object {
         const alloc = self.allocator;
         const padded_size = std.mem.alignForward(usize, size, GGML_MEM_ALIGN);
-        const obj = try alloc.create(ggml_object);
-        errdefer alloc.destroy(obj);
+        const obj = try self.objects_arena.allocator().create(ggml_object);
         obj.* = .{ .size = padded_size, .data = null, .data_slice = null };
 
         // If `no_alloc` is set we intentionally do not allocate backing data.
@@ -1286,6 +1286,7 @@ pub fn ggml_init(allocator: std.mem.Allocator, params: ggml_init_params) !*ggml_
     const ctx = try allocator.create(ggml_context_struct);
     ctx.*.no_alloc = params.no_alloc;
     ctx.*.objects = try std.ArrayList(*ggml_object).initCapacity(allocator, 4);
+    ctx.*.objects_arena = std.heap.ArenaAllocator.init(allocator);
     ctx.*.owned_slice = null;
     ctx.*.pool_allocator = params.pool_allocator;
     ctx.*.allocator = allocator;
@@ -1305,12 +1306,12 @@ pub fn ggml_free(ctx: *ggml_context) void {
 
     if (ctx.*.owned_slice) |s| alloc.free(s);
 
-    // Destroy owned ggml_object entries and free any data slices they own.
+    // Free any individually owned data slices; object headers release together via objects_arena.
     for (ctx.*.objects.items) |obj| {
         if (obj.*.data_slice) |slice| alloc.free(slice);
-        alloc.destroy(obj);
     }
     ctx.*.objects.deinit(alloc);
+    ctx.*.objects_arena.deinit();
     // Finally, free the context allocation itself.
     alloc.destroy(ctx);
 }

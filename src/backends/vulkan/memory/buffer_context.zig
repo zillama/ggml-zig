@@ -1240,6 +1240,11 @@ pub const BufferContext = struct {
     /// remains owned here until a synchronization-safe flush.
     deferred_destroy_fallback: ?*buffer.VkBuffer = null,
 
+    /// Recycled short-lived scratch buffers (returned to this pool only inside
+    /// `flushDeferredDestroys`, after GPU synchronization).
+    scratch_pool: std.ArrayList(*buffer.VkBuffer) = .empty,
+    scratch_pool_bytes: u64 = 0,
+
     /// Newly allocated buffers that should be zero-filled before first use.
     ///
     /// Rationale: doing `vkCmdFillBuffer` + fence wait per tensor is extremely slow for
@@ -1277,6 +1282,8 @@ pub const BufferContext = struct {
             .default_strategy = default_strategy,
             .deferred_destroy = .empty,
             .deferred_destroy_fallback = null,
+            .scratch_pool = .empty,
+            .scratch_pool_bytes = 0,
             .deferred_zero = .empty,
             .uploaded_params = std.AutoHashMap(*ggml.ggml_tensor_struct, void).init(allocator),
         };
@@ -1294,10 +1301,15 @@ pub const BufferContext = struct {
         while (it.next()) |buf| {
             buffer.destroyBuffer(self.allocator, buf.*);
         }
+        for (self.scratch_pool.items) |buf| {
+            buffer.destroyBuffer(self.allocator, buf);
+        }
+        self.scratch_pool_bytes = 0;
 
         self.buffers.deinit();
         self.offsets.deinit();
         self.deferred_destroy.deinit(self.allocator);
+        self.scratch_pool.deinit(self.allocator);
         self.deferred_zero.deinit(self.allocator);
         self.uploaded_params.deinit();
     }
@@ -1439,15 +1451,27 @@ pub const BufferContext = struct {
         if (raw_size == 0) return BufferContextError.InvalidTensor;
         const tensor_size: u64 = std.mem.alignForward(u64, raw_size, 16);
 
-        // Allocate buffer
+        // Allocate buffer (on AllocationFailed, release idle pooled scratch buffers and retry once).
         const buf = buffer.createBuffer(
             self.allocator,
             self.device,
             tensor_size,
             &self.default_strategy,
-        ) catch |err| {
-            if (err == buffer.BufferError.DeviceLost) return BufferContextError.DeviceLost;
-            return BufferContextError.AllocationFailed;
+        ) catch |err| switch (err) {
+            buffer.BufferError.DeviceLost => return BufferContextError.DeviceLost,
+            else => blk: {
+                if (self.scratch_pool.items.len == 0) return BufferContextError.AllocationFailed;
+                self.trimScratchPool();
+                break :blk buffer.createBuffer(
+                    self.allocator,
+                    self.device,
+                    tensor_size,
+                    &self.default_strategy,
+                ) catch |retry_err| {
+                    if (retry_err == buffer.BufferError.DeviceLost) return BufferContextError.DeviceLost;
+                    return BufferContextError.AllocationFailed;
+                };
+            },
         };
 
         // Correctness: Vulkan does not guarantee freshly allocated memory is zeroed.
@@ -2042,9 +2066,117 @@ pub const BufferContext = struct {
         };
     }
 
+    const max_scratch_pool_buffers: usize = 64;
+    const max_scratch_pool_bytes: u64 = 128 * 1024 * 1024;
+
+    fn shouldReuseScratchBufferSize(buf_size: u64, needed: u64) bool {
+        if (needed == 0 or buf_size < needed) return false;
+        const max_acceptable = @max(needed *| 2, @as(u64, 65536));
+        return buf_size <= max_acceptable;
+    }
+
+    /// Destroy all idle buffers currently parked in `scratch_pool`.
+    pub fn trimScratchPool(self: *BufferContext) void {
+        for (self.scratch_pool.items) |buf| {
+            buffer.destroyBuffer(self.allocator, buf);
+        }
+        self.scratch_pool.clearRetainingCapacity();
+        self.scratch_pool_bytes = 0;
+    }
+
+    /// Acquire a recyclable scratch buffer for a short-lived tensor, reusing a
+    /// previously deferred scratch buffer from `scratch_pool` when available.
+    ///
+    /// Intentionally skips `deferred_zero` to avoid an extra barrier: callers must
+    /// overwrite every logical byte they read before dispatch/copy-back.
+    pub fn allocateScratchForTensor(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) !*buffer.VkBuffer {
+        const base = tensorBase(tensor);
+        if (self.buffers.get(base)) |existing| return existing;
+
+        const raw_size: u64 = @as(u64, @intCast(tensor.nbytes()));
+        if (raw_size == 0) return BufferContextError.InvalidTensor;
+        const needed: u64 = std.mem.alignForward(u64, raw_size, 16);
+
+        var best_idx: ?usize = null;
+        var best_size: u64 = std.math.maxInt(u64);
+        for (self.scratch_pool.items, 0..) |candidate, idx| {
+            if (shouldReuseScratchBufferSize(candidate.size, needed) and candidate.size < best_size) {
+                best_idx = idx;
+                best_size = candidate.size;
+            }
+        }
+
+        const buf: *buffer.VkBuffer = if (best_idx) |idx| blk: {
+            const reused = self.scratch_pool.swapRemove(idx);
+            self.scratch_pool_bytes -|= reused.size;
+            reused.set_rows_cleared = false;
+            break :blk reused;
+        } else blk: {
+            const bucket_align: u64 = if (needed >= 1024 * 1024) 1024 * 1024 else 4096;
+            const alloc_size: u64 = if (needed > std.math.maxInt(u64) - (bucket_align - 1))
+                needed
+            else
+                std.mem.alignForward(u64, needed, bucket_align);
+            const created = buffer.createBuffer(
+                self.allocator,
+                self.device,
+                alloc_size,
+                &self.default_strategy,
+            ) catch |err| switch (err) {
+                buffer.BufferError.DeviceLost => return BufferContextError.DeviceLost,
+                else => retry_blk: {
+                    if (self.scratch_pool.items.len == 0) return BufferContextError.AllocationFailed;
+                    self.trimScratchPool();
+                    break :retry_blk buffer.createBuffer(
+                        self.allocator,
+                        self.device,
+                        alloc_size,
+                        &self.default_strategy,
+                    ) catch |retry_err| {
+                        if (retry_err == buffer.BufferError.DeviceLost) return BufferContextError.DeviceLost;
+                        return BufferContextError.AllocationFailed;
+                    };
+                },
+            };
+            created.recyclable = true;
+            break :blk created;
+        };
+
+        self.buffers.put(base, buf) catch |err| {
+            self.recycleOrDestroyBuffer(buf);
+            return err;
+        };
+        self.offsets.put(base, 0) catch |err| {
+            _ = self.buffers.remove(base);
+            self.recycleOrDestroyBuffer(buf);
+            return err;
+        };
+        if (base.buffer == null) {
+            base.buffer = &global_backend_buffer_tag;
+        }
+        self.total_allocated += buf.size;
+        return buf;
+    }
+
+    fn recycleOrDestroyBuffer(self: *BufferContext, buf: *buffer.VkBuffer) void {
+        if (buf.recyclable and
+            buf.device == self.device and
+            self.scratch_pool.items.len < max_scratch_pool_buffers and
+            self.scratch_pool_bytes +| buf.size <= max_scratch_pool_bytes)
+        {
+            self.scratch_pool.append(self.allocator, buf) catch {
+                buffer.destroyBuffer(self.allocator, buf);
+                return;
+            };
+            self.scratch_pool_bytes +|= buf.size;
+            return;
+        }
+        buffer.destroyBuffer(self.allocator, buf);
+    }
+
     pub fn flushDeferredDestroys(self: *BufferContext) void {
         for (self.deferred_destroy.items) |buf| {
-            buffer.destroyBuffer(self.allocator, buf);
+            self.recycleOrDestroyBuffer(buf);
         }
         self.deferred_destroy.clearRetainingCapacity();
 
@@ -2053,7 +2185,7 @@ pub const BufferContext = struct {
         while (pending) |buf| {
             pending = buf.deferred_destroy_next;
             buf.deferred_destroy_next = null;
-            buffer.destroyBuffer(self.allocator, buf);
+            self.recycleOrDestroyBuffer(buf);
         }
     }
 
@@ -2101,8 +2233,8 @@ pub const BufferContext = struct {
         total_allocated: u64,
     } {
         return .{
-            .buffer_count = self.buffers.count(),
-            .total_allocated = self.total_allocated,
+            .buffer_count = self.buffers.count() + self.scratch_pool.items.len,
+            .total_allocated = self.total_allocated +| self.scratch_pool_bytes,
         };
     }
 };
@@ -4204,4 +4336,13 @@ test "buffer_context: explicit layer split falls back on allocation failure" {
     try std.testing.expectEqual(@as(usize, 0), predicted);
 
     ctx.freeTensorBuffer(&t);
+}
+
+test "BufferContext: scratch recycle fit rejects undersized and oversized buffers" {
+    try std.testing.expect(!BufferContext.shouldReuseScratchBufferSize(0, 0));
+    try std.testing.expect(!BufferContext.shouldReuseScratchBufferSize(2048, 4096));
+    try std.testing.expect(BufferContext.shouldReuseScratchBufferSize(4096, 4096));
+    try std.testing.expect(BufferContext.shouldReuseScratchBufferSize(65536, 1024));
+    try std.testing.expect(BufferContext.shouldReuseScratchBufferSize(8 * 1024 * 1024, 4 * 1024 * 1024));
+    try std.testing.expect(!BufferContext.shouldReuseScratchBufferSize(9 * 1024 * 1024, 4 * 1024 * 1024));
 }

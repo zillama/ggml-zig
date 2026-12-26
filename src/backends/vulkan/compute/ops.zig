@@ -839,6 +839,24 @@ pub const OpDescriptor = struct {
     }
 };
 
+/// Shared source-type gate for Q8_1-backed quantized mat-vec kernels.
+pub fn supportsQ8_1MatVecSrcType(src0_type: GgmlType) bool {
+    return switch (src0_type) {
+        .q4_0,
+        .q4_1,
+        .q5_0,
+        .q5_1,
+        .q8_0,
+        .q2_k,
+        .q3_k,
+        .q4_k,
+        .q5_k,
+        .q6_k,
+        => true,
+        else => false,
+    };
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
