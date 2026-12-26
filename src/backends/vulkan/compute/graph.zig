@@ -802,15 +802,34 @@ pub fn buildGraph(
     const src3 = node.src[3];
     const src4 = node.src[4];
 
+    comptime {
+        if (ggml.GGML_MAX_SRC > 16) @compileError("CachedGroupRanges.src_mask requires u16 capacity");
+    }
     const CachedGroupRanges = struct {
         dst_tr: ?TensorRange = null,
-        src_trs: [ggml.GGML_MAX_SRC]?TensorRange = @splat(null),
+        src_mask: u16 = 0,
+        src_trs: [ggml.GGML_MAX_SRC]TensorRange = undefined,
+
+        inline fn getSrc(self: *const @This(), idx: usize) ?TensorRange {
+            const bit = @as(u16, 1) << @as(u4, @intCast(idx));
+            return if ((self.src_mask & bit) != 0) self.src_trs[idx] else null;
+        }
+
+        inline fn setSrc(self: *@This(), idx: usize, tr: TensorRange) void {
+            self.src_trs[idx] = tr;
+            self.src_mask |= @as(u16, 1) << @as(u4, @intCast(idx));
+        }
     };
     const additional_fused_ops: usize = if (ctx.num_additional_fused_ops <= 0)
         0
     else
         @as(usize, @intCast(ctx.num_additional_fused_ops));
-    var cached_ranges: [constants.MAX_FUSED_ADDS + 1]CachedGroupRanges = @splat(.{});
+    var cached_ranges: [constants.MAX_FUSED_ADDS + 1]CachedGroupRanges = undefined;
+    const cached_group_len = @min(additional_fused_ops + 1, cached_ranges.len);
+    for (cached_ranges[0..cached_group_len]) |*entry| {
+        entry.dst_tr = null;
+        entry.src_mask = 0;
+    }
     const dispatch_dev = ctx.device orelse return GraphComputeError.NoDevice;
 
     // Synchronization: only insert a full memory barrier when a real hazard is detected.
@@ -845,7 +864,7 @@ pub fn buildGraph(
 
             if (writes_to_memory) {
                 const dst_tr = getTensorRangeTracked(ctx, buf_ctx, cur_node) catch |err| return logAndMapHazardError("detect.dst_range", err);
-                if (i < cached_ranges.len) cached_ranges[i].dst_tr = dst_tr;
+                if (i < cached_group_len) cached_ranges[i].dst_tr = dst_tr;
                 if ((ctx.unsynced_nodes_read_active != 0 and
                     overlapsAnyBucketsCached(dst_tr, ctx.unsynced_nodes_read.items, &ctx.unsynced_nodes_read_bucket_map, &ctx.read_bucket_cache, ctx.hazard_gen)) or
                     (ctx.unsynced_nodes_written_active != 0 and
@@ -865,7 +884,7 @@ pub fn buildGraph(
                 const src_t = src_opt orelse continue;
                 if (isInternalFusedSource(cgraph, node_idx, i, src_t)) continue;
                 const src_tr = getTensorRangeTracked(ctx, buf_ctx, src_t) catch |err| return logAndMapHazardError("detect.src_range", err);
-                if (i < cached_ranges.len) cached_ranges[i].src_trs[src_idx] = src_tr;
+                if (i < cached_group_len) cached_ranges[i].setSrc(src_idx, src_tr);
 
                 // DEBUG: Trace why sync is not detected for MUL->MUL_MAT
                 if (ctx.trace.trace_sync_detect) {
@@ -966,9 +985,9 @@ pub fn buildGraph(
             const bit = @as(u32, 1) << @as(u5, @intCast(i));
             const writes_to_memory = (ctx.fused_ops_write_mask & bit) != 0;
             if (writes_to_memory) {
-                const dst_tr = (if (i < cached_ranges.len) cached_ranges[i].dst_tr else null) orelse blk: {
+                const dst_tr = (if (i < cached_group_len) cached_ranges[i].dst_tr else null) orelse blk: {
                     const tr = getTensorRangeTracked(ctx, buf_ctx, cur_node) catch |err| return logAndMapHazardError("record.dst_range", err);
-                    if (i < cached_ranges.len) cached_ranges[i].dst_tr = tr;
+                    if (i < cached_group_len) cached_ranges[i].dst_tr = tr;
                     break :blk tr;
                 };
                 if (ctx.prealloc_y_last_was_q8_1 and dst_tr.buf.buffer == ctx.prealloc_y_last_vk_buffer) {
@@ -998,9 +1017,9 @@ pub fn buildGraph(
             for (cur_node.src, 0..) |src_opt, src_idx| {
                 const src_t = src_opt orelse continue;
                 if (isInternalFusedSource(cgraph, node_idx, i, src_t)) continue;
-                const src_tr = (if (i < cached_ranges.len) cached_ranges[i].src_trs[src_idx] else null) orelse blk: {
+                const src_tr = (if (i < cached_group_len) cached_ranges[i].getSrc(src_idx) else null) orelse blk: {
                     const tr = getTensorRangeTracked(ctx, buf_ctx, src_t) catch |err| return logAndMapHazardError("record.src_range", err);
-                    if (i < cached_ranges.len) cached_ranges[i].src_trs[src_idx] = tr;
+                    if (i < cached_group_len) cached_ranges[i].setSrc(src_idx, tr);
                     break :blk tr;
                 };
                 recordTensorRangeTracked(
@@ -1035,19 +1054,20 @@ pub fn buildGraph(
     op_helpers.beginBufferInfoCache(dispatch_dev);
     defer op_helpers.resetBufferInfoCache();
     if (!dispatch_dev.trace_buffers) {
-        const group_len = @min(additional_fused_ops + 1, cached_ranges.len);
         var gi: usize = 0;
-        while (gi < group_len) : (gi += 1) {
+        while (gi < cached_group_len) : (gi += 1) {
             const cur_node_ptr = cgraph.getNode(node_idx + gi) orelse break;
             const cur_node: *GgmlTensor = @ptrCast(@alignCast(cur_node_ptr));
             if (cached_ranges[gi].dst_tr) |dst_tr| {
                 op_helpers.putBufferInfoCache(cur_node, dispatch_dev, dst_tr.buf, dst_tr.range.base);
             }
-            for (cur_node.src, 0..) |src_opt, src_idx| {
-                const src_t = src_opt orelse continue;
-                if (cached_ranges[gi].src_trs[src_idx]) |src_tr| {
-                    op_helpers.putBufferInfoCache(src_t, dispatch_dev, src_tr.buf, src_tr.range.base);
-                }
+            var mask = cached_ranges[gi].src_mask;
+            while (mask != 0) {
+                const src_idx: usize = @ctz(mask);
+                mask &= mask - 1;
+                const src_t = cur_node.src[src_idx] orelse continue;
+                const src_tr = cached_ranges[gi].src_trs[src_idx];
+                op_helpers.putBufferInfoCache(src_t, dispatch_dev, src_tr.buf, src_tr.range.base);
             }
         }
     }

@@ -135,21 +135,34 @@ pub const PlanError = error{
 ///
 /// Returns null when no layer index is found.
 pub fn parseLayerIndexFromTensorName(name: []const u8) ?u32 {
-    const trimmed = std.mem.trim(u8, name, " \t\r\n\x00");
-    if (trimmed.len == 0) return null;
-
-    const patterns = [_][]const u8{ "blk.", "layers." };
-    inline for (patterns) |pat| {
-        if (std.mem.startsWith(u8, trimmed, pat)) {
-            const rest = trimmed[pat.len..];
-            const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
-            const digits = rest[0..dot];
-            if (digits.len == 0) return null;
-            const v = std.fmt.parseInt(u32, digits, 10) catch return null;
-            return v;
+    var start: usize = 0;
+    while (start < name.len) : (start += 1) {
+        switch (name[start]) {
+            ' ', '\t', '\r', '\n', 0 => {},
+            else => break,
         }
     }
+    const rest_all = name[start..];
+    if (rest_all.len < 6) return null;
 
+    const after_prefix = if (rest_all[0] == 'b' and std.mem.startsWith(u8, rest_all, "blk."))
+        rest_all[4..]
+    else if (rest_all[0] == 'l' and std.mem.startsWith(u8, rest_all, "layers."))
+        rest_all[7..]
+    else
+        return null;
+
+    var idx: usize = 0;
+    var value: u32 = 0;
+    while (idx < after_prefix.len) : (idx += 1) {
+        const c = after_prefix[idx];
+        if (c == '.') {
+            return if (idx == 0) null else value;
+        }
+        if (c < '0' or c > '9') return null;
+        value = std.math.mul(u32, value, 10) catch return null;
+        value = std.math.add(u32, value, @as(u32, c - '0')) catch return null;
+    }
     return null;
 }
 
@@ -402,6 +415,10 @@ test "parseLayerIndexFromTensorName basic" {
     try std.testing.expectEqual(@as(?u32, null), parseLayerIndexFromTensorName(""));
     try std.testing.expectEqual(@as(?u32, null), parseLayerIndexFromTensorName("blk..weight"));
     try std.testing.expectEqual(@as(?u32, null), parseLayerIndexFromTensorName("blk.abc.weight"));
+    try std.testing.expectEqual(@as(?u32, 0), parseLayerIndexFromTensorName("  \t\x00blk.0."));
+    try std.testing.expectEqual(@as(?u32, null), parseLayerIndexFromTensorName("blk.12"));
+    try std.testing.expectEqual(@as(?u32, null), parseLayerIndexFromTensorName("blk.99999999999999.weight"));
+    try std.testing.expectEqual(@as(?u32, null), parseLayerIndexFromTensorName("blk.12\x00.weight"));
 }
 
 test "deviceForLayerFromCounts basic" {

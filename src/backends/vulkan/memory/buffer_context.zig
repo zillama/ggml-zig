@@ -3472,11 +3472,23 @@ pub fn getTensorBufferLocation(tensor: *ggml.ggml_tensor_struct) ?TensorBufferLo
 ///
 pub const OwnerReader = struct {
     contexts: *GlobalContexts,
+    last_dev_idx: ?usize = null,
+    last_ctx: ?*BufferContext = null,
 
     pub fn getDeviceIdxBase(self: *OwnerReader, base: *ggml.ggml_tensor_struct) ?usize {
         if (self.contexts.tensor_owner.get(base)) |owner_idx| {
-            if (self.contexts.contexts.get(owner_idx)) |owner_ctx| {
-                if (owner_ctx.hasTensorBufferBase(base)) return owner_idx;
+            const owner_ctx = if (self.last_dev_idx == owner_idx)
+                self.last_ctx
+            else blk: {
+                const c = self.contexts.contexts.get(owner_idx);
+                if (c != null) {
+                    self.last_dev_idx = owner_idx;
+                    self.last_ctx = c;
+                }
+                break :blk c;
+            };
+            if (owner_ctx) |ctx_ptr| {
+                if (ctx_ptr.hasTensorBufferBase(base)) return owner_idx;
             }
         }
         var it = self.contexts.contexts.iterator();
@@ -3485,6 +3497,8 @@ pub const OwnerReader = struct {
             const ctx_ptr = entry.value_ptr.*;
             if (ctx_ptr.hasTensorBufferBase(base)) {
                 self.contexts.tensor_owner.put(base, dev_idx) catch {};
+                self.last_dev_idx = dev_idx;
+                self.last_ctx = ctx_ptr;
                 return dev_idx;
             }
         }
@@ -3496,7 +3510,8 @@ pub const OwnerReader = struct {
     }
 
     pub fn end(self: *OwnerReader) void {
-        _ = self;
+        self.last_dev_idx = null;
+        self.last_ctx = null;
         std.Io.Threaded.mutexUnlock(&global_mutex);
     }
 };

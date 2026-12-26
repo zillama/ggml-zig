@@ -4600,28 +4600,28 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                 }
             }.call;
 
-            const predictByName = struct {
+            const resolveLayerDevice = struct {
                 fn call(
                     inner_alloc: std.mem.Allocator,
                     inner_cache: *std.AutoHashMap(u32, ?usize),
-                    tensor: *const ggml_mod.ggml_tensor_struct,
+                    layer_idx: u32,
                     slot_opt: ?*?buffer_context.OwnerReader,
                 ) ?usize {
-                    const slot = slot_opt orelse return buffer_context.predictDeviceForTensorByNameCached(inner_alloc, inner_cache, tensor);
-                    const layer_idx = layer_split.parseLayerIndexFromTensorName(tensorNameSlice(tensor)) orelse return null;
                     if (inner_cache.get(layer_idx)) |cached| return cached;
-                    if (slot.*) |*r| {
-                        if (r.getAssignedLayerDevice(layer_idx)) |assigned| {
-                            inner_cache.put(layer_idx, assigned) catch {};
-                            return assigned;
+                    if (slot_opt) |slot| {
+                        if (slot.*) |*r| {
+                            if (r.getAssignedLayerDevice(layer_idx)) |assigned| {
+                                inner_cache.put(layer_idx, assigned) catch {};
+                                return assigned;
+                            }
+                            // Cold miss on first graph: release lock around auto-split assignment, then re-acquire.
+                            r.end();
+                            slot.* = null;
+                            const predicted = buffer_context.predictDeviceForLayer(inner_alloc, layer_idx);
+                            inner_cache.put(layer_idx, predicted) catch {};
+                            slot.* = buffer_context.beginOwnerRead();
+                            return predicted;
                         }
-                        // Cold miss on first graph: release lock around auto-split assignment, then re-acquire.
-                        r.end();
-                        slot.* = null;
-                        const predicted = buffer_context.predictDeviceForLayer(inner_alloc, layer_idx);
-                        inner_cache.put(layer_idx, predicted) catch {};
-                        slot.* = buffer_context.beginOwnerRead();
-                        return predicted;
                     }
                     const predicted = buffer_context.predictDeviceForLayer(inner_alloc, layer_idx);
                     inner_cache.put(layer_idx, predicted) catch {};
@@ -4641,23 +4641,35 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                     n: *const ggml_mod.ggml_tensor_struct,
                     slot_opt: ?*?buffer_context.OwnerReader,
                 ) ?usize {
-                    // 1) Prefer weights (best proxy for the layer boundary and placement).
+                    // Single pass over sources: return immediately for `.weight` layer hints,
+                    // while remembering non-weight hints so we preserve priority order
+                    // (weight sources -> destination -> non-weight sources) without re-slicing.
+                    var non_weight_layers: [ggml_mod.GGML_MAX_SRC]u32 = undefined;
+                    var non_weight_count: usize = 0;
+
                     for (n.src) |src_opt| {
                         const src_t = src_opt orelse continue;
+                        if (src_t.name[0] == 0) continue;
                         const src_name = tensorNameSlice(src_t);
-                        if (!std.mem.endsWith(u8, src_name, ".weight")) continue;
-                        if (predictByName(inner_alloc, inner_cache, src_t, slot_opt)) |idx| return idx;
+                        const layer_idx = layer_split.parseLayerIndexFromTensorName(src_name) orelse continue;
+                        if (std.mem.endsWith(u8, src_name, ".weight")) {
+                            if (resolveLayerDevice(inner_alloc, inner_cache, layer_idx, slot_opt)) |idx| return idx;
+                        } else {
+                            non_weight_layers[non_weight_count] = layer_idx;
+                            non_weight_count += 1;
+                        }
                     }
 
-                    // 2) Fall back to destination name.
-                    if (predictByName(inner_alloc, inner_cache, n, slot_opt)) |idx| return idx;
+                    // Fall back to destination name.
+                    if (n.name[0] != 0) {
+                        if (layer_split.parseLayerIndexFromTensorName(tensorNameSlice(n))) |layer_idx| {
+                            if (resolveLayerDevice(inner_alloc, inner_cache, layer_idx, slot_opt)) |idx| return idx;
+                        }
+                    }
 
-                    // 3) Finally, try any non-weight source name (`.weight` sources were checked in step 1).
-                    for (n.src) |src_opt| {
-                        const src_t = src_opt orelse continue;
-                        const src_name = tensorNameSlice(src_t);
-                        if (std.mem.endsWith(u8, src_name, ".weight")) continue;
-                        if (predictByName(inner_alloc, inner_cache, src_t, slot_opt)) |idx| return idx;
+                    // Finally, try any non-weight source hints collected above.
+                    for (non_weight_layers[0..non_weight_count]) |layer_idx| {
+                        if (resolveLayerDevice(inner_alloc, inner_cache, layer_idx, slot_opt)) |idx| return idx;
                     }
 
                     return null;
