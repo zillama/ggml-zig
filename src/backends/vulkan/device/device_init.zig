@@ -769,6 +769,9 @@ fn buildEnabledFeaturesChain(
     // Vendor: device->subgroup_require_full_support = subgroup_size_control_features.computeFullSubgroups;
     // See vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:4615
     device.subgroup_require_full_support = compute_full_subgroups_supported;
+    device.coopmat1_fa_support = device.coopmat_support and
+        device.subgroup_require_full_support and
+        device.coopmat_support_16x16x16_f32acc;
 
     // Build the enabled features chain to pass into vkCreateDevice.
     // IMPORTANT: this chain is self-referential via pNext pointers. Returning it by

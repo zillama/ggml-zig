@@ -802,6 +802,20 @@ pub fn getPipelineForFlashAttn(
     return registry.getPipelineForFlashAttn(kv_type);
 }
 
+/// Get or create a shape-specialized flash attention pipeline (scalar, f16acc, or coopmat1).
+pub fn getOrCreateFlashAttnPipeline(
+    ctx: *graph.GraphComputeContext,
+    kv_type: ops.GgmlType,
+    hsk: u32,
+    hsv: u32,
+    n: u32,
+    kv: u32,
+    f32acc: bool,
+) ?*pipeline.VkPipeline {
+    const registry = pipeline_registry.getRegistryFromContext(ctx) orelse return null;
+    return registry.getOrCreateFlashAttnPipeline(kv_type, hsk, hsv, n, kv, f32acc);
+}
+
 /// Get pipeline for general op (fallback)
 pub fn getPipelineForOp(
     ctx: *graph.GraphComputeContext,

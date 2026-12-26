@@ -177,6 +177,96 @@ const QuantizeQ8_1Key = packed struct(u64) {
     _pad: u30 = 0,
 };
 
+const FlashAttnKey = packed struct(u64) {
+    kv_type: u8,
+    hsk: u16,
+    hsv: u16,
+    clamp: u1,
+    use_cm1: u1,
+    use_f16acc: u1,
+    br: u8,
+    d_split: u8,
+    _pad: u5 = 0,
+};
+
+const FlashAttnSelection = struct {
+    shader_name: []const u8,
+    use_cm1: bool,
+    use_f16acc: bool,
+    br: u32,
+    bc: u32,
+    d_split: u32,
+};
+
+fn resolveFlashAttnShader(
+    dev: *const device_mod.VkDevice,
+    kv_type: ops.GgmlType,
+    hsk: u32,
+    hsv: u32,
+    n: u32,
+    f32acc: bool,
+    has_shader: *const fn (*const device_mod.VkDevice, []const u8) bool,
+) ?FlashAttnSelection {
+    if (hsk == 0 or hsv == 0 or hsk > 256 or hsv > 256) return null;
+    if ((hsk % 16) != 0 or (hsv % 16) != 0) return null;
+
+    const base_name: []const u8 = switch (kv_type) {
+        .f16 => "flash_attn_f32_f16_f16",
+        .f32 => "flash_attn_f32_f16_f32",
+        else => return null,
+    };
+    const cm1_f16acc_name: []const u8 = switch (kv_type) {
+        .f16 => "flash_attn_f32_f16_f16_f16acc_cm1",
+        .f32 => "flash_attn_f32_f16_f32_f16acc_cm1",
+        else => return null,
+    };
+    const cm1_name: []const u8 = switch (kv_type) {
+        .f16 => "flash_attn_f32_f16_f16_cm1",
+        .f32 => "flash_attn_f32_f16_f32_cm1",
+        else => return null,
+    };
+    const scalar_f16acc_name: []const u8 = switch (kv_type) {
+        .f16 => "flash_attn_f32_f16_f16_f16acc",
+        .f32 => "flash_attn_f32_f16_f32_f16acc",
+        else => return null,
+    };
+
+    const cm1_d_split: u32 = if ((hsk % 64) == 0 and (hsv % 64) == 0)
+        16
+    else if ((hsk % 32) == 0 and (hsv % 32) == 0)
+        8
+    else
+        0;
+    const can_cm1 = dev.coopmat1_fa_support and
+        dev.subgroup_size == 32 and
+        n > 1 and
+        hsk <= 128 and
+        hsv <= 128 and
+        cm1_d_split != 0;
+    if (can_cm1) {
+        if (!f32acc and dev.coopmat_support_16x16x16_f16acc and dev.fp16 and has_shader(dev, cm1_f16acc_name)) {
+            return .{ .shader_name = cm1_f16acc_name, .use_cm1 = true, .use_f16acc = true, .br = 16, .bc = 64, .d_split = cm1_d_split };
+        }
+        if (has_shader(dev, cm1_name)) {
+            return .{ .shader_name = cm1_name, .use_cm1 = true, .use_f16acc = false, .br = 16, .bc = 64, .d_split = cm1_d_split };
+        }
+    }
+
+    const scalar_d_split: u32 = if ((hsk % 64) == 0 and (hsv % 64) == 0)
+        16
+    else if ((hsk % 32) == 0 and (hsv % 32) == 0)
+        8
+    else
+        4;
+    if (!f32acc and dev.fp16 and has_shader(dev, scalar_f16acc_name)) {
+        return .{ .shader_name = scalar_f16acc_name, .use_cm1 = false, .use_f16acc = true, .br = 1, .bc = 32, .d_split = scalar_d_split };
+    }
+    if (has_shader(dev, base_name)) {
+        return .{ .shader_name = base_name, .use_cm1 = false, .use_f16acc = false, .br = 1, .bc = 32, .d_split = scalar_d_split };
+    }
+    return null;
+}
+
 fn topkMoePipelineKey(pipeline_log2: u32, mode: ops.TopkMoeMode) u32 {
     return @bitCast(TopkMoeKey{
         .mode = @intCast(@backingInt(mode)),
@@ -2756,6 +2846,78 @@ pub const PipelineRegistry = struct {
         return self.lookupTypedPipeline(kv_type, flash_attn_pipeline_lookup_specs[0..]);
     }
 
+    pub fn getOrCreateFlashAttnPipeline(
+        self: *PipelineRegistry,
+        kv_type: ops.GgmlType,
+        hsk: u32,
+        hsv: u32,
+        n: u32,
+        kv: u32,
+        f32acc: bool,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureFlashAttnPipeline,
+            .{ kv_type, hsk, hsv, n, kv, f32acc },
+            "Failed to ensure flash_attn pipeline for kv={s} hsk={d} hsv={d}: {}",
+            .{ typeToName(kv_type), hsk, hsv },
+        );
+    }
+
+    fn ensureFlashAttnPipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        kv_type: ops.GgmlType,
+        hsk: u32,
+        hsv: u32,
+        n: u32,
+        kv: u32,
+        f32acc: bool,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        const sel = resolveFlashAttnShader(dev, kv_type, hsk, hsv, n, f32acc, deviceHasShader) orelse return null;
+        const clamp: u1 = @intFromBool((kv % sel.bc) != 0);
+        const key: u64 = @bitCast(FlashAttnKey{
+            .kv_type = @intCast(@backingInt(kv_type)),
+            .hsk = @intCast(hsk),
+            .hsv = @intCast(hsv),
+            .clamp = clamp,
+            .use_cm1 = @intFromBool(sel.use_cm1),
+            .use_f16acc = @intFromBool(sel.use_f16acc),
+            .br = @intCast(sel.br),
+            .d_split = @intCast(sel.d_split),
+        });
+        if (self.dynamic_pipelines.flash_attn.get(key)) |existing| return existing;
+
+        const wg_size: u32 = 128;
+        var name_buf: [128]u8 = undefined;
+        const pipeline_name = try dynamicName(
+            name_buf[0..],
+            "{s}_h{d}_v{d}_c{d}",
+            .{ sel.shader_name, hsk, hsv, clamp },
+        );
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+        spec.appendSlice(&.{ wg_size, sel.br, sel.bc, hsk, hsv, clamp, sel.d_split }) catch return error.OutOfMemory;
+
+        const required_sg: u32 = if (sel.use_cm1 and dev.canRequireSubgroupSize(dev.subgroup_size)) dev.subgroup_size else 0;
+        return try self.ensureCachedDynamicPipeline(
+            dev,
+            &self.dynamic_pipelines.flash_attn,
+            key,
+            .{
+                .pipeline_name = pipeline_name,
+                .shader_name = sel.shader_name,
+                .push_constant_size = @sizeOf(push_constants.FlashAttnPushConstants),
+                .parameter_count = 6,
+                .wg_denoms = .{ sel.br, 1, 1 },
+                .alignment = 1,
+                .disable_robustness = true,
+                .require_full_subgroups = sel.use_cm1,
+                .required_subgroup_size = required_sg,
+            },
+            spec,
+        );
+    }
+
     /// Get pipeline for matmul split-K reduction (`split_k_reduce.spv`).
     pub fn getPipelineForMulMatSplitKReduce(
         self: *const PipelineRegistry,
@@ -4482,4 +4644,44 @@ test "pipeline_registry: packed dynamic key layouts match bit shifts" {
         .can_pin = 1,
     });
     try std.testing.expectEqual((@as(u64, 1) << 33) | (@as(u64, 1) << 32) | 32, q8_key);
+}
+
+test "pipeline_registry: resolveFlashAttnShader selects cm1, f16acc, and scalar fallbacks" {
+    const hasAll = struct {
+        fn call(_: *const device_mod.VkDevice, _: []const u8) bool {
+            return true;
+        }
+    }.call;
+
+    var dev = device_mod.VkDevice.init(std.testing.allocator, 0);
+    dev.fp16 = true;
+    dev.subgroup_size = 32;
+    dev.coopmat1_fa_support = true;
+    dev.coopmat_support_16x16x16_f16acc = true;
+
+    const cm1_f16acc = resolveFlashAttnShader(&dev, .f16, 64, 64, 16, false, hasAll).?;
+    try std.testing.expectEqualStrings("flash_attn_f32_f16_f16_f16acc_cm1", cm1_f16acc.shader_name);
+    try std.testing.expect(cm1_f16acc.use_cm1 and cm1_f16acc.use_f16acc);
+    try std.testing.expectEqual(@as(u32, 16), cm1_f16acc.br);
+    try std.testing.expectEqual(@as(u32, 64), cm1_f16acc.bc);
+
+    const cm1_f32acc = resolveFlashAttnShader(&dev, .f32, 128, 128, 16, true, hasAll).?;
+    try std.testing.expectEqualStrings("flash_attn_f32_f16_f32_cm1", cm1_f32acc.shader_name);
+    try std.testing.expect(cm1_f32acc.use_cm1 and !cm1_f32acc.use_f16acc);
+
+    // HSK=256 exceeds 48 KiB cm1 shared memory; falls back to scalar f16acc.
+    const big_scalar = resolveFlashAttnShader(&dev, .f16, 256, 256, 16, false, hasAll).?;
+    try std.testing.expectEqualStrings("flash_attn_f32_f16_f16_f16acc", big_scalar.shader_name);
+    try std.testing.expect(!big_scalar.use_cm1);
+
+    // N=1 decode stays on scalar path.
+    const decode_scalar = resolveFlashAttnShader(&dev, .f16, 64, 64, 1, true, hasAll).?;
+    try std.testing.expectEqualStrings("flash_attn_f32_f16_f16", decode_scalar.shader_name);
+    try std.testing.expect(!decode_scalar.use_cm1 and !decode_scalar.use_f16acc);
+    try std.testing.expectEqual(@as(u32, 1), decode_scalar.br);
+
+    // Unsupported KV type / non-multiple-of-16 head dim rejected cleanly.
+    try std.testing.expect(resolveFlashAttnShader(&dev, .q4_0, 64, 64, 16, false, hasAll) == null);
+    try std.testing.expect(resolveFlashAttnShader(&dev, .f16, 48, 48, 16, false, hasAll) != null);
+    try std.testing.expect(resolveFlashAttnShader(&dev, .f16, 40, 40, 16, false, hasAll) == null);
 }

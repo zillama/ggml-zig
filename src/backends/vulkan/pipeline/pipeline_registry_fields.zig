@@ -102,6 +102,7 @@ pub const dynamic_pipeline_map_field_specs = [_]DynamicPipelineMapFieldSpec{
     .{ .field_name = "topk", .key_type = u32 },
     .{ .field_name = "topk_moe", .key_type = u32 },
     .{ .field_name = "solve_tri", .key_type = u64 },
+    .{ .field_name = "flash_attn", .key_type = u64 },
 };
 
 pub const matmul_family_slot_names = &.{

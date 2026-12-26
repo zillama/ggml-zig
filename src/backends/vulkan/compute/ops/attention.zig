@@ -28,7 +28,7 @@ const calcRowElements = h.calcRowElements;
 const minStorageAlignBytes = h.minStorageAlignBytes;
 const getPipelineForAttention = h.getPipelineForAttention;
 const getPipelineForRope = h.getPipelineForRope;
-const getPipelineForFlashAttn = h.getPipelineForFlashAttn;
+const getOrCreateFlashAttnPipeline = h.getOrCreateFlashAttnPipeline;
 const getBufferInfo = h.getBufferInfo;
 const dispatchPipeline = h.dispatchPipeline;
 const opDispatchF32 = h.opDispatchF32;
@@ -1331,7 +1331,6 @@ pub fn dispatchFlashAttn(
     // GQA (grouped query attention) (simplified)
     var gqa_ratio: u32 = 1;
     const qk_ratio: u32 = @intCast(@divTrunc(neq2, nek2));
-    const workgroups_x: u32 = @intCast(neq1);
     var workgroups_y: u32 = @intCast(neq2);
     const workgroups_z: u32 = @intCast(neq3);
 
@@ -1356,8 +1355,10 @@ pub fn dispatchFlashAttn(
     const split_kv: u32 = KV;
     const k_num: u32 = 1;
 
-    // Select pipeline
-    const pip = getPipelineForFlashAttn(ctx, toVkType(k.type_)) orelse return OpError.NoPipeline;
+    // Select shape-specialized pipeline (coopmat1/f16acc/scalar)
+    const f32acc = dst.op_params[3] == @backingInt(@import("../../../../types.zig").ggml_prec.F32);
+    const pip = getOrCreateFlashAttnPipeline(ctx, toVkType(k.type_), @intCast(neq0), HSV, N, KV, f32acc) orelse return OpError.NoPipeline;
+    const workgroups_x: u32 = N;
 
     // Buffers
     const q_buf = getBufferInfo(q, dev);
@@ -1911,4 +1912,99 @@ test "alibiHeadLog2 and packFlashAttnMaskNHeadLog2 validate bounds and bit posit
     try testing.expectEqual(@as(u32, (1 << 16) | 8), try packFlashAttnMaskNHeadLog2(8, true, false));
     try testing.expectEqual(@as(u32, (1 << 24) | (1 << 16) | 0xFFFF), try packFlashAttnMaskNHeadLog2(0xFFFF, true, true));
     try testing.expectError(OpError.InvalidTensor, packFlashAttnMaskNHeadLog2(0x10000, false, false));
+}
+
+test "dispatchFlashAttn: f32 KV scalar and coopmat1 match CPU reference" {
+    const allocator = testing.allocator;
+    var ctx = TestContext.init(allocator) catch |err| {
+        if (err == error.VulkanUnavailable or err == error.GgmlInitFailed) return;
+        return err;
+    };
+    defer ctx.deinit();
+
+    const dev = ctx.vk_backend.device orelse return error.SkipZigTest;
+    const cases = [_]struct { n: usize, kv: usize, prec: i32 }{
+        .{ .n = 1, .kv = 32, .prec = 10 }, // scalar f32acc
+        .{ .n = 16, .kv = 64, .prec = 10 }, // coopmat1 f32acc (when supported)
+        .{ .n = 16, .kv = 64, .prec = 0 }, // coopmat1 f16acc (when supported)
+    };
+    const hsk: usize = 64;
+    const n_heads: usize = 2;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hsk)));
+
+    for (cases) |tc| {
+        const q = ggml.ggml_new_tensor_4d(ctx.ggml_ctx, .F32, @intCast(hsk), @intCast(tc.n), @intCast(n_heads), 1);
+        const k = ggml.ggml_new_tensor_4d(ctx.ggml_ctx, .F32, @intCast(hsk), @intCast(tc.kv), @intCast(n_heads), 1);
+        const v = ggml.ggml_new_tensor_4d(ctx.ggml_ctx, .F32, @intCast(hsk), @intCast(tc.kv), @intCast(n_heads), 1);
+        const out = ggml.ggml_new_tensor_4d(ctx.ggml_ctx, .F32, @intCast(hsk), @intCast(n_heads), @intCast(tc.n), 1);
+        out.op = .FLASH_ATTN;
+        out.src[0] = q;
+        out.src[1] = k;
+        out.src[2] = v;
+        out.op_params[0] = @bitCast(scale);
+        out.op_params[1] = @bitCast(@as(f32, 0.0));
+        out.op_params[2] = @bitCast(@as(f32, 0.0));
+        out.op_params[3] = tc.prec;
+
+        const q_host = try allocator.alloc(f32, hsk * tc.n * n_heads);
+        defer allocator.free(q_host);
+        const k_host = try allocator.alloc(f32, hsk * tc.kv * n_heads);
+        defer allocator.free(k_host);
+        const v_host = try allocator.alloc(f32, hsk * tc.kv * n_heads);
+        defer allocator.free(v_host);
+
+        for (q_host, 0..) |*x, idx| x.* = @as(f32, @floatFromInt(@as(i32, @intCast((idx * 13 + 3) % 41)) - 20)) * 0.05;
+        for (k_host, 0..) |*x, idx| x.* = @as(f32, @floatFromInt(@as(i32, @intCast((idx * 7 + 11) % 37)) - 18)) * 0.05;
+        for (v_host, 0..) |*x, idx| x.* = @as(f32, @floatFromInt(@as(i32, @intCast((idx * 19 + 1) % 29)) - 14)) * 0.05;
+
+        q.data = @ptrCast(q_host.ptr);
+        k.data = @ptrCast(k_host.ptr);
+        v.data = @ptrCast(v_host.ptr);
+
+        _ = try ctx.buf_ctx.allocateAndUpload(q);
+        _ = try ctx.buf_ctx.allocateAndUpload(k);
+        _ = try ctx.buf_ctx.allocateAndUpload(v);
+        _ = try ctx.buf_ctx.allocateForTensor(out);
+
+        const pip = dev.pipeline_registry.getOrCreateFlashAttnPipeline(.f32, @intCast(hsk), @intCast(hsk), @intCast(tc.n), @intCast(tc.kv), tc.prec == 10) orelse return error.MissingFlashAttnPipeline;
+        try testing.expect(pip.compiled.load(.acquire));
+
+        try ctx.executeGraph(out);
+
+        const result = try ctx.readF32(out);
+        defer allocator.free(result);
+
+        const scores = try allocator.alloc(f32, tc.kv);
+        defer allocator.free(scores);
+
+        const tol: f32 = if (tc.prec == 0) 2e-2 else 2e-3;
+        for (0..n_heads) |head| {
+            for (0..tc.n) |qi| {
+                var max_s: f32 = -std.math.inf(f32);
+                for (0..tc.kv) |ki| {
+                    var dot: f32 = 0;
+                    for (0..hsk) |d| {
+                        const qv = q_host[(head * tc.n + qi) * hsk + d];
+                        const kv_val = k_host[(head * tc.kv + ki) * hsk + d];
+                        dot += qv * kv_val;
+                    }
+                    scores[ki] = dot * scale;
+                    max_s = @max(max_s, scores[ki]);
+                }
+                var sum_e: f32 = 0;
+                for (scores) |*s| {
+                    s.* = @exp(s.* - max_s);
+                    sum_e += s.*;
+                }
+                for (0..hsk) |d| {
+                    var acc: f32 = 0;
+                    for (0..tc.kv) |ki| {
+                        acc += (scores[ki] / sum_e) * v_host[(head * tc.kv + ki) * hsk + d];
+                    }
+                    const got = result[(qi * n_heads + head) * hsk + d];
+                    try testing.expectApproxEqAbs(acc, got, tol);
+                }
+            }
+        }
+    }
 }
