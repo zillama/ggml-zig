@@ -107,7 +107,7 @@ pub const VkDevice = struct {
     vulkan_memory_model: bool = false, // vulkanMemoryModel (Vulkan 1.2)
 
     // -- Fusion and optimization --
-    add_rms_fusion: bool = false, // !disable_fusion && subgroup_arithmetic && !Intel
+    add_rms_fusion: bool = false, // !disable_fusion && subgroup_arithmetic
     partials_binding_alignment: u32 = 4, // max(4, minStorageBufferOffsetAlignment)
     disable_fusion: bool = false, // GGML_VK_DISABLE_FUSION
     disable_host_visible_vidmem: bool = false, // GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM

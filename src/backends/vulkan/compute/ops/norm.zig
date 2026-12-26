@@ -931,3 +931,73 @@ test "group norm rejects channel counts that produce a partial group" {
     try testing.expect(!groupNormShapeIsValid(0, 1));
     try testing.expect(!groupNormShapeIsValid(4, 0));
 }
+
+extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern fn unsetenv(name: [*:0]const u8) c_int;
+
+test "rms_norm_mul_f32 fused matches reference with broadcast scale" {
+    const allocator = testing.allocator;
+    _ = setenv("GGML_VK_ENABLE_FUSION", "1", 1);
+    defer _ = unsetenv("GGML_VK_ENABLE_FUSION");
+
+    var ctx = try TestContext.init(allocator);
+    defer ctx.deinit();
+
+    const dev = ctx.vk_backend.device orelse return error.SkipZigTest;
+    const pip = dev.pipeline_registry.pipelines.pipeline_rms_norm_mul orelse return error.MissingFusedPipeline;
+    try testing.expect(pip.compiled.load(.acquire));
+    try testing.expect(dev.add_rms_fusion);
+
+    // Exercise multi-block row width (> 512) with broadcast 1D scale.
+    const ncols: usize = 768;
+    const nrows: usize = 3;
+    const n_elems = ncols * nrows;
+
+    const x = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .F32, @intCast(ncols), @intCast(nrows));
+    const scale = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .F32, @intCast(ncols), 1);
+
+    const host_x = try allocator.alloc(f32, n_elems);
+    defer allocator.free(host_x);
+    const host_scale = try allocator.alloc(f32, ncols);
+    defer allocator.free(host_scale);
+
+    for (0..nrows) |r| {
+        for (0..ncols) |c| {
+            const idx = r * ncols + c;
+            host_x[idx] = @as(f32, @floatFromInt(@as(i32, @intCast((idx * 17 + 5) % 97)) - 48)) * 0.1;
+        }
+    }
+    for (0..ncols) |c| {
+        host_scale[c] = 0.25 + @as(f32, @floatFromInt(c % 13)) * 0.1;
+    }
+    x.data = @ptrCast(host_x.ptr);
+    scale.data = @ptrCast(host_scale.ptr);
+
+    const eps: f32 = 1e-5;
+    const rms = ggml.ggml_rms_norm(ctx.ggml_ctx, x, eps);
+    const out = ggml.ggml_mul(ctx.ggml_ctx, rms, scale);
+
+    _ = try ctx.buf_ctx.allocateAndUpload(x);
+    _ = try ctx.buf_ctx.allocateAndUpload(scale);
+    _ = try ctx.buf_ctx.allocateForTensor(rms);
+    _ = try ctx.buf_ctx.allocateForTensor(out);
+
+    try ctx.executeGraph(out);
+
+    const result = try ctx.readF32(out);
+    defer allocator.free(result);
+
+    for (0..nrows) |r| {
+        var sum_sq: f64 = 0;
+        for (0..ncols) |c| {
+            const v: f64 = host_x[r * ncols + c];
+            sum_sq += v * v;
+        }
+        const inv_rms = 1.0 / @sqrt(sum_sq / @as(f64, @floatFromInt(ncols)) + eps);
+        for (0..ncols) |c| {
+            const idx = r * ncols + c;
+            const expected: f32 = @floatCast(@as(f64, host_x[idx]) * inv_rms * @as(f64, host_scale[c]));
+            try testing.expectApproxEqAbs(expected, result[idx], 1e-4);
+        }
+    }
+}

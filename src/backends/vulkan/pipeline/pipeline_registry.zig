@@ -3130,6 +3130,13 @@ pub const PipelineRegistry = struct {
                 block_size,
                 @intFromBool(dev.driver_id != .qualcomm_proprietary),
             }),
+            .rms_norm_mul_block_size => |block_size| try spec.appendSlice(&.{
+                0,
+                1,
+                0,
+                block_size,
+                @intFromBool(dev.driver_id != .qualcomm_proprietary),
+            }),
             .cumsum => try spec.appendSlice(&.{ 256, dev.subgroup_size }),
             .subgroup_size => try spec.append(@as(u32, @intCast(dev.subgroup_size))),
         }
@@ -3936,6 +3943,11 @@ test "RMS block specialization matches vendor IDs and Qualcomm unroll policy" {
     var qualcomm_spec = try registry.buildStaticPipelineSpecialization(dev, .{ .rms_norm_block_size = 128 });
     defer qualcomm_spec.deinit();
     try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 128, 0 }, qualcomm_spec.values.items);
+
+    dev.driver_id = .nvidia_proprietary;
+    var mul_spec = try registry.buildStaticPipelineSpecialization(dev, .{ .rms_norm_mul_block_size = 512 });
+    defer mul_spec.deinit();
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 0, 512, 1 }, mul_spec.values.items);
 }
 
 test "aligned matmul pipeline rejects partial output tiles" {

@@ -1986,10 +1986,8 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
         }
     }
 
-    // Set up add_rms_fusion
-    device.add_rms_fusion = !device.disable_fusion and
-        device.subgroup_arithmetic and
-        device.vendor_id != constants.VK_VENDOR_ID_INTEL;
+    // Set up add_rms_fusion (matches vendor: no Intel exclusion).
+    device.add_rms_fusion = !device.disable_fusion and device.subgroup_arithmetic;
 
     device.partials_binding_alignment = @max(
         4,
