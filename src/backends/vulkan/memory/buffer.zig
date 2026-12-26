@@ -1305,6 +1305,9 @@ pub fn createBuffer(
             if ((attempted_memory_types & type_bit) != 0) continue;
             attempted_memory_types |= type_bit;
 
+            const actual_flags = mem_props.memory_types[type_idx].property_flags;
+            const should_map = flags.host_visible or (dev.uma and actual_flags.host_visible);
+
             if (!dev.disable_suballocation) {
                 const slab_cap = if (dev.max_memory_allocation_size > 0)
                     @min(dev.suballoc_slab_max_bytes, dev.max_memory_allocation_size)
@@ -1322,7 +1325,7 @@ pub fn createBuffer(
                     vkd,
                     dev.device,
                     type_idx,
-                    flags.host_visible,
+                    should_map,
                     dev.buffer_device_address,
                     dev.memory_priority,
                     mem_alloc_flags,
@@ -1355,6 +1358,8 @@ pub fn createBuffer(
                             const addr_info = vk.BufferDeviceAddressInfo{ .buffer = buffer_handle };
                             bda_addr = vkd.getBufferDeviceAddress(dev.device, &addr_info);
                         }
+                        var stored_flags = actual_flags;
+                        stored_flags.host_visible = should_map and sub.mapped_ptr != null;
                         const buf = allocator.create(VkBuffer) catch return BufferError.OutOfMemory;
                         buf.* = VkBuffer{
                             .device = dev,
@@ -1365,7 +1370,7 @@ pub fn createBuffer(
                             .suballoc_slab_id = sub.slab_id,
                             .size = size,
                             .bda_addr = bda_addr,
-                            .memory_property_flags = flags.toInt(),
+                            .memory_property_flags = stored_flags.toInt(),
                             .ptr = sub.mapped_ptr,
                         };
                         keep_sub = true;
@@ -1404,7 +1409,7 @@ pub fn createBuffer(
                 vkd.unmapMemory(dev.device, device_memory);
             };
 
-            if (flags.host_visible) {
+            if (should_map) {
                 const ptr = vkd.mapMemory(dev.device, device_memory, 0, vk.WHOLE_SIZE, .{}) catch |err| blk: {
                     if (err == error.DeviceLost) return BufferError.DeviceLost;
                     break :blk null;
@@ -1429,6 +1434,9 @@ pub fn createBuffer(
                 bda_addr = vkd.getBufferDeviceAddress(dev.device, &addr_info);
             }
 
+            var stored_flags = actual_flags;
+            stored_flags.host_visible = should_map and mapped_ptr != null;
+
             // Allocate buffer struct
             const buf = allocator.create(VkBuffer) catch {
                 return BufferError.OutOfMemory;
@@ -1439,8 +1447,9 @@ pub fn createBuffer(
                 .buffer = buffer_handle,
                 .device_memory = device_memory,
                 .size = size,
+                .alloc_size = mem_req.size,
                 .bda_addr = bda_addr,
-                .memory_property_flags = flags.toInt(),
+                .memory_property_flags = stored_flags.toInt(),
                 .ptr = mapped_ptr,
             };
 
@@ -1495,8 +1504,10 @@ fn findMemoryTypeIndices(
             (mem_type.property_flags.host_visible);
         const has_host_coherent = !required_flags.host_coherent or
             (mem_type.property_flags.host_coherent);
+        const has_host_cached = !required_flags.host_cached or
+            (mem_type.property_flags.host_cached);
 
-        if (has_device_local and has_host_visible and has_host_coherent) {
+        if (has_device_local and has_host_visible and has_host_coherent and has_host_cached) {
             result[count] = @intCast(i);
             count += 1;
             if (count >= 32) break;
@@ -1618,9 +1629,14 @@ pub fn createStagingBuffer(
     dev: *device_mod.VkDevice,
     size: u64,
 ) BufferError!*VkBuffer {
-    // Staging buffers are always host visible + coherent
-    const req_flags = memory.MemoryPropertyPresets.HostVisibleCoherent;
-    return createBufferCheck(allocator, dev, size, req_flags, null);
+    // Prefer host-visible + coherent + cached so device->host staging reads avoid WC RAM stalls.
+    const preferred_flags = memory.MemoryPropertyFlags{
+        .host_visible = true,
+        .host_coherent = true,
+        .host_cached = true,
+    };
+    const fallback_flags = memory.MemoryPropertyPresets.HostVisibleCoherent;
+    return createBufferCheck(allocator, dev, size, preferred_flags, fallback_flags);
 }
 
 // =============================================================================
@@ -2812,6 +2828,255 @@ pub fn bufferCopyHostStagedManySyncPipelined(
 /// - Performs at most 2 queue submits per batch (src download + dst upload).
 ///
 /// Refactor: used by multi-device tensor migration batching (device A -> host staging -> device B).
+/// Batched copy from host-visible source buffers (e.g. UMA) into device-local destination buffers.
+/// Coalesces all regions per staging chunk into one command buffer submit on `dst_dev`.
+pub fn bufferCopyHostVisibleSrcManySync(
+    dst_dev: *device_mod.VkDevice,
+    regions: []const HostStagedCopyRegion,
+    max_batch_bytes: u64,
+) !HostStagedCopyManyResult {
+    if (regions.len == 0) return .{ .src_submits = 0, .dst_submits = 0, .bytes = 0 };
+    if (max_batch_bytes == 0) return error.InvalidSize;
+
+    const dst_vkd = dst_dev.vkd orelse return error.NoDeviceWrapper;
+    const dst_queue = syncQueue(dst_dev).queue;
+    if (dst_queue == .null_handle) return error.NoQueue;
+
+    const dst_staging_cache = getGlobalSyncStagingCache(dst_dev.allocator);
+    const staging_size = transferStagingSize(max_batch_bytes, regions);
+    if (staging_size == 0) return .{ .src_submits = 0, .dst_submits = 0, .bytes = 0 };
+
+    // Pre-validate all regions before recording so errors never leave cmd_buf in Recording state.
+    for (regions) |r| {
+        if (r.size == 0) continue;
+        if (!r.src.isHostVisible() or r.dst.isHostVisible()) return error.InvalidArgument;
+        if (r.src.ptr == null) return error.NotMapped;
+        if (r.dst.device == null or r.dst.device.?.idx != dst_dev.idx) return error.InvalidArgument;
+        if (r.src_offset > r.src.size or r.size > r.src.size - r.src_offset) return error.InvalidOffset;
+        if (r.dst_offset > r.dst.size or r.size > r.dst.size - r.dst_offset) return error.InvalidOffset;
+    }
+
+    const dst_staging = try dst_staging_cache.getOrCreate(dst_dev, staging_size);
+    const dst_staging_ptr = dst_staging.ptr orelse return error.StagingNotMapped;
+
+    const dst_transfer_cache = getGlobalSyncTransferCache(dst_dev.allocator);
+    const dst_res = try dst_transfer_cache.getOrCreate(dst_dev);
+    const dst_cmd = dst_res.cmd_buf;
+
+    const begin_info = vk.CommandBufferBeginInfo{
+        .flags = .{ .one_time_submit = true },
+        .p_inheritance_info = null,
+    };
+
+    const staging_cap: u64 = @min(max_batch_bytes, dst_staging.size);
+    if (staging_cap == 0) return error.InvalidSize;
+
+    var total_bytes: u64 = 0;
+    var dst_submits: u32 = 0;
+    var i: usize = 0;
+    var pending_off: u64 = 0;
+
+    while (i < regions.len) {
+        dst_vkd.resetCommandBuffer(dst_cmd, .{}) catch |err| return dst_res.mapError(err);
+        dst_vkd.beginCommandBuffer(dst_cmd, &begin_info) catch |err| return dst_res.mapError(err);
+        cmdBarrierBeforeTransferWrite(dst_vkd, dst_cmd);
+
+        var staging_off: u64 = 0;
+        var batch_bytes: u64 = 0;
+
+        while (staging_off < staging_cap and i < regions.len) {
+            const r = regions[i];
+            if (pending_off >= r.size) {
+                i += 1;
+                pending_off = 0;
+                continue;
+            }
+            if (!r.src.isHostVisible() or r.dst.isHostVisible()) return error.InvalidArgument;
+            const src_ptr = r.src.ptr orelse return error.NotMapped;
+
+            const remain: u64 = r.size - pending_off;
+            const take: u64 = @min(remain, staging_cap - staging_off);
+            const src_off = r.src_offset + pending_off;
+            const dst_off = r.dst_offset + pending_off;
+
+            try r.src.invalidateIfNeeded(src_off, take);
+            @memcpy((dst_staging_ptr + staging_off)[0..@intCast(take)], (src_ptr + src_off)[0..@intCast(take)]);
+
+            const copy_region = vk.BufferCopy{
+                .src_offset = staging_off,
+                .dst_offset = dst_off,
+                .size = take,
+            };
+            dst_vkd.cmdCopyBuffer(dst_cmd, dst_staging.buffer, r.dst.buffer, &.{copy_region});
+
+            staging_off += take;
+            batch_bytes +|= take;
+            total_bytes +|= take;
+            if (take < remain) {
+                pending_off += take;
+                break;
+            }
+            i += 1;
+            pending_off = 0;
+        }
+
+        cmdBarrierAfterTransferWrite(dst_vkd, dst_cmd);
+        dst_vkd.endCommandBuffer(dst_cmd) catch |err| return dst_res.mapError(err);
+        if (batch_bytes == 0) break;
+
+        try dst_staging.flushIfNeeded(0, batch_bytes);
+        const submit_info = vk.SubmitInfo{
+            .wait_semaphore_count = 0,
+            .p_wait_semaphores = null,
+            .p_wait_dst_stage_mask = null,
+            .command_buffer_count = 1,
+            .p_command_buffers = @ptrCast(&dst_cmd),
+            .signal_semaphore_count = 0,
+            .p_signal_semaphores = null,
+        };
+        try dst_res.submitAndWait(dst_vkd, dst_queue, submit_info);
+        dst_submits +|= 1;
+    }
+
+    return .{ .src_submits = 0, .dst_submits = dst_submits, .bytes = total_bytes };
+}
+
+/// Batched copy from device-local source buffers into host-visible destination buffers (e.g. UMA).
+/// Coalesces all regions per staging chunk into one command buffer submit on `src_dev`.
+pub fn bufferCopyHostVisibleDstManySync(
+    src_dev: *device_mod.VkDevice,
+    regions: []const HostStagedCopyRegion,
+    max_batch_bytes: u64,
+) !HostStagedCopyManyResult {
+    if (regions.len == 0) return .{ .src_submits = 0, .dst_submits = 0, .bytes = 0 };
+    if (max_batch_bytes == 0) return error.InvalidSize;
+
+    const src_vkd = src_dev.vkd orelse return error.NoDeviceWrapper;
+    const src_queue = syncQueue(src_dev).queue;
+    if (src_queue == .null_handle) return error.NoQueue;
+
+    const src_staging_cache = getGlobalSyncStagingCache(src_dev.allocator);
+    const staging_size = transferStagingSize(max_batch_bytes, regions);
+    if (staging_size == 0) return .{ .src_submits = 0, .dst_submits = 0, .bytes = 0 };
+
+    // Pre-validate all regions (including dst.ptr) before submitting any GPU copy.
+    for (regions) |r| {
+        if (r.size == 0) continue;
+        if (r.src.isHostVisible() or !r.dst.isHostVisible()) return error.InvalidArgument;
+        if (r.dst.ptr == null) return error.NotMapped;
+        if (r.src.device == null or r.src.device.?.idx != src_dev.idx) return error.InvalidArgument;
+        if (r.src_offset > r.src.size or r.size > r.src.size - r.src_offset) return error.InvalidOffset;
+        if (r.dst_offset > r.dst.size or r.size > r.dst.size - r.dst_offset) return error.InvalidOffset;
+    }
+
+    const src_staging = try src_staging_cache.getOrCreate(src_dev, staging_size);
+    const src_staging_ptr = src_staging.ptr orelse return error.StagingNotMapped;
+
+    const src_transfer_cache = getGlobalSyncTransferCache(src_dev.allocator);
+    const src_res = try src_transfer_cache.getOrCreate(src_dev);
+    const src_cmd = src_res.cmd_buf;
+
+    const begin_info = vk.CommandBufferBeginInfo{
+        .flags = .{ .one_time_submit = true },
+        .p_inheritance_info = null,
+    };
+
+    const staging_cap: u64 = @min(max_batch_bytes, src_staging.size);
+    if (staging_cap == 0) return error.InvalidSize;
+
+    var total_bytes: u64 = 0;
+    var src_submits: u32 = 0;
+    var i: usize = 0;
+    var pending_off: u64 = 0;
+
+    while (i < regions.len) {
+        const batch_start_i = i;
+        const batch_start_off = pending_off;
+
+        src_vkd.resetCommandBuffer(src_cmd, .{}) catch |err| return src_res.mapError(err);
+        src_vkd.beginCommandBuffer(src_cmd, &begin_info) catch |err| return src_res.mapError(err);
+        cmdBarrierBeforeTransferRead(src_vkd, src_cmd);
+
+        var staging_off: u64 = 0;
+        var batch_bytes: u64 = 0;
+
+        while (staging_off < staging_cap and i < regions.len) {
+            const r = regions[i];
+            if (pending_off >= r.size) {
+                i += 1;
+                pending_off = 0;
+                continue;
+            }
+            if (r.src.isHostVisible() or !r.dst.isHostVisible()) return error.InvalidArgument;
+
+            const remain: u64 = r.size - pending_off;
+            const take: u64 = @min(remain, staging_cap - staging_off);
+            const src_off = r.src_offset + pending_off;
+
+            const copy_region = vk.BufferCopy{
+                .src_offset = src_off,
+                .dst_offset = staging_off,
+                .size = take,
+            };
+            src_vkd.cmdCopyBuffer(src_cmd, r.src.buffer, src_staging.buffer, &.{copy_region});
+
+            staging_off += take;
+            batch_bytes +|= take;
+            total_bytes +|= take;
+            if (take < remain) {
+                pending_off += take;
+                break;
+            }
+            i += 1;
+            pending_off = 0;
+        }
+
+        src_vkd.endCommandBuffer(src_cmd) catch |err| return src_res.mapError(err);
+        if (batch_bytes == 0) break;
+
+        const submit_info = vk.SubmitInfo{
+            .wait_semaphore_count = 0,
+            .p_wait_semaphores = null,
+            .p_wait_dst_stage_mask = null,
+            .command_buffer_count = 1,
+            .p_command_buffers = @ptrCast(&src_cmd),
+            .signal_semaphore_count = 0,
+            .p_signal_semaphores = null,
+        };
+        try src_res.submitAndWait(src_vkd, src_queue, submit_info);
+        src_submits +|= 1;
+
+        try src_staging.invalidateIfNeeded(0, batch_bytes);
+
+        var copy_i = batch_start_i;
+        var copy_off = batch_start_off;
+        var copy_staging_off: u64 = 0;
+        while (copy_staging_off < batch_bytes and copy_i < regions.len) {
+            const r = regions[copy_i];
+            if (copy_off >= r.size) {
+                copy_i += 1;
+                copy_off = 0;
+                continue;
+            }
+            const dst_ptr = r.dst.ptr orelse return error.NotMapped;
+            const remain: u64 = r.size - copy_off;
+            const take: u64 = @min(remain, batch_bytes - copy_staging_off);
+            const dst_off = r.dst_offset + copy_off;
+            @memcpy((dst_ptr + dst_off)[0..@intCast(take)], (src_staging_ptr + copy_staging_off)[0..@intCast(take)]);
+            try r.dst.flushIfNeeded(dst_off, take);
+            copy_staging_off += take;
+            if (take < remain) {
+                copy_off += take;
+                break;
+            }
+            copy_i += 1;
+            copy_off = 0;
+        }
+    }
+
+    return .{ .src_submits = src_submits, .dst_submits = 0, .bytes = total_bytes };
+}
+
 pub fn bufferCopyHostStagedManySync(
     src_dev: *device_mod.VkDevice,
     dst_dev: *device_mod.VkDevice,
@@ -3071,6 +3336,7 @@ pub fn bufferMemsetMany(
         if (buf.isHostVisible() and dev.uma) {
             const dst_ptr = try mappedPtrOrError(buf);
             fillHostPatternU32(dst_ptr, 0, buf.size, value);
+            try buf.flushIfNeeded(0, buf.size);
             continue;
         }
 

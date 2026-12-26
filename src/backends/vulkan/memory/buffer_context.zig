@@ -896,12 +896,20 @@ pub fn uploadHostTensorsBatch(
 /// For tensors without a host pointer, falls back to per-tensor host-staged migration.
 ///
 /// Refactor: helper for ggml multi-device scheduling (no vendor equivalent).
+pub const RuntimeInputKey = struct {
+    device_idx: usize,
+    tensor: *ggml.ggml_tensor_struct,
+};
+
+pub const RuntimeInputSet = std.AutoHashMap(RuntimeInputKey, void);
+
 pub fn ensureTensorsOnDeviceBatch(
     allocator: std.mem.Allocator,
     tensors: []const *ggml.ggml_tensor_struct,
     device_idx: usize,
-) MultiDeviceError!void {
-    if (tensors.len == 0) return;
+    runtime_uploaded: ?*RuntimeInputSet,
+) MultiDeviceError!bool {
+    if (tensors.len == 0) return false;
     const target_ctx = ensureGlobalContextForDevice(allocator, device_idx) orelse return MultiDeviceError.AllocationFailed;
 
     const scratch = getGlobalBatchTransferScratch(allocator);
@@ -909,6 +917,8 @@ pub fn ensureTensorsOnDeviceBatch(
     defer std.Io.Threaded.mutexUnlock(&scratch.mutex);
 
     scratch.beginEnsure(tensors.len) catch return MultiDeviceError.OutOfMemory;
+    var did_gpu_dst_transfer = false;
+    var has_any_migration = false;
 
     // First pass: allocate destinations and collect host-backed uploads.
     for (tensors) |t| {
@@ -917,9 +927,10 @@ pub fn ensureTensorsOnDeviceBatch(
         const src_idx = getTensorDeviceIdx(base);
         const already_on_target = (src_idx != null and src_idx.? == device_idx and target_ctx.hasTensorBuffer(base));
 
-        // Runtime-updated host inputs (e.g. token/pos tensors) must be uploaded on *every*
-        // graph build, even if they already have a buffer on this device. Otherwise, the
-        // first upload "sticks" and other devices will see stale values (incorrect logits).
+        // Runtime-updated host inputs (e.g. token/pos tensors) must be uploaded once per
+        // device per graph build, even if they already have a buffer on this device.
+        // Without per-graph dedup, every node referencing inp_pos/inp_tokens triggers a
+        // redundant synchronous staging upload.
         const is_runtime_host_input = blk: {
             if (base.data == null) break :blk false;
             const flags: i32 = base.flags;
@@ -928,7 +939,12 @@ pub fn ensureTensorsOnDeviceBatch(
             if (base.type_ == .I32) break :blk true;
             break :blk false;
         };
-        if (already_on_target and !is_runtime_host_input) {
+        const upload_key = RuntimeInputKey{ .device_idx = device_idx, .tensor = base };
+        const already_uploaded_runtime = if (runtime_uploaded) |set|
+            is_runtime_host_input and set.contains(upload_key) and target_ctx.hasTensorBuffer(base)
+        else
+            false;
+        if ((already_on_target and !is_runtime_host_input) or already_uploaded_runtime) {
             markTensorBackendBuffer(t);
             continue;
         }
@@ -953,7 +969,7 @@ pub fn ensureTensorsOnDeviceBatch(
             continue;
         }
 
-        // No host pointer: try to batch device-local migrations by source device.
+        // No host pointer: batch device-local and mixed host-visible migrations by source device.
         if (src_idx != null and src_idx.? != device_idx) {
             const src_ctx = getContextByDeviceIdx(src_idx.?) orelse return MultiDeviceError.TensorNotFound;
             const src_buf = src_ctx.getTensorBuffer(base) orelse return MultiDeviceError.TensorNotFound;
@@ -967,13 +983,6 @@ pub fn ensureTensorsOnDeviceBatch(
             // flush (device-segment switch) would otherwise wipe the contents we just copied.
             removeDeferredZero(&target_ctx.deferred_zero, base);
 
-            // If either side is host-visible, defer to the per-tensor helper (it handles
-            // all combinations and uses the cheapest path).
-            if (src_buf.isHostVisible() or dst_buf.isHostVisible()) {
-                try ensureTensorOnDevice(allocator, base, device_idx);
-                continue;
-            }
-
             const size: u64 = @as(u64, @intCast(base.nbytes()));
             if (size == 0) {
                 try recordTensorOwnerGlobal(base, device_idx);
@@ -984,23 +993,62 @@ pub fn ensureTensorsOnDeviceBatch(
             const dst_base: u64 = target_ctx.getTensorOffset(base) + @as(u64, @intCast(base.view_offs));
 
             if (src_idx.? >= instance.GGML_VK_MAX_DEVICES) {
-                try ensureTensorOnDevice(allocator, base, device_idx);
+                if (try ensureTensorOnDeviceWithTransferFlag(allocator, base, device_idx)) {
+                    did_gpu_dst_transfer = true;
+                }
                 continue;
             }
 
-            scratch.migration_groups[src_idx.?].append(scratch.allocator, .{
+            const copy_region = buffer.HostStagedCopyRegion{
                 .src = src_buf,
                 .src_offset = src_base,
                 .dst = dst_buf,
                 .dst_offset = dst_base,
                 .size = size,
-            }) catch return MultiDeviceError.OutOfMemory;
-            scratch.migrated.append(scratch.allocator, base) catch return MultiDeviceError.OutOfMemory;
+            };
+            const src_hv = src_buf.isHostVisible();
+            const dst_hv = dst_buf.isHostVisible();
+            if (src_hv and dst_hv) {
+                // Both sides mapped (e.g. UMA->host-visible): pure CPU memcpy, 0 GPU submits.
+                const env_cfg = env.config();
+                const track_time = env_cfg.log_device_switch or env_cfg.multi_device_stats;
+                var timer = if (track_time) utils.Timer.start() else null;
+                _ = buffer.bufferCopyHostStagedSync(src_buf, src_base, dst_buf, dst_base, size) catch |err| {
+                    logTensorTransferFailure("device_migration", base, src_idx, device_idx, err);
+                    return mapBufferTransferError(err);
+                };
+                const elapsed_ns: u64 = if (timer) |*tm| tm.read() else 0;
+                if (env_cfg.log_device_switch) {
+                    const base_name = tensorNameSliceGlobal(base);
+                    std.log.info(
+                        "vk multi-device: migrate both_hv '{s}' dev {}->{} bytes={} src_flags=0x{x} dst_flags=0x{x} time_ms={d:.2}",
+                        .{ base_name, src_idx.?, device_idx, size, src_buf.memory_property_flags, dst_buf.memory_property_flags, @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0 },
+                    );
+                }
+                recordMigrationStats(size, elapsed_ns);
+                recordTransferBytes(src_idx.?, size);
+                recordTransferBytes(device_idx, size);
+                scratch.migrated.append(scratch.allocator, base) catch return MultiDeviceError.OutOfMemory;
+            } else if (src_hv) {
+                scratch.src_hv_migration_groups[src_idx.?].append(scratch.allocator, copy_region) catch return MultiDeviceError.OutOfMemory;
+                scratch.migrated.append(scratch.allocator, base) catch return MultiDeviceError.OutOfMemory;
+                has_any_migration = true;
+            } else if (dst_hv) {
+                scratch.dst_hv_migration_groups[src_idx.?].append(scratch.allocator, copy_region) catch return MultiDeviceError.OutOfMemory;
+                scratch.migrated.append(scratch.allocator, base) catch return MultiDeviceError.OutOfMemory;
+                has_any_migration = true;
+            } else {
+                scratch.migration_groups[src_idx.?].append(scratch.allocator, copy_region) catch return MultiDeviceError.OutOfMemory;
+                scratch.migrated.append(scratch.allocator, base) catch return MultiDeviceError.OutOfMemory;
+                has_any_migration = true;
+            }
             continue;
         }
 
         // Fallback: handle per tensor (device->host->device) or allocate+upload from host pointer.
-        try ensureTensorOnDevice(allocator, base, device_idx);
+        if (try ensureTensorOnDeviceWithTransferFlag(allocator, base, device_idx)) {
+            did_gpu_dst_transfer = true;
+        }
     }
 
     if (scratch.write_regions.items.len != 0) {
@@ -1024,28 +1072,97 @@ pub fn ensureTensorsOnDeviceBatch(
         // Stats: count bytes moved regardless of whether host-visible shortcuts applied.
         recordTransferBytes(device_idx, res.bytes);
         if (res.submits != 0) {
+            did_gpu_dst_transfer = true;
             var s: u32 = 0;
             while (s < res.submits) : (s += 1) recordTransferSubmitOnly(device_idx);
         }
 
-        for (tensors) |t| {
+        for (scratch.write_tensors.items) |t| {
             const base = tensorBaseGlobal(t);
-            if (base.data != null) try recordTensorOwnerGlobal(base, device_idx);
+            try recordTensorOwnerGlobal(base, device_idx);
+            if (runtime_uploaded) |set| {
+                const flags: i32 = base.flags;
+                if ((flags & @backingInt(ggml.ggml_tensor_flag.INPUT)) != 0 or base.type_ == .I32) {
+                    set.put(.{ .device_idx = device_idx, .tensor = base }, {}) catch return MultiDeviceError.OutOfMemory;
+                }
+            }
         }
     }
 
-    // Second pass: batch device-local -> device-local migrations by source device.
+    if (!has_any_migration) {
+        for (scratch.migrated.items) |t| {
+            try recordTensorOwnerGlobal(t, device_idx);
+        }
+        return did_gpu_dst_transfer;
+    }
+
+    // Second pass: batch device-local and mixed host-visible migrations by source device.
     const dst_dev = device_mod.getDevice(device_idx) orelse return MultiDeviceError.AllocationFailed;
-    const max_chunk_mib: u64 = env.config().migration_max_chunk_mib;
+    const mig_cfg = env.config();
+    const max_chunk_mib: u64 = mig_cfg.migration_max_chunk_mib;
     const max_batch_bytes: u64 = max_chunk_mib * 1024 * 1024;
+    const log_migrations = mig_cfg.log_device_switch;
+    const track_migration_time = log_migrations or mig_cfg.multi_device_stats;
 
     for (0..instance.GGML_VK_MAX_DEVICES) |src_idx| {
+        const src_hv_list = &scratch.src_hv_migration_groups[src_idx];
+        if (src_hv_list.items.len != 0) {
+            var timer = if (track_migration_time) utils.Timer.start() else null;
+            const res = buffer.bufferCopyHostVisibleSrcManySync(dst_dev, src_hv_list.items, max_batch_bytes) catch |err| {
+                std.log.err(
+                    "vk tensor transfer failed stage=batched_src_hv_migration src_device={} dst_device={} regions={} max_batch_bytes={} error={s}",
+                    .{ src_idx, device_idx, src_hv_list.items.len, max_batch_bytes, @errorName(err) },
+                );
+                return mapBufferTransferError(err);
+            };
+            const elapsed_ns: u64 = if (timer) |*tm| tm.read() else 0;
+            if (log_migrations) {
+                std.log.info(
+                    "vk multi-device: migrate src_hv dev {}->{} regions={} bytes={} time_ms={d:.2}",
+                    .{ src_idx, device_idx, src_hv_list.items.len, res.bytes, @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0 },
+                );
+            }
+            recordMigrationStats(res.bytes, elapsed_ns);
+            recordTransferBytes(src_idx, res.bytes);
+            recordTransferBytes(device_idx, res.bytes);
+            if (res.dst_submits != 0) {
+                did_gpu_dst_transfer = true;
+                var s: u32 = 0;
+                while (s < res.dst_submits) : (s += 1) recordTransferSubmitOnly(device_idx);
+            }
+        }
+
+        const dst_hv_list = &scratch.dst_hv_migration_groups[src_idx];
+        if (dst_hv_list.items.len != 0) {
+            const src_dev = device_mod.getDevice(src_idx) orelse return MultiDeviceError.TensorNotFound;
+            var timer = if (track_migration_time) utils.Timer.start() else null;
+            const res = buffer.bufferCopyHostVisibleDstManySync(src_dev, dst_hv_list.items, max_batch_bytes) catch |err| {
+                std.log.err(
+                    "vk tensor transfer failed stage=batched_dst_hv_migration src_device={} dst_device={} regions={} max_batch_bytes={} error={s}",
+                    .{ src_idx, device_idx, dst_hv_list.items.len, max_batch_bytes, @errorName(err) },
+                );
+                return mapBufferTransferError(err);
+            };
+            const elapsed_ns: u64 = if (timer) |*tm| tm.read() else 0;
+            if (log_migrations) {
+                std.log.info(
+                    "vk multi-device: migrate dst_hv dev {}->{} regions={} bytes={} time_ms={d:.2}",
+                    .{ src_idx, device_idx, dst_hv_list.items.len, res.bytes, @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0 },
+                );
+            }
+            recordMigrationStats(res.bytes, elapsed_ns);
+            recordTransferBytes(src_idx, res.bytes);
+            recordTransferBytes(device_idx, res.bytes);
+            var s: u32 = 0;
+            while (s < res.src_submits) : (s += 1) recordTransferSubmitOnly(src_idx);
+        }
+
         const list = &scratch.migration_groups[src_idx];
         if (list.items.len == 0) continue;
 
         const src_dev = device_mod.getDevice(src_idx) orelse return MultiDeviceError.TensorNotFound;
 
-        var timer = utils.Timer.start();
+        var timer = if (track_migration_time) utils.Timer.start() else null;
         const res = buffer.bufferCopyHostStagedManySyncPipelined(src_dev, dst_dev, list.items, max_batch_bytes) catch |err| {
             std.log.err(
                 "vk tensor transfer failed stage=batched_device_migration src_device={} dst_device={} regions={} max_batch_bytes={} error={s}",
@@ -1054,6 +1171,12 @@ pub fn ensureTensorsOnDeviceBatch(
             return mapBufferTransferError(err);
         };
         const elapsed_ns: u64 = if (timer) |*t| t.read() else 0;
+        if (log_migrations) {
+            std.log.info(
+                "vk multi-device: migrate dev_local dev {}->{} regions={} bytes={} time_ms={d:.2}",
+                .{ src_idx, device_idx, list.items.len, res.bytes, @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0 },
+            );
+        }
         recordMigrationStats(res.bytes, elapsed_ns);
 
         // Stats: count bytes moved on both devices.
@@ -1062,13 +1185,18 @@ pub fn ensureTensorsOnDeviceBatch(
 
         var s: u32 = 0;
         while (s < res.src_submits) : (s += 1) recordTransferSubmitOnly(src_idx);
-        s = 0;
-        while (s < res.dst_submits) : (s += 1) recordTransferSubmitOnly(device_idx);
+        if (res.dst_submits != 0) {
+            did_gpu_dst_transfer = true;
+            s = 0;
+            while (s < res.dst_submits) : (s += 1) recordTransferSubmitOnly(device_idx);
+        }
     }
 
     for (scratch.migrated.items) |t| {
         try recordTensorOwnerGlobal(t, device_idx);
     }
+
+    return did_gpu_dst_transfer;
 }
 
 const BatchTransferScratch = struct {
@@ -1076,6 +1204,8 @@ const BatchTransferScratch = struct {
     mutex: std.Io.Mutex = .init,
     upload_groups: [instance.GGML_VK_MAX_DEVICES]std.ArrayList(*ggml.ggml_tensor_struct),
     migration_groups: [instance.GGML_VK_MAX_DEVICES]std.ArrayList(buffer.HostStagedCopyRegion),
+    src_hv_migration_groups: [instance.GGML_VK_MAX_DEVICES]std.ArrayList(buffer.HostStagedCopyRegion),
+    dst_hv_migration_groups: [instance.GGML_VK_MAX_DEVICES]std.ArrayList(buffer.HostStagedCopyRegion),
     write_regions: std.ArrayList(buffer.BufferWriteRegion) = .empty,
     write_tensors: std.ArrayList(*ggml.ggml_tensor_struct) = .empty,
     uploaded_params: std.ArrayList(*ggml.ggml_tensor_struct) = .empty,
@@ -1086,11 +1216,19 @@ const BatchTransferScratch = struct {
             .allocator = allocator,
             .upload_groups = undefined,
             .migration_groups = undefined,
+            .src_hv_migration_groups = undefined,
+            .dst_hv_migration_groups = undefined,
         };
         for (&scratch.upload_groups) |*list| {
             list.* = .empty;
         }
         for (&scratch.migration_groups) |*list| {
+            list.* = .empty;
+        }
+        for (&scratch.src_hv_migration_groups) |*list| {
+            list.* = .empty;
+        }
+        for (&scratch.dst_hv_migration_groups) |*list| {
             list.* = .empty;
         }
         return scratch;
@@ -1101,6 +1239,12 @@ const BatchTransferScratch = struct {
             list.deinit(self.allocator);
         }
         for (&self.migration_groups) |*list| {
+            list.deinit(self.allocator);
+        }
+        for (&self.src_hv_migration_groups) |*list| {
+            list.deinit(self.allocator);
+        }
+        for (&self.dst_hv_migration_groups) |*list| {
             list.deinit(self.allocator);
         }
         self.write_regions.deinit(self.allocator);
@@ -1131,7 +1275,17 @@ const BatchTransferScratch = struct {
     }
 
     fn beginEnsure(self: *BatchTransferScratch, reserve: usize) !void {
-        for (&self.migration_groups) |*list| {
+        const group_count: usize = if (instance.isInitialized())
+            @min(instance.GGML_VK_MAX_DEVICES, instance.getDeviceCount())
+        else
+            instance.GGML_VK_MAX_DEVICES;
+        for (self.migration_groups[0..group_count]) |*list| {
+            list.clearRetainingCapacity();
+        }
+        for (self.src_hv_migration_groups[0..group_count]) |*list| {
+            list.clearRetainingCapacity();
+        }
+        for (self.dst_hv_migration_groups[0..group_count]) |*list| {
             list.clearRetainingCapacity();
         }
         try self.write_regions.ensureTotalCapacity(self.allocator, reserve);
@@ -1398,6 +1552,10 @@ pub const BufferContext = struct {
 
     /// Get existing VkBuffer and absolute ancestor-inclusive offset in one view-chain walk.
     pub fn getTensorBufferAndOffset(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) ?TensorBufferAndOffset {
+        if (tensor.view_src == null) {
+            const buf = self.buffers.get(tensor) orelse return null;
+            return .{ .buf = buf, .offset = self.offsets.get(tensor) orelse 0 };
+        }
         const resolved = resolveTensorBaseAndAncestorOffset(tensor) orelse return null;
         const buf = self.buffers.get(resolved.base) orelse return null;
         const base_off = self.offsets.get(resolved.base) orelse 0;
@@ -2246,10 +2404,15 @@ pub const BufferContext = struct {
         return std.mem.alignForward(u64, size, 16);
     }
 
+    /// Check if tensor has an allocated buffer when the caller already normalized `base`.
+    pub fn hasTensorBufferBase(self: *BufferContext, base: *ggml.ggml_tensor_struct) bool {
+        return self.buffers.contains(base);
+    }
+
     /// Check if tensor has an allocated buffer
     pub fn hasTensorBuffer(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) bool {
         const base = tensorBase(tensor);
-        return self.buffers.contains(base);
+        return self.hasTensorBufferBase(base);
     }
 
     /// Get statistics about allocated buffers
@@ -2578,6 +2741,9 @@ fn recordTensorOwnerGlobal(tensor: *ggml.ggml_tensor_struct, device_idx: usize) 
 
     if (global_contexts) |*contexts| {
         const base = tensorBaseGlobal(tensor);
+        if (contexts.tensor_owner.get(base)) |existing| {
+            if (existing == device_idx) return;
+        }
         contexts.tensor_owner.put(base, device_idx) catch return MultiDeviceError.OutOfMemory;
     }
 }
@@ -3060,7 +3226,7 @@ pub fn flushDeferredZerosAllDevices() !void {
     }
 }
 
-fn tensorBaseGlobal(tensor: *ggml.ggml_tensor_struct) *ggml.ggml_tensor_struct {
+pub fn tensorBaseGlobal(tensor: *ggml.ggml_tensor_struct) *ggml.ggml_tensor_struct {
     var cur = tensor;
     while (cur.view_src) |src| cur = src;
     return cur;
@@ -3311,6 +3477,44 @@ pub fn getTensorBufferLocation(tensor: *ggml.ggml_tensor_struct) ?TensorBufferLo
 
 /// Returns the device index that currently owns `tensor`'s Vulkan buffer.
 ///
+pub const OwnerReader = struct {
+    contexts: *GlobalContexts,
+
+    pub fn getDeviceIdxBase(self: *OwnerReader, base: *ggml.ggml_tensor_struct) ?usize {
+        if (self.contexts.tensor_owner.get(base)) |owner_idx| {
+            if (self.contexts.contexts.get(owner_idx)) |owner_ctx| {
+                if (owner_ctx.hasTensorBufferBase(base)) return owner_idx;
+            }
+        }
+        var it = self.contexts.contexts.iterator();
+        while (it.next()) |entry| {
+            const dev_idx = entry.key_ptr.*;
+            const ctx_ptr = entry.value_ptr.*;
+            if (ctx_ptr.hasTensorBufferBase(base)) {
+                self.contexts.tensor_owner.put(base, dev_idx) catch {};
+                return dev_idx;
+            }
+        }
+        return null;
+    }
+
+    pub fn end(self: *OwnerReader) void {
+        _ = self;
+        std.Io.Threaded.mutexUnlock(&global_mutex);
+    }
+};
+
+/// Acquires `global_mutex` once for a pure owner-lookup batch; pair with `defer reader.end()`.
+/// Do not call other `buffer_context` locking APIs while holding this guard.
+pub fn beginOwnerRead() ?OwnerReader {
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
+    if (global_contexts) |*contexts| {
+        return .{ .contexts = contexts };
+    }
+    std.Io.Threaded.mutexUnlock(&global_mutex);
+    return null;
+}
+
 /// Refactor: helper for ggml multi-device scheduling (no vendor equivalent).
 pub fn getTensorDeviceIdx(tensor: *ggml.ggml_tensor_struct) ?usize {
     const base = tensorBaseGlobal(tensor);
@@ -3322,7 +3526,7 @@ pub fn getTensorDeviceIdx(tensor: *ggml.ggml_tensor_struct) ?usize {
         // Prefer the recorded owner if it's still valid.
         if (contexts.tensor_owner.get(base)) |owner_idx| {
             if (contexts.contexts.get(owner_idx)) |owner_ctx| {
-                if (owner_ctx.hasTensorBuffer(base)) return owner_idx;
+                if (owner_ctx.hasTensorBufferBase(base)) return owner_idx;
             }
         }
 
@@ -3330,7 +3534,7 @@ pub fn getTensorDeviceIdx(tensor: *ggml.ggml_tensor_struct) ?usize {
         while (it.next()) |entry| {
             const dev_idx = entry.key_ptr.*;
             const ctx_ptr = entry.value_ptr.*;
-            if (ctx_ptr.hasTensorBuffer(base)) {
+            if (ctx_ptr.hasTensorBufferBase(base)) {
                 // Best-effort: cache the discovered owner for future lookups.
                 contexts.tensor_owner.put(base, dev_idx) catch |err| {
                     std.log.debug("vk tensor owner cache put failed (device={d}): {s}", .{ dev_idx, @errorName(err) });
@@ -3349,6 +3553,10 @@ pub fn getTensorDeviceIdx(tensor: *ggml.ggml_tensor_struct) ?usize {
 ///
 /// Refactor: helper for ggml multi-device scheduling (no vendor equivalent).
 pub fn ensureTensorOnDevice(allocator: std.mem.Allocator, tensor: *ggml.ggml_tensor_struct, device_idx: usize) MultiDeviceError!void {
+    _ = try ensureTensorOnDeviceWithTransferFlag(allocator, tensor, device_idx);
+}
+
+fn ensureTensorOnDeviceWithTransferFlag(allocator: std.mem.Allocator, tensor: *ggml.ggml_tensor_struct, device_idx: usize) MultiDeviceError!bool {
     // DEBUG: Trace tensor uploads
     if (env.trace().trace_ensure) {
         const name_slice = std.mem.sliceTo(&tensor.name, 0);
@@ -3375,7 +3583,7 @@ pub fn ensureTensorOnDevice(allocator: std.mem.Allocator, tensor: *ggml.ggml_ten
                 markTensorBackendBuffer(tensor);
 
                 const size: u64 = @as(u64, @intCast(tensor.nbytes()));
-                if (size == 0) return;
+                if (size == 0) return false;
                 const base: u64 = target_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs));
                 const src_ptr: [*]const u8 = @ptrCast(tensor.data.?);
                 const submitted = buffer.bufferWriteWithSubmitInfo(dst_buf, base, src_ptr, size) catch |err| {
@@ -3385,7 +3593,7 @@ pub fn ensureTensorOnDevice(allocator: std.mem.Allocator, tensor: *ggml.ggml_ten
                 recordTransferBytes(device_idx, size);
                 if (submitted) recordTransferSubmitOnly(device_idx);
                 try recordTensorOwnerGlobal(tensor, device_idx);
-                return;
+                return submitted;
             }
 
             // Migrate/overwrite from the authoritative source device.
@@ -3411,7 +3619,9 @@ pub fn ensureTensorOnDevice(allocator: std.mem.Allocator, tensor: *ggml.ggml_ten
             //
             // NOTE: Each bufferRead/bufferWrite may submit+wait on a transfer queue.
             // Using larger chunks reduces the number of submit+wait cycles.
-            var timer = utils.Timer.start();
+            const mig_cfg = env.config();
+            const track_time = mig_cfg.log_device_switch or mig_cfg.multi_device_stats;
+            var timer = if (track_time) utils.Timer.start() else null;
 
             // Prefer larger chunks to reduce per-migration submission overhead.
             // Keep this capped to avoid unbounded host scratch / staging allocations.
@@ -3419,10 +3629,11 @@ pub fn ensureTensorOnDevice(allocator: std.mem.Allocator, tensor: *ggml.ggml_ten
             // Tuning:
             // - `GGML_VK_MIGRATION_MAX_CHUNK_MIB` controls the preferred max chunk size.
             // - If allocation fails at that size, we fall back by halving down to 1 MiB.
-            const max_chunk_mib: u64 = env.config().migration_max_chunk_mib;
+            const max_chunk_mib: u64 = mig_cfg.migration_max_chunk_mib;
             const preferred_max_chunk: u64 = max_chunk_mib * 1024 * 1024;
 
             var transferred: u64 = 0;
+            var dst_submitted_any = false;
             while (transferred < size) {
                 const remain: u64 = size - transferred;
                 const chunk_u64: u64 = @min(remain, preferred_max_chunk);
@@ -3444,11 +3655,21 @@ pub fn ensureTensorOnDevice(allocator: std.mem.Allocator, tensor: *ggml.ggml_ten
                 recordTransferBytes(device_idx, chunk_u64);
 
                 if (res.src_submitted) recordTransferSubmitOnly(src_idx);
-                if (res.dst_submitted) recordTransferSubmitOnly(device_idx);
+                if (res.dst_submitted) {
+                    dst_submitted_any = true;
+                    recordTransferSubmitOnly(device_idx);
+                }
                 transferred += chunk_u64;
             }
 
             const elapsed_ns: u64 = if (timer) |*t| t.read() else 0;
+            if (env.config().log_device_switch) {
+                const t_name = tensorNameSliceGlobal(tensor);
+                std.log.info(
+                    "vk multi-device: migrate fallback '{s}' dev {}->{} bytes={} src_flags=0x{x} dst_flags=0x{x} time_ms={d:.2}",
+                    .{ t_name, src_idx, device_idx, size, src_buf.memory_property_flags, dst_buf.memory_property_flags, @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0 },
+                );
+            }
             recordMigrationStats(size, elapsed_ns);
             try recordTensorOwnerGlobal(tensor, device_idx);
             if (BufferContext.isCacheableHostUpload(tensor)) {
@@ -3499,13 +3720,13 @@ pub fn ensureTensorOnDevice(allocator: std.mem.Allocator, tensor: *ggml.ggml_ten
             }.call;
 
             maybeEvict(src_idx, tensor);
-            return;
+            return dst_submitted_any;
         }
 
         // Source says it's already on this device.
         if (target_ctx.hasTensorBuffer(tensor)) {
             markTensorBackendBuffer(tensor);
-            return;
+            return false;
         }
     }
 
@@ -3516,7 +3737,7 @@ pub fn ensureTensorOnDevice(allocator: std.mem.Allocator, tensor: *ggml.ggml_ten
 
     if (tensor.data == null) return MultiDeviceError.TensorNotFound;
     const size: u64 = @as(u64, @intCast(tensor.nbytes()));
-    if (size == 0) return;
+    if (size == 0) return false;
     const base: u64 = target_ctx.getTensorOffset(tensor) + @as(u64, @intCast(tensor.view_offs));
     const src_ptr: [*]const u8 = @ptrCast(tensor.data.?);
     const submitted = buffer.bufferWriteWithSubmitInfo(dst_buf, base, src_ptr, size) catch |err| {
@@ -3529,6 +3750,7 @@ pub fn ensureTensorOnDevice(allocator: std.mem.Allocator, tensor: *ggml.ggml_ten
     if (BufferContext.isCacheableHostUpload(tensor)) {
         target_ctx.markParamUploaded(tensor);
     }
+    return submitted;
 }
 
 /// Ensures `tensor` has a Vulkan buffer allocated on `device_idx`.
@@ -3537,29 +3759,107 @@ pub fn ensureTensorOnDevice(allocator: std.mem.Allocator, tensor: *ggml.ggml_ten
 /// when the tensor has never been allocated before. This is used for destination/output
 /// tensors in multi-device scheduling, where the tensor will be written by the current
 /// device segment.
+pub fn canSkipDestinationMigration(tensor: *const ggml.ggml_tensor_struct) bool {
+    if (tensor.view_src != null or tensor.view_offs != 0 or tensor.data != null) return false;
+    const flags: i32 = tensor.flags;
+    const pinned_mask = @backingInt(ggml.ggml_tensor_flag.PARAM) |
+        @backingInt(ggml.ggml_tensor_flag.INPUT) |
+        @backingInt(ggml.ggml_tensor_flag.OUTPUT);
+    if ((flags & pinned_mask) != 0) return false;
+
+    switch (tensor.op) {
+        .SET_ROWS, .CPY, .NONE, .VIEW, .RESHAPE, .PERMUTE, .TRANSPOSE, .OPT_STEP_ADAMW => return false,
+        else => {},
+    }
+
+    if (isPersistentCacheName(tensorNameSliceGlobal(tensor))) return false;
+
+    for (tensor.src) |src_opt| {
+        const src_t = src_opt orelse continue;
+        if (src_t == tensor or tensorBaseGlobal(src_t) == tensor) return false;
+    }
+
+    return true;
+}
+
+pub fn ensureTensorAllocatedOnDeviceForWrite(
+    allocator: std.mem.Allocator,
+    tensor: *ggml.ggml_tensor_struct,
+    device_idx: usize,
+) MultiDeviceError!bool {
+    const target_ctx = ensureGlobalContextForDevice(allocator, device_idx) orelse return MultiDeviceError.AllocationFailed;
+    return ensureTensorAllocatedOnDeviceInternal(allocator, target_ctx, tensor, device_idx, true);
+}
+
+pub fn ensureTensorAllocatedOnDeviceForWriteWithCtx(
+    allocator: std.mem.Allocator,
+    target_ctx: *BufferContext,
+    tensor: *ggml.ggml_tensor_struct,
+    device_idx: usize,
+) MultiDeviceError!bool {
+    return ensureTensorAllocatedOnDeviceInternal(allocator, target_ctx, tensor, device_idx, true);
+}
+
 pub fn ensureTensorAllocatedOnDevice(
     allocator: std.mem.Allocator,
     tensor: *ggml.ggml_tensor_struct,
     device_idx: usize,
 ) MultiDeviceError!void {
     const target_ctx = ensureGlobalContextForDevice(allocator, device_idx) orelse return MultiDeviceError.AllocationFailed;
+    _ = try ensureTensorAllocatedOnDeviceInternal(allocator, target_ctx, tensor, device_idx, false);
+}
+
+fn ensureTensorAllocatedOnDeviceInternal(
+    allocator: std.mem.Allocator,
+    target_ctx: *BufferContext,
+    tensor: *ggml.ggml_tensor_struct,
+    device_idx: usize,
+    check_overwrite_only: bool,
+) MultiDeviceError!bool {
+    const base = tensorBaseGlobal(tensor);
 
     if (getTensorDeviceIdx(tensor)) |src_idx| {
         if (src_idx == device_idx) {
-            if (target_ctx.hasTensorBuffer(tensor)) {
+            if (target_ctx.hasTensorBufferBase(base)) {
                 markTensorBackendBuffer(tensor);
-                return;
+                return false;
             }
             // If ownership says it's here but buffer isn't found, treat as missing and reallocate.
             _ = target_ctx.allocateForTensorImpl(tensor) catch |err| return mapBufferContextAllocationError(err);
             try recordTensorOwnerGlobal(tensor, device_idx);
             markTensorBackendBuffer(tensor);
-            return;
+            return false;
+        }
+
+        if (check_overwrite_only and canSkipDestinationMigration(tensor)) {
+            // Destination will be completely overwritten by the upcoming op; reuse/allocate
+            // on the target device without copying stale bytes from the previous owner.
+            _ = target_ctx.getTensorBuffer(tensor) orelse
+                (target_ctx.allocateForTensorImpl(tensor) catch |err| return mapBufferContextAllocationError(err));
+            removeDeferredZero(&target_ctx.deferred_zero, base);
+            try recordTensorOwnerGlobal(tensor, device_idx);
+            markTensorBackendBuffer(tensor);
+            return false;
+        }
+
+        if (env.config().log_device_switch) {
+            std.log.info(
+                "vk multi-device: dst migrate required op={s} view={} offs={} cache={} flags=0x{x} bytes={} dev {}->{}",
+                .{
+                    @tagName(tensor.op),
+                    tensor.view_src != null,
+                    tensor.view_offs,
+                    isPersistentCacheName(tensorNameSliceGlobal(tensor)),
+                    tensor.flags,
+                    tensor.nbytes(),
+                    src_idx,
+                    device_idx,
+                },
+            );
         }
 
         // Exists elsewhere: migrate to keep contents consistent (best-effort).
-        try ensureTensorOnDevice(allocator, tensor, device_idx);
-        return;
+        return try ensureTensorOnDeviceWithTransferFlag(allocator, tensor, device_idx);
     }
 
     // Not allocated anywhere: just allocate on the target device.
@@ -3567,6 +3867,7 @@ pub fn ensureTensorAllocatedOnDevice(
         (target_ctx.allocateForTensorImpl(tensor) catch |err| return mapBufferContextAllocationError(err));
     try recordTensorOwnerGlobal(tensor, device_idx);
     markTensorBackendBuffer(tensor);
+    return false;
 }
 
 fn tensorNameSliceGlobal(tensor: *const ggml.ggml_tensor_struct) []const u8 {
@@ -4101,6 +4402,39 @@ test "buffer_context: ensureTensorAllocatedOnDevice allocates without host data"
     try std.testing.expectEqual(@as(usize, 0), getTensorDeviceIdx(&t).?);
 
     ctx0.freeTensorBuffer(&t);
+}
+
+test "buffer_context: canSkipDestinationMigration rejects views, caches, pinned, and aliased outputs" {
+    var t = std.mem.zeroes(ggml.ggml_tensor_struct);
+    t.op = .MUL;
+    try std.testing.expect(canSkipDestinationMigration(&t));
+
+    t.op = .SET_ROWS;
+    try std.testing.expect(!canSkipDestinationMigration(&t));
+    t.op = .CPY;
+    try std.testing.expect(!canSkipDestinationMigration(&t));
+    t.op = .MUL;
+
+    var backing = std.mem.zeroes(ggml.ggml_tensor_struct);
+    t.view_src = &backing;
+    try std.testing.expect(!canSkipDestinationMigration(&t));
+    t.view_src = null;
+
+    t.view_offs = 64;
+    try std.testing.expect(!canSkipDestinationMigration(&t));
+    t.view_offs = 0;
+
+    t.flags = @backingInt(ggml.ggml_tensor_flag.OUTPUT);
+    try std.testing.expect(!canSkipDestinationMigration(&t));
+    t.flags = 0;
+
+    t.src[0] = &t;
+    try std.testing.expect(!canSkipDestinationMigration(&t));
+    t.src[0] = null;
+
+    const cache_name = "blk.0.k_cache";
+    @memcpy(t.name[0..cache_name.len], cache_name);
+    try std.testing.expect(!canSkipDestinationMigration(&t));
 }
 
 test "buffer_context: view tensors alias source buffer" {
