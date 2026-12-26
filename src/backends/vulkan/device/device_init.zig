@@ -318,6 +318,10 @@ fn queryDeviceCaps(
         env.getU64("GGML_VK_SUBALLOCATION_BLOCK_SIZE", 1024 * 1024 * 1024),
         device.max_memory_allocation_size,
     );
+    device.suballoc_slab_max_bytes = @min(
+        env.getU64(env.Vars.SUBALLOCATION_BLOCK_SIZE, 64 * 1024 * 1024),
+        device.max_memory_allocation_size,
+    );
 
     // Subgroup size control properties (only trust when extension was advertised and bounds are valid).
     // NOTE: subgroup_require_full_support is set in buildEnabledFeaturesChain from feature query, not here.
@@ -1278,6 +1282,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     device.disable_host_visible_vidmem = env.getBool("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM");
     device.allow_sysmem_fallback = env.getBool("GGML_VK_ALLOW_SYSMEM_FALLBACK");
     device.disable_graph_optimize = env.getBool("GGML_VK_DISABLE_GRAPH_OPTIMIZE");
+    device.disable_suballocation = env.getBool(env.Vars.DISABLE_SUBALLOCATION);
     device.trace_buffers = env.getString("GGML_TRACE_BUFFERS") != null;
     device.disable_fusion = env.getBool("GGML_VK_DISABLE_FUSION");
     device.memory_priority = hasExtension(extensions, "VK_EXT_memory_priority") and

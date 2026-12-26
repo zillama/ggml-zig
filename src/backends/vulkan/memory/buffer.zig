@@ -977,6 +977,9 @@ pub const VkBuffer = struct {
     // Vulkan handles
     buffer: vk.Buffer = .null_handle, // VkBuffer handle
     device_memory: vk.DeviceMemory = .null_handle, // VkDeviceMemory handle
+    memory_offset: u64 = 0, // Byte offset within `device_memory` (non-zero when sub-allocated)
+    alloc_size: u64 = 0, // Reserved slab size when sub-allocated (0 for dedicated allocations)
+    suballoc_slab_id: u64 = 0, // 0 = dedicated VkDeviceMemory owned by this VkBuffer; >0 = owned by VkDevice.suballocator
 
     // Memory properties (VkMemoryPropertyFlags)
     memory_property_flags: u32 = 0,
@@ -1036,9 +1039,10 @@ pub const VkBuffer = struct {
         const off_aligned: u64 = offset & ~(atom - 1);
         const end_aligned: u64 = std.mem.alignForward(u64, end_in, atom);
 
-        const clamped_end: u64 = @min(end_aligned, self.size);
+        const max_span: u64 = if (self.alloc_size > 0) self.alloc_size else self.size;
+        const clamped_end: u64 = @min(end_aligned, max_span);
         if (clamped_end <= off_aligned) return null;
-        return .{ .off = off_aligned, .size = clamped_end - off_aligned };
+        return .{ .off = self.memory_offset + off_aligned, .size = clamped_end - off_aligned };
     }
 
     fn flushIfNeeded(self: *const VkBuffer, offset: u64, size: u64) !void {
@@ -1300,6 +1304,68 @@ pub fn createBuffer(
             if ((attempted_memory_types & type_bit) != 0) continue;
             attempted_memory_types |= type_bit;
 
+            if (!dev.disable_suballocation) {
+                const slab_cap = if (dev.max_memory_allocation_size > 0)
+                    @min(dev.suballoc_slab_max_bytes, dev.max_memory_allocation_size)
+                else
+                    dev.suballoc_slab_max_bytes;
+                const atom_size: u64 = @as(u64, @intCast(dev.properties.limits.non_coherent_atom_size));
+                const sub_opt = dev.suballocator.tryAllocate(
+                    vkd,
+                    dev.device,
+                    type_idx,
+                    flags.host_visible,
+                    dev.buffer_device_address,
+                    dev.memory_priority,
+                    mem_alloc_flags,
+                    mem_req.size,
+                    mem_req.alignment,
+                    atom_size,
+                    slab_cap,
+                ) catch |err| switch (err) {
+                    error.DeviceLost => return BufferError.DeviceLost,
+                };
+
+                if (sub_opt) |sub| {
+                    var keep_sub = false;
+                    defer if (!keep_sub) {
+                        dev.suballocator.free(vkd, dev.device, sub.slab_id, sub.offset, sub.size);
+                    };
+
+                    const bound_ok = blk: {
+                        vkd.bindBufferMemory(dev.device, buffer_handle, sub.device_memory, sub.offset) catch |err| {
+                            if (err == error.DeviceLost) return BufferError.DeviceLost;
+                            std.log.debug("vk suballoc bindBufferMemory failed (slab={} offset={}): {s}", .{ sub.slab_id, sub.offset, @errorName(err) });
+                            break :blk false;
+                        };
+                        break :blk true;
+                    };
+                    if (bound_ok) {
+                        var bda_addr: u64 = 0;
+                        if (dev.buffer_device_address) {
+                            const addr_info = vk.BufferDeviceAddressInfo{ .buffer = buffer_handle };
+                            bda_addr = vkd.getBufferDeviceAddress(dev.device, &addr_info);
+                        }
+                        const buf = allocator.create(VkBuffer) catch return BufferError.OutOfMemory;
+                        buf.* = VkBuffer{
+                            .device = dev,
+                            .buffer = buffer_handle,
+                            .device_memory = sub.device_memory,
+                            .memory_offset = sub.offset,
+                            .alloc_size = sub.size,
+                            .suballoc_slab_id = sub.slab_id,
+                            .size = size,
+                            .bda_addr = bda_addr,
+                            .memory_property_flags = flags.toInt(),
+                            .ptr = sub.mapped_ptr,
+                        };
+                        keep_sub = true;
+                        keep_buffer = true;
+                        return buf;
+                    }
+                }
+            }
+
             const alloc_info = vk.MemoryAllocateInfo{
                 .p_next = if (dev.buffer_device_address) &mem_flags_info else null,
                 .allocation_size = mem_req.size,
@@ -1502,19 +1568,23 @@ pub fn destroyBuffer(allocator: std.mem.Allocator, buf: ?*VkBuffer) void {
     // Get device wrapper for cleanup
     if (b.device) |dev| {
         if (dev.vkd) |vkd| {
-            // Unmap memory if it was mapped
-            if (b.ptr != null and b.device_memory != .null_handle) {
-                vkd.unmapMemory(dev.device, b.device_memory);
-            }
-
-            // Free device memory
-            if (b.device_memory != .null_handle) {
-                vkd.freeMemory(dev.device, b.device_memory, null);
-            }
-
-            // Destroy buffer
+            // Destroy buffer before releasing backing memory.
             if (b.buffer != .null_handle) {
                 vkd.destroyBuffer(dev.device, b.buffer, null);
+            }
+
+            if (b.suballoc_slab_id != 0) {
+                dev.suballocator.free(vkd, dev.device, b.suballoc_slab_id, b.memory_offset, b.alloc_size);
+            } else {
+                // Unmap memory if it was mapped
+                if (b.ptr != null and b.device_memory != .null_handle) {
+                    vkd.unmapMemory(dev.device, b.device_memory);
+                }
+
+                // Free device memory
+                if (b.device_memory != .null_handle) {
+                    vkd.freeMemory(dev.device, b.device_memory, null);
+                }
             }
         }
     }

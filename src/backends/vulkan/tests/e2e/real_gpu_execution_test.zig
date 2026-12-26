@@ -6626,3 +6626,45 @@ test "E2E: MXFP4 mul_mat_vec_id K=2048 exercises MMVQ and matches CPU" {
         }
     }
 }
+
+test "E2E: suballocator packs small buffers into shared slab and frees cleanly" {
+    const allocator = std.testing.allocator;
+    instance.instanceInit(allocator) catch return error.SkipZigTest;
+    defer instance.instanceDeinit();
+
+    const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+    if (dev.disable_suballocation) return error.SkipZigTest;
+
+    const count: usize = 32;
+    var bufs: [count]*buffer.VkBuffer = undefined;
+    var created: usize = 0;
+    defer {
+        for (bufs[0..created]) |b| {
+            buffer.destroyBuffer(allocator, b);
+        }
+    }
+
+    for (0..count) |i| {
+        bufs[i] = buffer.createBufferDevice(allocator, dev, 4096) catch return error.SkipZigTest;
+        created += 1;
+        try std.testing.expect(bufs[i].suballoc_slab_id != 0);
+    }
+
+    // Multiple buffers share the same VkDeviceMemory handle with non-overlapping offsets.
+    const first_mem = bufs[0].device_memory;
+    var shared_count: usize = 0;
+    for (bufs[1..]) |b| {
+        if (b.device_memory == first_mem) {
+            shared_count += 1;
+            try std.testing.expect(b.memory_offset >= bufs[0].alloc_size or bufs[0].memory_offset >= b.alloc_size);
+        }
+    }
+    try std.testing.expect(shared_count > 0);
+
+    // Explicitly destroy all buffers and confirm empty slab is released back to the driver.
+    for (bufs[0..created]) |b| {
+        buffer.destroyBuffer(allocator, b);
+    }
+    created = 0;
+    try std.testing.expectEqual(@as(usize, 0), dev.suballocator.slabs.items.len);
+}

@@ -8,6 +8,7 @@ const pipeline_registry = @import("../pipeline/pipeline_registry.zig");
 const descriptor = @import("../pipeline/descriptor.zig");
 const vendored_shaders = @import("../pipeline/shaders/embedded_vendored.zig");
 const shader = @import("../pipeline/shader.zig");
+const suballocator_mod = @import("../memory/suballocator.zig");
 
 // Refactor: Full port of vk_device_struct with Zig-native types.
 // TODO: The original struct has ~300 fields including all pipeline variants.
@@ -47,7 +48,8 @@ pub const VkDevice = struct {
     // -- Memory limits --
     max_memory_allocation_size: u64 = 0, // from Maintenance3/4 properties
     max_buffer_size: u64 = 0, // from Maintenance4 properties
-    suballocation_block_size: u64 = 1024 * 1024 * 1024, // default 1GB
+    suballocation_block_size: u64 = 1024 * 1024 * 1024, // default 1GB (also used by buffer_type max_size)
+    suballoc_slab_max_bytes: u64 = 64 * 1024 * 1024, // default 64MB progressive slab cap (overridden by GGML_VK_SUBALLOCATION_BLOCK_SIZE)
     // -- Memory budgeting (VK_EXT_memory_budget)
     memory_budget_supported: bool = false,
     memory_heap_count: u32 = 0,
@@ -109,6 +111,7 @@ pub const VkDevice = struct {
     disable_host_visible_vidmem: bool = false, // GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM
     allow_sysmem_fallback: bool = false, // GGML_VK_ALLOW_SYSMEM_FALLBACK
     disable_graph_optimize: bool = false, // GGML_VK_DISABLE_GRAPH_OPTIMIZE
+    disable_suballocation: bool = false, // GGML_VK_DISABLE_SUBALLOCATION
     trace_buffers: bool = false, // GGML_TRACE_BUFFERS (cached at device init)
 
     // -- Matvec correctness guard --
@@ -144,8 +147,9 @@ pub const VkDevice = struct {
     memory_properties: vk.PhysicalDeviceMemoryProperties = std.mem.zeroes(vk.PhysicalDeviceMemoryProperties),
     has_memory_properties: bool = false,
 
-    // -- Per-device host synchronization and shared pipeline cache --
+    // -- Per-device host synchronization, slab sub-allocator, and shared pipeline cache --
     queue_api_mutex: std.Io.Mutex = .init,
+    suballocator: suballocator_mod.MemorySuballocator = undefined,
     pipeline_cache: vk.PipelineCache = .null_handle,
     pipeline_cache_mutex: std.Io.Mutex = .init,
 
@@ -207,6 +211,7 @@ pub const VkDevice = struct {
         const dev = VkDevice{
             .idx = device_idx,
             .allocator = allocator,
+            .suballocator = suballocator_mod.MemorySuballocator.init(allocator),
             .shader_registry = null,
             .shader_registry_initialized = false,
             .compute_queue = queue.VkQueue{
@@ -377,12 +382,15 @@ pub const VkDevice = struct {
             if (self.dsl != .null_handle) {
                 vkd.destroyDescriptorSetLayout(self.device, self.dsl, null);
             }
+            self.suballocator.deinit(vkd, self.device);
             // Note: Command pools and pipelines are cleaned up via their respective
             // registry/allocator deinit calls. Pipeline registry handles shader module
             // and pipeline destruction. Descriptor pool handles vkDestroyDescriptorPool.
             if (self.device != .null_handle) {
                 vkd.destroyDevice(self.device, null);
             }
+        } else {
+            self.suballocator.deinit(null, .null_handle);
         }
         self.* = undefined;
     }
