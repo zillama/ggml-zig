@@ -903,6 +903,7 @@ pub const PipelineRegistry = struct {
     }
 
     const VendorF32MatmulKind = enum {
+        cm2,
         cm1,
         scalar,
     };
@@ -922,24 +923,90 @@ pub const PipelineRegistry = struct {
         return dev.getShader(name) != null;
     }
 
-    fn resolveVendorMatmulShaderNameWithLookup(
+    fn coopmat2WgDenoms(variant: shader.PipelineVariant, is_quant_id: bool) [3]u32 {
+        if (is_quant_id) {
+            return switch (variant) {
+                .large => .{ 128, 128, 1 },
+                .medium, .small => .{ 128, 64, 1 },
+            };
+        }
+        return switch (variant) {
+            .large => .{ 128, 256, 1 },
+            .medium => .{ 128, 128, 1 },
+            .small => .{ 64, 64, 1 },
+        };
+    }
+
+    fn coopmat2Alignment(variant: shader.PipelineVariant) u32 {
+        return switch (variant) {
+            .large => 128,
+            .medium => 64,
+            .small => 32,
+        };
+    }
+
+    fn buildCoopmat2MatmulSpec(
+        allocator: std.mem.Allocator,
+        variant: shader.PipelineVariant,
+        is_quant_id: bool,
+        maybe_subgroup_size: ?u32,
+    ) !shader.SpecializationConstants {
+        var sc = shader.SpecializationConstants.init(allocator);
+        errdefer sc.deinit();
+
+        if (is_quant_id) {
+            switch (variant) {
+                .large => try sc.appendSlice(&[_]u32{ 256, 128, 128, 32, 1 }),
+                .medium, .small => try sc.appendSlice(&[_]u32{ 256, 128, 64, 32, 0 }),
+            }
+        } else {
+            switch (variant) {
+                .large => try sc.appendSlice(&[_]u32{ 256, 128, 256, 64, 1 }),
+                .medium => try sc.appendSlice(&[_]u32{ 256, 128, 128, 64, 0 }),
+                .small => try sc.appendSlice(&[_]u32{ 128, 64, 64, 64, 0 }),
+            }
+        }
+
+        if (maybe_subgroup_size) |sg| {
+            try sc.append(sg);
+        }
+        return sc;
+    }
+
+    fn resolveVendorMatmulShaderNameFull(
         dev: *const device_mod.VkDevice,
         base_name: []const u8,
+        cm2_buf: []u8,
         cm1_buf: []u8,
         fp32_buf: []u8,
+        allow_cm2: bool,
         allow_cm1: bool,
         has_shader: *const fn (*const device_mod.VkDevice, []const u8) bool,
     ) ?ResolvedVendorMatmulShader {
-        const cm1_name = std.fmt.bufPrint(cm1_buf, "{s}_cm1", .{base_name}) catch return null;
-        // Intel Xe2/ARL: the vendored q5_k cooperative-matrix shader wedges the
-        // GPU on dispatch (first Q5_K layer in prefill). Prefer the scalar
-        // q5_k shader there; it runs the guarded FMA path instead.
         // Vendor only registers cooperative-matrix BF16 pipelines when the
         // device reports a compatible BF16 cooperative-matrix configuration.
         const is_id_subgroup_bf16 = std.mem.startsWith(u8, base_name, "matmul_id_subgroup_bf16");
         const is_bf16_family = std.mem.startsWith(u8, base_name, "matmul_bf16") or
             std.mem.startsWith(u8, base_name, "matmul_id_bf16") or
             is_id_subgroup_bf16;
+        const is_id_subgroup = std.mem.startsWith(u8, base_name, "matmul_id_subgroup_");
+
+        const skip_cm2 = !allow_cm2 or
+            !dev.coopmat2 or
+            (is_bf16_family and !dev.coopmat2_bf16_support) or
+            (is_id_subgroup and !dev.subgroup_ballot);
+        if (!skip_cm2) {
+            if (std.fmt.bufPrint(cm2_buf, "{s}_cm2", .{base_name})) |cm2_name| {
+                if (has_shader(dev, cm2_name)) {
+                    return .{ .kind = .cm2, .name = cm2_name };
+                }
+            } else |_| {}
+        }
+
+        const cm1_name = std.fmt.bufPrint(cm1_buf, "{s}_cm1", .{base_name}) catch return null;
+        // Intel Xe2/ARL: the vendored q5_k cooperative-matrix shader wedges the
+        // GPU on dispatch (first Q5_K layer in prefill). Prefer the scalar
+        // q5_k shader there; it runs the guarded FMA path instead.
         const skip_cm1 = !allow_cm1 or
             (dev.vendor_id == 0x8086 and std.mem.startsWith(u8, base_name, "matmul_q5_k_f32")) or
             (is_bf16_family and !dev.coopmat_bf16_support) or
@@ -964,6 +1031,18 @@ pub const PipelineRegistry = struct {
         return null;
     }
 
+    fn resolveVendorMatmulShaderNameWithLookup(
+        dev: *const device_mod.VkDevice,
+        base_name: []const u8,
+        cm1_buf: []u8,
+        fp32_buf: []u8,
+        allow_cm1: bool,
+        has_shader: *const fn (*const device_mod.VkDevice, []const u8) bool,
+    ) ?ResolvedVendorMatmulShader {
+        var cm2_buf: [160]u8 = undefined;
+        return resolveVendorMatmulShaderNameFull(dev, base_name, &cm2_buf, cm1_buf, fp32_buf, false, allow_cm1, has_shader);
+    }
+
     fn resolveVendorMatmulShaderName(
         dev: *const device_mod.VkDevice,
         base_name: []const u8,
@@ -977,21 +1056,31 @@ pub const PipelineRegistry = struct {
         dev: *const device_mod.VkDevice,
         base_name: []const u8,
         aligned_name: []const u8,
+        base_cm2_buf: []u8,
         base_cm1_buf: []u8,
         base_fp32_buf: []u8,
+        aligned_cm2_buf: []u8,
         aligned_cm1_buf: []u8,
         aligned_fp32_buf: []u8,
         has_shader: *const fn (*const device_mod.VkDevice, []const u8) bool,
     ) ?VendorMatmulShaderNames {
-        const base = resolveVendorMatmulShaderNameWithLookup(dev, base_name, base_cm1_buf, base_fp32_buf, true, has_shader) orelse return null;
-        const aligned = resolveVendorMatmulShaderNameWithLookup(dev, aligned_name, aligned_cm1_buf, aligned_fp32_buf, true, has_shader) orelse return null;
+        const base = resolveVendorMatmulShaderNameFull(dev, base_name, base_cm2_buf, base_cm1_buf, base_fp32_buf, true, true, has_shader) orelse return null;
+        const aligned = resolveVendorMatmulShaderNameFull(dev, aligned_name, aligned_cm2_buf, aligned_cm1_buf, aligned_fp32_buf, true, true, has_shader) orelse return null;
         if (base.kind == aligned.kind) {
             return .{ .kind = base.kind, .base = base.name, .aligned = aligned.name };
         }
 
-        // Prevent passing coopmat specialization dims into a scalar shader when only one variant has `_cm1`.
-        const scalar_base = resolveVendorMatmulShaderNameWithLookup(dev, base_name, base_cm1_buf, base_fp32_buf, false, has_shader) orelse return null;
-        const scalar_aligned = resolveVendorMatmulShaderNameWithLookup(dev, aligned_name, aligned_cm1_buf, aligned_fp32_buf, false, has_shader) orelse return null;
+        if (base.kind == .cm2 or aligned.kind == .cm2) {
+            const cm1_base = resolveVendorMatmulShaderNameFull(dev, base_name, base_cm2_buf, base_cm1_buf, base_fp32_buf, false, true, has_shader) orelse return null;
+            const cm1_aligned = resolveVendorMatmulShaderNameFull(dev, aligned_name, aligned_cm2_buf, aligned_cm1_buf, aligned_fp32_buf, false, true, has_shader) orelse return null;
+            if (cm1_base.kind == cm1_aligned.kind) {
+                return .{ .kind = cm1_base.kind, .base = cm1_base.name, .aligned = cm1_aligned.name };
+            }
+        }
+
+        // Prevent passing coopmat specialization dims into a scalar shader when only one variant has `_cm1`/`_cm2`.
+        const scalar_base = resolveVendorMatmulShaderNameFull(dev, base_name, base_cm2_buf, base_cm1_buf, base_fp32_buf, false, false, has_shader) orelse return null;
+        const scalar_aligned = resolveVendorMatmulShaderNameFull(dev, aligned_name, aligned_cm2_buf, aligned_cm1_buf, aligned_fp32_buf, false, false, has_shader) orelse return null;
         return .{ .kind = .scalar, .base = scalar_base.name, .aligned = scalar_aligned.name };
     }
 
@@ -999,32 +1088,49 @@ pub const PipelineRegistry = struct {
         dev: *const device_mod.VkDevice,
         base_name: []const u8,
         aligned_name: []const u8,
+        base_cm2_buf: []u8,
         base_cm1_buf: []u8,
         base_fp32_buf: []u8,
+        aligned_cm2_buf: []u8,
         aligned_cm1_buf: []u8,
         aligned_fp32_buf: []u8,
     ) ?VendorMatmulShaderNames {
-        return resolveVendorMatmulShaderPairWithLookup(dev, base_name, aligned_name, base_cm1_buf, base_fp32_buf, aligned_cm1_buf, aligned_fp32_buf, deviceHasShader);
+        return resolveVendorMatmulShaderPairWithLookup(
+            dev,
+            base_name,
+            aligned_name,
+            base_cm2_buf,
+            base_cm1_buf,
+            base_fp32_buf,
+            aligned_cm2_buf,
+            aligned_cm1_buf,
+            aligned_fp32_buf,
+            deviceHasShader,
+        );
     }
 
     fn resolveVendorF32MatmulShaderNames(
         dev: *const device_mod.VkDevice,
+        base_cm2_buf: []u8,
         base_cm1_buf: []u8,
         base_fp32_buf: []u8,
+        aligned_cm2_buf: []u8,
         aligned_cm1_buf: []u8,
         aligned_fp32_buf: []u8,
     ) ?VendorMatmulShaderNames {
-        return resolveVendorMatmulShaderPair(dev, "matmul_f32_f32", "matmul_f32_f32_aligned", base_cm1_buf, base_fp32_buf, aligned_cm1_buf, aligned_fp32_buf);
+        return resolveVendorMatmulShaderPair(dev, "matmul_f32_f32", "matmul_f32_f32_aligned", base_cm2_buf, base_cm1_buf, base_fp32_buf, aligned_cm2_buf, aligned_cm1_buf, aligned_fp32_buf);
     }
 
     fn resolveVendorBf16MatmulShaderNames(
         dev: *const device_mod.VkDevice,
+        base_cm2_buf: []u8,
         base_cm1_buf: []u8,
         base_fp32_buf: []u8,
+        aligned_cm2_buf: []u8,
         aligned_cm1_buf: []u8,
         aligned_fp32_buf: []u8,
     ) ?VendorMatmulShaderNames {
-        return resolveVendorMatmulShaderPair(dev, "matmul_bf16", "matmul_bf16_aligned", base_cm1_buf, base_fp32_buf, aligned_cm1_buf, aligned_fp32_buf);
+        return resolveVendorMatmulShaderPair(dev, "matmul_bf16", "matmul_bf16_aligned", base_cm2_buf, base_cm1_buf, base_fp32_buf, aligned_cm2_buf, aligned_cm1_buf, aligned_fp32_buf);
     }
 
     fn matmulVariantEnabled(dev: *const device_mod.VkDevice, src_type: ops.GgmlType, variant: shader.PipelineVariant) bool {
@@ -1092,30 +1198,37 @@ pub const PipelineRegistry = struct {
     ) bool {
         if (slot.* != null or dev.getShader(shader_name) == null or !matmulVariantEnabled(dev, src_type, variant)) return false;
 
+        const eff_wg_denoms = if (family_kind == .cm2) coopmat2WgDenoms(variant, false) else wg_denoms;
+        const eff_alignment = if (family_kind == .cm2) coopmat2Alignment(variant) else alignment;
+
         const pipeline_ptr = self.createPipelinePtr(
             pipeline_name,
             @sizeOf(push_constants.MatMatPushConstants),
             3,
-            wg_denoms,
-            alignment,
+            eff_wg_denoms,
+            eff_alignment,
         ) catch |err| {
             std.log.warn("Failed to allocate {s} pipeline struct: {s}", .{ pipeline_name, @errorName(err) });
             return false;
         };
         errdefer pipeline_ptr.deinit(dev, self.allocator);
 
-        var spec = buildVendorF32MatmulSpec(
-            self.allocator,
-            dev,
-            .{ .kind = family_kind, .base = shader_name, .aligned = shader_name },
-            variant,
-        ) catch |err| {
+        var spec = (if (family_kind == .cm2)
+            buildCoopmat2MatmulSpec(self.allocator, variant, false, null)
+        else
+            buildVendorF32MatmulSpec(
+                self.allocator,
+                dev,
+                .{ .kind = family_kind, .base = shader_name, .aligned = shader_name },
+                variant,
+            )) catch |err| {
             std.log.warn("Failed to build specialization constants for {s} ({s}): {s}", .{ pipeline_name, shader_name, @errorName(err) });
             return false;
         };
         defer spec.deinit();
 
         const require_full_subgroups = family_kind == .cm1;
+        const disable_robustness = family_kind == .cm2;
         // Vendor parity: Intel coopmat1 pins each pipeline's required subgroup
         // size to the warptile WARP element. Without the pin the driver may
         // pick a smaller SIMD width, while the shader's gl_SubgroupID-based
@@ -1130,10 +1243,10 @@ pub const PipelineRegistry = struct {
             shader_name,
             3,
             @sizeOf(push_constants.MatMatPushConstants),
-            wg_denoms,
+            eff_wg_denoms,
             spec,
-            alignment,
-            false,
+            eff_alignment,
+            disable_robustness,
             require_full_subgroups,
             required_subgroup_size,
             self.allocator,
@@ -1214,6 +1327,8 @@ pub const PipelineRegistry = struct {
             dev.subgroup_size,
             false,
             0,
+            false,
+            false,
         );
     }
 
@@ -1229,15 +1344,24 @@ pub const PipelineRegistry = struct {
         spec_subgroup_size: u32,
         require_full_subgroups: bool,
         required_subgroup_size: u32,
+        is_mul_mat_id: bool,
+        is_quant_id: bool,
     ) bool {
         if (slot.* != null) return false;
 
+        const is_cm2 = std.mem.endsWith(u8, shader_name, "_cm2");
         const use_coop_dims = std.mem.endsWith(u8, shader_name, "_cm1");
-        var spec = buildStandardMatmulSpecWithSubgroupSize(self.allocator, dev, variant, spec_subgroup_size, use_coop_dims) catch |err| {
+        var spec = (if (is_cm2)
+            buildCoopmat2MatmulSpec(self.allocator, variant, is_quant_id, if (is_mul_mat_id) spec_subgroup_size else null)
+        else
+            buildStandardMatmulSpecWithSubgroupSize(self.allocator, dev, variant, spec_subgroup_size, use_coop_dims)) catch |err| {
             std.log.warn("Failed to build matmul specialization for {s} ({s}): {s}", .{ pipeline_name, shader_name, @errorName(err) });
             return false;
         };
         defer spec.deinit();
+
+        const eff_wg_denoms = if (is_cm2) coopmat2WgDenoms(variant, is_quant_id) else matmulVariantWgDenoms(variant);
+        const eff_alignment = if (is_cm2) coopmat2Alignment(variant) else matmulVariantAlignment(variant);
 
         // Intel coopmat1 pipelines pin the subgroup size to the shader's
         // warptile WARP value (vendor parity) unless the caller already chose
@@ -1257,10 +1381,11 @@ pub const PipelineRegistry = struct {
                 .shader_name = shader_name,
                 .push_constant_size = push_constant_size,
                 .parameter_count = parameter_count,
-                .wg_denoms = matmulVariantWgDenoms(variant),
-                .alignment = matmulVariantAlignment(variant),
-                .require_full_subgroups = require_full_subgroups or use_coop_dims,
-                .required_subgroup_size = effective_required_subgroup_size,
+                .wg_denoms = eff_wg_denoms,
+                .alignment = eff_alignment,
+                .disable_robustness = is_cm2,
+                .require_full_subgroups = if (is_cm2) false else (require_full_subgroups or use_coop_dims),
+                .required_subgroup_size = if (is_cm2) 0 else effective_required_subgroup_size,
             },
             spec,
         ) catch |err| {
@@ -1276,12 +1401,18 @@ pub const PipelineRegistry = struct {
     fn loadMatmulF16Pipelines(self: *PipelineRegistry, dev: *device_mod.VkDevice) usize {
         var loaded_count: usize = 0;
 
+        var cm2_buf: [128]u8 = undefined;
+        var cm1_buf: [128]u8 = undefined;
+        var fp32_buf: [128]u8 = undefined;
+        const resolved = resolveVendorMatmulShaderNameFull(dev, "matmul_f16", &cm2_buf, &cm1_buf, &fp32_buf, true, false, deviceHasShader);
+        const shader_name = if (resolved) |r| r.name else "matmul_f16";
+
         inline for (matmul_f16_load_specs) |spec| {
             if (self.createMatmulPipelineSlotByName(
                 dev,
                 &@field(self.matmul_pipelines.f16, spec.slot_field),
                 spec.pipeline_name,
-                "matmul_f16",
+                shader_name,
                 spec.variant,
             )) {
                 loaded_count += 1;
@@ -1338,12 +1469,29 @@ pub const PipelineRegistry = struct {
         var loaded_count: usize = 0;
 
         inline for (specs) |spec| {
-            var cm1_name_buf: [128]u8 = undefined;
-            var fp32_name_buf: [128]u8 = undefined;
-            if (resolveVendorMatmulShaderName(dev, spec.shader_name, cm1_name_buf[0..], fp32_name_buf[0..])) |resolved| {
+            const family_type: ops.GgmlType = @field(ops.GgmlType, spec.family_field);
+            var cm2_name_buf: [160]u8 = undefined;
+            var cm1_name_buf: [160]u8 = undefined;
+            var fp32_name_buf: [160]u8 = undefined;
+            var subgroup_base_buf: [160]u8 = undefined;
+            const use_subgroup = shouldUseSubgroupMatmulIdShader(dev, spec.shader_name);
+            const resolved_opt = blk: {
+                if (use_subgroup) {
+                    if (resolveSubgroupMatmulIdShaderName(spec.shader_name, &subgroup_base_buf)) |subgroup_base| {
+                        if (resolveVendorMatmulShaderNameFull(dev, subgroup_base, &cm2_name_buf, &cm1_name_buf, &fp32_name_buf, true, false, deviceHasShader)) |r| {
+                            if (r.kind == .cm2) break :blk r;
+                        }
+                    }
+                }
+                break :blk resolveVendorMatmulShaderNameFull(dev, spec.shader_name, &cm2_name_buf, &cm1_name_buf, &fp32_name_buf, false, true, deviceHasShader);
+            };
+            if (resolved_opt) |resolved| {
                 var subgroup_name_buf: [160]u8 = undefined;
                 const shader_name, const spec_subgroup_size, const require_full_subgroups, const required_subgroup_size = blk: {
-                    if (shouldUseSubgroupMatmulIdShader(dev, resolved.name)) {
+                    if (resolved.kind == .cm2) {
+                        break :blk .{ resolved.name, dev.subgroup_size, false, 0 };
+                    }
+                    if (use_subgroup) {
                         if (resolveSubgroupMatmulIdShaderName(resolved.name, &subgroup_name_buf)) |subgroup_shader_name| {
                             if (dev.getShader(subgroup_shader_name) == null) {
                                 break :blk .{ resolved.name, dev.subgroup_size, false, 0 };
@@ -1368,6 +1516,8 @@ pub const PipelineRegistry = struct {
                     spec_subgroup_size,
                     require_full_subgroups,
                     required_subgroup_size,
+                    true,
+                    family_type.isQuantized(),
                 )) {
                     loaded_count += 1;
                 }
@@ -3094,22 +3244,26 @@ pub const PipelineRegistry = struct {
         }
 
         if (enable_matmul_f32) {
+            var base_cm2_buf: [96]u8 = undefined;
             var base_cm1_buf: [96]u8 = undefined;
             var base_fp32_buf: [96]u8 = undefined;
+            var aligned_cm2_buf: [128]u8 = undefined;
             var aligned_cm1_buf: [128]u8 = undefined;
             var aligned_fp32_buf: [128]u8 = undefined;
-            if (resolveVendorF32MatmulShaderNames(dev, base_cm1_buf[0..], base_fp32_buf[0..], aligned_cm1_buf[0..], aligned_fp32_buf[0..])) |family| {
+            if (resolveVendorF32MatmulShaderNames(dev, base_cm2_buf[0..], base_cm1_buf[0..], base_fp32_buf[0..], aligned_cm2_buf[0..], aligned_cm1_buf[0..], aligned_fp32_buf[0..])) |family| {
                 loaded_count += self.loadMatmulF32Pipelines(dev, family);
             }
             loaded_count += self.loadTypedMatmulF32InputPipelines(dev);
             loaded_count += self.loadTypedMatmulQ8_1InputPipelines(dev);
         }
 
+        var bf16_base_cm2_buf: [96]u8 = undefined;
         var bf16_base_cm1_buf: [96]u8 = undefined;
         var bf16_base_fp32_buf: [96]u8 = undefined;
+        var bf16_aligned_cm2_buf: [128]u8 = undefined;
         var bf16_aligned_cm1_buf: [128]u8 = undefined;
         var bf16_aligned_fp32_buf: [128]u8 = undefined;
-        if (resolveVendorBf16MatmulShaderNames(dev, bf16_base_cm1_buf[0..], bf16_base_fp32_buf[0..], bf16_aligned_cm1_buf[0..], bf16_aligned_fp32_buf[0..])) |family| {
+        if (resolveVendorBf16MatmulShaderNames(dev, bf16_base_cm2_buf[0..], bf16_base_cm1_buf[0..], bf16_base_fp32_buf[0..], bf16_aligned_cm2_buf[0..], bf16_aligned_cm1_buf[0..], bf16_aligned_fp32_buf[0..])) |family| {
             loaded_count += self.loadMatmulBf16Pipelines(dev, family);
         }
 
@@ -3176,11 +3330,13 @@ pub const PipelineRegistry = struct {
     /// Probe for vendored F32 GEMM shader family.
     /// Returns true if the selected vendor shader exists and can be compiled into a pipeline.
     fn matmulF32Probe(self: *PipelineRegistry, dev: *device_mod.VkDevice) bool {
+        var base_cm2_buf: [96]u8 = undefined;
         var base_cm1_buf: [96]u8 = undefined;
         var base_fp32_buf: [96]u8 = undefined;
+        var aligned_cm2_buf: [128]u8 = undefined;
         var aligned_cm1_buf: [128]u8 = undefined;
         var aligned_fp32_buf: [128]u8 = undefined;
-        const family = resolveVendorF32MatmulShaderNames(dev, base_cm1_buf[0..], base_fp32_buf[0..], aligned_cm1_buf[0..], aligned_fp32_buf[0..]) orelse return false;
+        const family = resolveVendorF32MatmulShaderNames(dev, base_cm2_buf[0..], base_cm1_buf[0..], base_fp32_buf[0..], aligned_cm2_buf[0..], aligned_cm1_buf[0..], aligned_fp32_buf[0..]) orelse return false;
 
         const variant: shader.PipelineVariant = if (matmulVariantEnabled(dev, .f32, .small))
             .small
@@ -3939,16 +4095,20 @@ test "pipeline_registry: resolveVendorMatmulShaderPair falls back to scalar when
         }
     };
 
+    var b_cm2: [128]u8 = undefined;
     var b_cm1: [128]u8 = undefined;
     var b_fp32: [128]u8 = undefined;
+    var a_cm2: [128]u8 = undefined;
     var a_cm1: [128]u8 = undefined;
     var a_fp32: [128]u8 = undefined;
     const pair = PipelineRegistry.resolveVendorMatmulShaderPairWithLookup(
         &dev,
         "matmul_f32_f32",
         "matmul_f32_f32_aligned",
+        &b_cm2,
         &b_cm1,
         &b_fp32,
+        &a_cm2,
         &a_cm1,
         &a_fp32,
         Lookup.call,
@@ -3956,4 +4116,60 @@ test "pipeline_registry: resolveVendorMatmulShaderPair falls back to scalar when
     try std.testing.expectEqual(PipelineRegistry.VendorF32MatmulKind.scalar, pair.kind);
     try std.testing.expectEqualStrings("matmul_f32_f32", pair.base);
     try std.testing.expectEqualStrings("matmul_f32_f32_aligned", pair.aligned);
+}
+
+test "pipeline_registry: resolveVendorMatmulShaderPair prefers cm2 and gates bf16 on coopmat2_bf16_support" {
+    const allocator = std.testing.allocator;
+    var dev = device_mod.VkDevice.init(allocator, 0);
+    defer dev.deinit();
+
+    dev.coopmat2 = true;
+    dev.coopmat2_bf16_support = false;
+    dev.coopmat_support = true;
+    dev.coopmat_bf16_support = true;
+    const Lookup = struct {
+        fn call(_: *const device_mod.VkDevice, name: []const u8) bool {
+            return std.mem.eql(u8, name, "matmul_bf16_cm2") or
+                std.mem.eql(u8, name, "matmul_bf16_aligned_cm2") or
+                std.mem.eql(u8, name, "matmul_bf16_cm1") or
+                std.mem.eql(u8, name, "matmul_bf16_aligned_cm1");
+        }
+    };
+
+    var b_cm2: [128]u8 = undefined;
+    var b_cm1: [128]u8 = undefined;
+    var b_fp32: [128]u8 = undefined;
+    var a_cm2: [128]u8 = undefined;
+    var a_cm1: [128]u8 = undefined;
+    var a_fp32: [128]u8 = undefined;
+    const fallback_cm1 = PipelineRegistry.resolveVendorMatmulShaderPairWithLookup(
+        &dev,
+        "matmul_bf16",
+        "matmul_bf16_aligned",
+        &b_cm2,
+        &b_cm1,
+        &b_fp32,
+        &a_cm2,
+        &a_cm1,
+        &a_fp32,
+        Lookup.call,
+    ) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(PipelineRegistry.VendorF32MatmulKind.cm1, fallback_cm1.kind);
+
+    dev.coopmat2_bf16_support = true;
+    const cm2_pair = PipelineRegistry.resolveVendorMatmulShaderPairWithLookup(
+        &dev,
+        "matmul_bf16",
+        "matmul_bf16_aligned",
+        &b_cm2,
+        &b_cm1,
+        &b_fp32,
+        &a_cm2,
+        &a_cm1,
+        &a_fp32,
+        Lookup.call,
+    ) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(PipelineRegistry.VendorF32MatmulKind.cm2, cm2_pair.kind);
+    try std.testing.expectEqualStrings("matmul_bf16_cm2", cm2_pair.base);
+    try std.testing.expectEqualStrings("matmul_bf16_aligned_cm2", cm2_pair.aligned);
 }

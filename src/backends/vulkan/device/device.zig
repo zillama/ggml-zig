@@ -175,6 +175,7 @@ pub const VkDevice = struct {
     coopmat_int_k: u32 = 0,
 
     coopmat2: bool = false, // VK_NV_cooperative_matrix2
+    coopmat2_bf16_support: bool = false,
 
     // -- Pipeline executable properties --
     pipeline_executable_properties_support: bool = false,

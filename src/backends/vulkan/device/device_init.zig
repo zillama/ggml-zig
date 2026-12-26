@@ -477,6 +477,121 @@ fn queryCooperativeMatrixCaps(
     }
 }
 
+fn queryCooperativeMatrix2Caps(
+    device: *device_mod.VkDevice,
+    vki: vk_mod.InstanceWrapper,
+    physical_device: vk.PhysicalDevice,
+    allocator: std.mem.Allocator,
+    bf16_coopmat_supported: bool,
+) void {
+    device.coopmat2_bf16_support = false;
+    if (!device.coopmat2) return;
+    if (vki.dispatch.vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV == null) {
+        device.coopmat2 = false;
+        return;
+    }
+
+    var props2: vk.PhysicalDeviceProperties2 = std.mem.zeroes(vk.PhysicalDeviceProperties2);
+    props2.s_type = .physical_device_properties_2;
+    var coop2_props: vk.PhysicalDeviceCooperativeMatrix2PropertiesNV = std.mem.zeroes(vk.PhysicalDeviceCooperativeMatrix2PropertiesNV);
+    coop2_props.s_type = .physical_device_cooperative_matrix_2_properties_nv;
+    props2.p_next = &coop2_props;
+    if (vki.dispatch.vkGetPhysicalDeviceProperties2) |f| {
+        f(physical_device, &props2);
+    } else if (vki.dispatch.vkGetPhysicalDeviceProperties2KHR) |f| {
+        f(physical_device, &props2);
+    } else {
+        device.coopmat2 = false;
+        return;
+    }
+
+    if (coop2_props.cooperative_matrix_flexible_dimensions_max_dimension < 512 or
+        coop2_props.cooperative_matrix_workgroup_scope_max_workgroup_size < 256 or
+        device.max_compute_work_group_invocations < 256 or
+        device.max_compute_work_group_size[0] < 256)
+    {
+        device.coopmat2 = false;
+        return;
+    }
+
+    var count: u32 = 0;
+    const count_res = vki.getPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(physical_device, &count, null) catch {
+        device.coopmat2 = false;
+        return;
+    };
+    if (count_res != .success or count == 0) {
+        device.coopmat2 = false;
+        return;
+    }
+
+    const props = allocator.alloc(vk.CooperativeMatrixFlexibleDimensionsPropertiesNV, count) catch {
+        device.coopmat2 = false;
+        return;
+    };
+    defer allocator.free(props);
+    for (props) |*prop| {
+        prop.* = std.mem.zeroes(vk.CooperativeMatrixFlexibleDimensionsPropertiesNV);
+        prop.s_type = .cooperative_matrix_flexible_dimensions_properties_nv;
+    }
+
+    const list_res = vki.getPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(physical_device, &count, props.ptr) catch {
+        device.coopmat2 = false;
+        return;
+    };
+    if (list_res != .success) {
+        device.coopmat2 = false;
+        return;
+    }
+
+    var found_fp16_128 = false;
+    var found_fp16_256 = false;
+    var found_fp32_128 = false;
+    var found_fp32_256 = false;
+    var found_bf16_128 = false;
+    var found_bf16_256 = false;
+
+    for (props[0..count]) |prop| {
+        if (vkBoolToBool(prop.saturating_accumulation) or prop.scope != .workgroup_khr) continue;
+        if (prop.m_granularity == 0 or prop.n_granularity == 0 or prop.k_granularity == 0) continue;
+
+        if (prop.a_type == .float16_khr and prop.b_type == .float16_khr) {
+            if (prop.workgroup_invocations == 128 and
+                prop.m_granularity <= 32 and prop.n_granularity <= 16 and prop.k_granularity <= 16)
+            {
+                if (prop.c_type == .float16_khr and prop.result_type == .float16_khr) found_fp16_128 = true;
+                if (prop.c_type == .float32_khr and prop.result_type == .float32_khr) found_fp32_128 = true;
+            }
+            if (prop.workgroup_invocations == 256 and
+                prop.m_granularity <= 32 and prop.n_granularity <= 32 and prop.k_granularity <= 16)
+            {
+                if (prop.c_type == .float16_khr and prop.result_type == .float16_khr) found_fp16_256 = true;
+                if (prop.c_type == .float32_khr and prop.result_type == .float32_khr) found_fp32_256 = true;
+            }
+        } else if (bf16_coopmat_supported and
+            prop.a_type == .bfloat16_khr and prop.b_type == .bfloat16_khr and
+            prop.c_type == .float32_khr and prop.result_type == .float32_khr)
+        {
+            if (prop.workgroup_invocations == 128 and
+                prop.m_granularity <= 32 and prop.n_granularity <= 16 and prop.k_granularity <= 16)
+            {
+                found_bf16_128 = true;
+            }
+            if (prop.workgroup_invocations == 256 and
+                prop.m_granularity <= 32 and prop.n_granularity <= 32 and prop.k_granularity <= 16)
+            {
+                found_bf16_256 = true;
+            }
+        }
+    }
+
+    if (found_fp16_128 and found_fp16_256 and found_fp32_128 and found_fp32_256) {
+        device.coopmat2_bf16_support = found_bf16_128 and found_bf16_256;
+    } else {
+        device.coopmat2 = false;
+        device.coopmat2_bf16_support = false;
+    }
+}
+
 const EnabledFeatureChain = struct {
     feats2: vk.PhysicalDeviceFeatures2,
     vk11: vk.PhysicalDeviceVulkan11Features,
@@ -484,6 +599,7 @@ const EnabledFeatureChain = struct {
     sg_size_ctrl: vk.PhysicalDeviceSubgroupSizeControlFeaturesEXT,
     pr: vk.PhysicalDevicePipelineRobustnessFeaturesEXT,
     coop: vk.PhysicalDeviceCooperativeMatrixFeaturesKHR,
+    coop2: vk.PhysicalDeviceCooperativeMatrix2FeaturesNV,
     idp: vk.PhysicalDeviceShaderIntegerDotProductFeatures,
     bf16: vk.PhysicalDeviceShaderBfloat16FeaturesKHR,
 };
@@ -492,6 +608,7 @@ fn buildEnabledFeaturesChain(
     device: *device_mod.VkDevice,
     vki: vk_mod.InstanceWrapper,
     physical_device: vk.PhysicalDevice,
+    allocator: std.mem.Allocator,
     out_chain: *EnabledFeatureChain,
 ) DeviceError!void {
 
@@ -540,6 +657,13 @@ fn buildEnabledFeaturesChain(
     coop_q.s_type = .physical_device_cooperative_matrix_features_khr;
     coop_q.p_next = feats2_q.p_next;
     feats2_q.p_next = &coop_q;
+
+    var coop2_q: vk.PhysicalDeviceCooperativeMatrix2FeaturesNV = std.mem.zeroes(vk.PhysicalDeviceCooperativeMatrix2FeaturesNV);
+    coop2_q.s_type = .physical_device_cooperative_matrix_2_features_nv;
+    if (device.coopmat2) {
+        coop2_q.p_next = feats2_q.p_next;
+        feats2_q.p_next = &coop2_q;
+    }
 
     var idp_q: vk.PhysicalDeviceShaderIntegerDotProductFeatures = std.mem.zeroes(vk.PhysicalDeviceShaderIntegerDotProductFeatures);
     idp_q.s_type = .physical_device_shader_integer_dot_product_features;
@@ -607,6 +731,25 @@ fn buildEnabledFeaturesChain(
         float16_supported and
         storage16_supported;
 
+    const coop2_features_ok = device.coopmat2 and
+        device.buffer_device_address and
+        float16_supported and
+        storage16_supported and
+        vkBoolToBool(coop2_q.cooperative_matrix_workgroup_scope) and
+        vkBoolToBool(coop2_q.cooperative_matrix_flexible_dimensions) and
+        vkBoolToBool(coop2_q.cooperative_matrix_reductions) and
+        vkBoolToBool(coop2_q.cooperative_matrix_conversions) and
+        vkBoolToBool(coop2_q.cooperative_matrix_per_element_operations) and
+        vkBoolToBool(coop2_q.cooperative_matrix_tensor_addressing) and
+        vkBoolToBool(coop2_q.cooperative_matrix_block_loads);
+    device.coopmat2 = coop2_features_ok;
+    const bf16_coopmat_supported = bf16_type_supported and
+        vkBoolToBool(bf16_q.shader_b_float_16_cooperative_matrix) and
+        device.vulkan_memory_model and
+        float16_supported and
+        storage16_supported;
+    queryCooperativeMatrix2Caps(device, vki, physical_device, allocator, bf16_coopmat_supported);
+
     // CRITICAL FIX (Bug #11): Set subgroup_require_full_support from FEATURE, not property
     // Vendor: device->subgroup_require_full_support = subgroup_size_control_features.computeFullSubgroups;
     // See vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:4615
@@ -665,6 +808,20 @@ fn buildEnabledFeaturesChain(
     out_chain.coop.p_next = out_chain.feats2.p_next;
     out_chain.feats2.p_next = &out_chain.coop;
     out_chain.coop.cooperative_matrix = boolToVkBool(@TypeOf(out_chain.coop.cooperative_matrix), device.coopmat_support);
+
+    if (device.coopmat2) {
+        out_chain.coop2 = std.mem.zeroes(vk.PhysicalDeviceCooperativeMatrix2FeaturesNV);
+        out_chain.coop2.s_type = .physical_device_cooperative_matrix_2_features_nv;
+        out_chain.coop2.p_next = out_chain.feats2.p_next;
+        out_chain.feats2.p_next = &out_chain.coop2;
+        out_chain.coop2.cooperative_matrix_workgroup_scope = .true;
+        out_chain.coop2.cooperative_matrix_flexible_dimensions = .true;
+        out_chain.coop2.cooperative_matrix_reductions = .true;
+        out_chain.coop2.cooperative_matrix_conversions = .true;
+        out_chain.coop2.cooperative_matrix_per_element_operations = .true;
+        out_chain.coop2.cooperative_matrix_tensor_addressing = .true;
+        out_chain.coop2.cooperative_matrix_block_loads = .true;
+    }
 
     out_chain.idp = std.mem.zeroes(vk.PhysicalDeviceShaderIntegerDotProductFeatures);
     out_chain.idp.s_type = .physical_device_shader_integer_dot_product_features;
@@ -1275,6 +1432,9 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     device.subgroup_size_control = hasExtension(extensions, "VK_EXT_subgroup_size_control");
     device.coopmat_support = hasExtension(extensions, "VK_KHR_cooperative_matrix") and
         !env.getBool("GGML_VK_DISABLE_COOPMAT");
+    device.coopmat2 = hasExtension(extensions, "VK_NV_cooperative_matrix2") and
+        !env.getBool(env.Vars.DISABLE_COOPMAT2) and
+        !env.getBool(env.Vars.DISABLE_COOPMAT);
     device.integer_dot_product = hasExtension(extensions, "VK_KHR_shader_integer_dot_product") and
         !env.getBool("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT");
 
@@ -1595,8 +1755,16 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     // This avoids relying on implicit/default feature enablement.
     // NOTE: enabled feature chain is self-referential via pNext pointers, so it
     // must be built in-place in caller-owned storage.
+    if (device.coopmat2 and enabled_ext_count >= enabled_extensions.len) {
+        std.log.warn("vk device {s}: extension list full; disabling VK_NV_cooperative_matrix2", .{device.getName()});
+        device.coopmat2 = false;
+    }
     var enabled_feat: EnabledFeatureChain = undefined;
-    try buildEnabledFeaturesChain(device, vki, physical_device, &enabled_feat);
+    try buildEnabledFeaturesChain(device, vki, physical_device, gpa, &enabled_feat);
+    if (device.coopmat2) {
+        enabled_extensions[enabled_ext_count] = "VK_NV_cooperative_matrix2";
+        enabled_ext_count += 1;
+    }
 
     // Create logical device
     const device_create_info: vk.DeviceCreateInfo = .{
@@ -1817,7 +1985,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     };
 
     std.log.info(
-        "ggml_vulkan: Initialized device {}: {s} ({s}, driver={s}, arch={s}, uma={}, rebar={}, bar_mb={}, fp16={}, bf16={}, sg={} ({}..{}), coopmat={}, int_dot={}, single_queue={}, mem_budget={})",
+        "ggml_vulkan: Initialized device {}: {s} ({s}, driver={s}, arch={s}, uma={}, rebar={}, bar_mb={}, fp16={}, bf16={}, sg={} ({}..{}), coopmat={}, coopmat2={}, coopmat2_bf16={}, int_dot={}, single_queue={}, mem_budget={})",
         .{
             idx,
             device.getName(),
@@ -1833,6 +2001,8 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
             device.subgroup_min_size,
             device.subgroup_max_size,
             device.coopmat_support,
+            device.coopmat2,
+            device.coopmat2_bf16_support,
             device.integer_dot_product,
             device.single_queue,
             device.memory_budget_supported,
