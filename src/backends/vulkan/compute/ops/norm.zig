@@ -51,7 +51,7 @@ pub fn dispatchRmsNorm(
     }
 
     // Epsilon is stored in op_params as float
-    const eps: f32 = @bitCast(@as(u32, @intCast(dst.op_params[0])));
+    const eps: f32 = @bitCast(dst.op_params[0]);
 
     // Shader uses generic_binary_head.glsl (vk_op_binary_push_constants).
     const src0_type_size = h.getTypeSize(h.toVkType(s0.type_));
@@ -465,7 +465,7 @@ pub fn dispatchNorm(
 ) OpError!void {
     const s0 = src0 orelse return OpError.InvalidTensor;
 
-    const eps: f32 = @bitCast(@as(u32, @intCast(dst.op_params[0])));
+    const eps: f32 = @bitCast(dst.op_params[0]);
 
     var pc = push_constants.OpPushConstants{
         .KX = @intCast(s0.dims[0]),
@@ -493,7 +493,7 @@ pub fn dispatchL2Norm(
 ) OpError!void {
     const s0 = src0 orelse return OpError.InvalidTensor;
 
-    const eps: f32 = @bitCast(@as(u32, @intCast(dst.op_params[0])));
+    const eps: f32 = @bitCast(dst.op_params[0]);
 
     var pc = push_constants.OpPushConstants{
         .KX = @intCast(s0.dims[0]),
@@ -523,7 +523,7 @@ pub fn dispatchGroupNorm(
 
     if (dst.op_params[0] <= 0) return OpError.InvalidTensor;
     const num_groups: u32 = @intCast(dst.op_params[0]);
-    const eps: f32 = @bitCast(@as(u32, @intCast(dst.op_params[1])));
+    const eps: f32 = @bitCast(dst.op_params[1]);
     if (!groupNormShapeIsValid(s0.dims[2], num_groups)) return OpError.InvalidTensor;
 
     const ne0: u64 = @intCast(s0.dims[0]);

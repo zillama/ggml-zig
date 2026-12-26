@@ -350,7 +350,7 @@ pub const TestExecutionContext = struct {
     }
 
     fn tensorParamF32(tensor: *ggml.ggml_tensor_struct, index: usize) f32 {
-        return @bitCast(@as(u32, @intCast(tensor.op_params[index])));
+        return @bitCast(tensor.op_params[index]);
     }
 
     fn executeNormOp(
@@ -814,4 +814,13 @@ pub fn dispatchComputeSimple(
 
     // Free command buffer
     vkd.freeCommandBuffers(device.device, command_pool, &.{cmd_buffer});
+}
+
+test "tensorParamF32: preserves negative float bits" {
+    var tensor = std.mem.zeroes(ggml.ggml_tensor_struct);
+    const values = [_]f32{ -1.5, -0.0, 0.0, 2.5 };
+    for (values, 0..) |value, i| {
+        tensor.op_params[i] = @bitCast(value);
+        try std.testing.expectEqual(@as(u32, @bitCast(value)), @as(u32, @bitCast(TestExecutionContext.tensorParamF32(&tensor, i))));
+    }
 }

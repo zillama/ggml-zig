@@ -333,8 +333,8 @@ pub fn dispatchSoftMax(
     }
 
     // Extract softmax parameters from op_params
-    const scale: f32 = @bitCast(@as(u32, @intCast(dst.op_params[0])));
-    const max_bias: f32 = @bitCast(@as(u32, @intCast(dst.op_params[1])));
+    const scale: f32 = @bitCast(dst.op_params[0]);
+    const max_bias: f32 = @bitCast(dst.op_params[1]);
 
     const ncols: u32 = @intCast(s0.dims[0]);
     const nrows_x: u32 = @intCast(tensorNRows(s0));
@@ -605,12 +605,12 @@ pub fn dispatchRope(
     const n_dims: i32 = @intCast(dst.op_params[1]);
     const mode: i32 = @intCast(dst.op_params[2]);
     const n_ctx_orig: i32 = @intCast(dst.op_params[4]);
-    const freq_base: f32 = @bitCast(@as(u32, @intCast(dst.op_params[5])));
-    const freq_scale: f32 = @bitCast(@as(u32, @intCast(dst.op_params[6])));
-    const ext_factor: f32 = @bitCast(@as(u32, @intCast(dst.op_params[7])));
-    const attn_factor: f32 = @bitCast(@as(u32, @intCast(dst.op_params[8])));
-    const beta_fast: f32 = @bitCast(@as(u32, @intCast(dst.op_params[9])));
-    const beta_slow: f32 = @bitCast(@as(u32, @intCast(dst.op_params[10])));
+    const freq_base: f32 = @bitCast(dst.op_params[5]);
+    const freq_scale: f32 = @bitCast(dst.op_params[6]);
+    const ext_factor: f32 = @bitCast(dst.op_params[7]);
+    const attn_factor: f32 = @bitCast(dst.op_params[8]);
+    const beta_fast: f32 = @bitCast(dst.op_params[9]);
+    const beta_slow: f32 = @bitCast(dst.op_params[10]);
 
     // Trace RoPE parameters for debugging
     const trace_rope = struct {
@@ -1162,12 +1162,12 @@ pub fn makeRopePushConstants(
     const n_dims: i32 = @intCast(rope_node.op_params[1]);
     const mode: i32 = @intCast(rope_node.op_params[2]);
     const n_ctx_orig: i32 = @intCast(rope_node.op_params[4]);
-    const freq_base: f32 = @bitCast(@as(u32, @intCast(rope_node.op_params[5])));
-    const freq_scale: f32 = @bitCast(@as(u32, @intCast(rope_node.op_params[6])));
-    const ext_factor: f32 = @bitCast(@as(u32, @intCast(rope_node.op_params[7])));
-    const attn_factor: f32 = @bitCast(@as(u32, @intCast(rope_node.op_params[8])));
-    const beta_fast: f32 = @bitCast(@as(u32, @intCast(rope_node.op_params[9])));
-    const beta_slow: f32 = @bitCast(@as(u32, @intCast(rope_node.op_params[10])));
+    const freq_base: f32 = @bitCast(rope_node.op_params[5]);
+    const freq_scale: f32 = @bitCast(rope_node.op_params[6]);
+    const ext_factor: f32 = @bitCast(rope_node.op_params[7]);
+    const attn_factor: f32 = @bitCast(rope_node.op_params[8]);
+    const beta_fast: f32 = @bitCast(rope_node.op_params[9]);
+    const beta_slow: f32 = @bitCast(rope_node.op_params[10]);
 
     var sections: [4]i32 = .{ 0, 0, 0, 0 };
     const GGML_ROPE_TYPE_MROPE: i32 = 8;

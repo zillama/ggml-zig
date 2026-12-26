@@ -121,9 +121,9 @@ pub fn dispatchScale(
 ) OpError!void {
     const s0 = src0 orelse return OpError.InvalidTensor;
 
-    // Scale factors are stored in op_params (vendor line 9691-9692)
-    const param1: f32 = @bitCast(@as(u32, @intCast(dst.op_params[0])));
-    const param2: f32 = @bitCast(@as(u32, @intCast(dst.op_params[1])));
+    // Scale factors are stored as f32 bit patterns in i32 op_params.
+    const param1: f32 = @bitCast(dst.op_params[0]);
+    const param2: f32 = @bitCast(dst.op_params[1]);
 
     var pc = h.initUnaryPushConstants(s0, dst);
     pc.param1 = param1;
@@ -147,9 +147,9 @@ pub fn dispatchClamp(
 ) OpError!void {
     const s0 = src0 orelse return OpError.InvalidTensor;
 
-    // Clamp min/max are stored in op_params as floats
-    const min_val: f32 = @bitCast(@as(u32, @intCast(dst.op_params[0])));
-    const max_val: f32 = @bitCast(@as(u32, @intCast(dst.op_params[1])));
+    // Clamp min/max are stored as f32 bit patterns in i32 op_params.
+    const min_val: f32 = @bitCast(dst.op_params[0]);
+    const max_val: f32 = @bitCast(dst.op_params[1]);
 
     var pc = h.initUnaryPushConstants(s0, dst);
     pc.param1 = min_val;
@@ -318,8 +318,8 @@ pub fn dispatchGlu(
     // op_params[3] = limit (float, for geglu)
     const swapped: bool = dst.op_params[1] != 0;
     const split: bool = src1 != null;
-    const alpha: f32 = @bitCast(@as(u32, @intCast(dst.op_params[2])));
-    const limit: f32 = @bitCast(@as(u32, @intCast(dst.op_params[3])));
+    const alpha: f32 = @bitCast(dst.op_params[2]);
+    const limit: f32 = @bitCast(dst.op_params[3]);
 
     // mode: 0=normal, 1=swapped, 2=split
     const mode: u32 = if (split) 2 else if (swapped) 1 else 0;
@@ -639,6 +639,39 @@ test "dispatchScale: f32 scalar multiplication" {
     try testing.expectApproxEqAbs(@as(f32, 10.0), result[3], 0.001);
 }
 
+test "dispatchScale: f32 negative scale" {
+    const allocator = testing.allocator;
+    var ctx = try TestContext.init(allocator);
+    defer ctx.deinit();
+
+    if (!backend_mod.deviceSupportsOp(0, .scale)) return error.SkipZigTest;
+
+    const a = ggml.ggml_new_tensor_1d(ctx.ggml_ctx, .F32, 4);
+    const host_a = try allocator.alloc(f32, 4);
+    defer allocator.free(host_a);
+
+    host_a[0] = -2.0;
+    host_a[1] = 0.0;
+    host_a[2] = 1.0;
+    host_a[3] = 4.0;
+    a.data = @ptrCast(host_a.ptr);
+
+    const out = ggml.ggml_scale(ctx.ggml_ctx, a, -1.5);
+
+    _ = try ctx.buf_ctx.allocateAndUpload(a);
+    _ = try ctx.buf_ctx.allocateForTensor(out);
+
+    try ctx.executeGraph(out);
+
+    const result = try ctx.readF32(out);
+    defer allocator.free(result);
+
+    try testing.expectApproxEqAbs(@as(f32, 3.0), result[0], 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), result[1], 0.001);
+    try testing.expectApproxEqAbs(@as(f32, -1.5), result[2], 0.001);
+    try testing.expectApproxEqAbs(@as(f32, -6.0), result[3], 0.001);
+}
+
 test "dispatchClamp: f32 value clamping" {
     const allocator = testing.allocator;
     var ctx = try TestContext.init(allocator);
@@ -674,6 +707,39 @@ test "dispatchClamp: f32 value clamping" {
     try testing.expectApproxEqAbs(@as(f32, 2.0), result[3], 0.001);
     try testing.expectApproxEqAbs(@as(f32, 3.0), result[4], 0.001);
     try testing.expectApproxEqAbs(@as(f32, 3.0), result[5], 0.001);
+}
+
+test "dispatchClamp: f32 negative bounds" {
+    const allocator = testing.allocator;
+    var ctx = try TestContext.init(allocator);
+    defer ctx.deinit();
+
+    if (!backend_mod.deviceSupportsOp(0, .clamp)) return error.SkipZigTest;
+
+    const a = ggml.ggml_new_tensor_1d(ctx.ggml_ctx, .F32, 4);
+    const host_a = try allocator.alloc(f32, 4);
+    defer allocator.free(host_a);
+
+    host_a[0] = -5.0;
+    host_a[1] = -1.25;
+    host_a[2] = -0.25;
+    host_a[3] = 2.0;
+    a.data = @ptrCast(host_a.ptr);
+
+    const out = ggml.ggml_clamp(ctx.ggml_ctx, a, -2.0, -0.5);
+
+    _ = try ctx.buf_ctx.allocateAndUpload(a);
+    _ = try ctx.buf_ctx.allocateForTensor(out);
+
+    try ctx.executeGraph(out);
+
+    const result = try ctx.readF32(out);
+    defer allocator.free(result);
+
+    try testing.expectApproxEqAbs(@as(f32, -2.0), result[0], 0.001);
+    try testing.expectApproxEqAbs(@as(f32, -1.25), result[1], 0.001);
+    try testing.expectApproxEqAbs(@as(f32, -0.5), result[2], 0.001);
+    try testing.expectApproxEqAbs(@as(f32, -0.5), result[3], 0.001);
 }
 
 test "dispatchUnary: f32 RELU" {
