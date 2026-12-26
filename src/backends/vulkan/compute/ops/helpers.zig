@@ -353,7 +353,7 @@ pub fn opDispatchF32(
     elements: [3]u32,
 ) OpError!void {
     const dev = ctx.device orelse return OpError.NoDevice;
-    const compute_ctx = ctx.compute_ctx orelse return OpError.NoDevice;
+    if (ctx.compute_ctx == null) return OpError.NoDevice;
 
     var desc_count: usize = 0;
     var desc_infos: [4]vk.DescriptorBufferInfo = undefined;
@@ -377,12 +377,26 @@ pub fn opDispatchF32(
     desc_infos[desc_count] = dst_info;
     desc_count += 1;
 
+    return opDispatchInfos(ctx, pip, desc_infos[0..desc_count], pc_data, elements);
+}
+
+/// Records a compute dispatch using pre-resolved descriptor buffer infos.
+pub fn opDispatchInfos(
+    ctx: *graph.GraphComputeContext,
+    pip: *pipeline.VkPipeline,
+    desc_infos: []const vk.DescriptorBufferInfo,
+    pc_data: []const u8,
+    elements: [3]u32,
+) OpError!void {
+    const dev = ctx.device orelse return OpError.NoDevice;
+    const compute_ctx = ctx.compute_ctx orelse return OpError.NoDevice;
+
     const desc_set = try allocDescriptorSet(dev, pip.name);
 
     pipeline.dispatch_pipeline(
         compute_ctx,
         pip,
-        desc_infos[0..desc_count],
+        desc_infos,
         pc_data,
         elements,
         desc_set,
@@ -836,21 +850,73 @@ fn invalidBufferInfo() vk.DescriptorBufferInfo {
     return .{ .buffer = .null_handle, .offset = 0, .range = 0 };
 }
 
+const CachedDescriptorEntry = struct {
+    tensor: *const graph.GgmlTensor,
+    info: vk.DescriptorBufferInfo,
+};
+
+const max_cached_descriptors = 64;
+threadlocal var tls_desc_cache_dev: ?*device_mod.VkDevice = null;
+threadlocal var tls_desc_cache_len: usize = 0;
+threadlocal var tls_desc_cache: [max_cached_descriptors]CachedDescriptorEntry = undefined;
+
+/// Starts a dispatch-scoped descriptor-info cache for `dev` (disabled when `trace_buffers` is on).
+pub fn beginBufferInfoCache(dev: *device_mod.VkDevice) void {
+    tls_desc_cache_dev = if (dev.trace_buffers) null else dev;
+    tls_desc_cache_len = 0;
+}
+
+/// Clears the dispatch-scoped descriptor-info cache (must be paired via `defer`).
+pub fn resetBufferInfoCache() void {
+    tls_desc_cache_dev = null;
+    tls_desc_cache_len = 0;
+}
+
+/// Stores a validated descriptor info resolved during hazard tracking for reuse inside op dispatch.
+pub fn putBufferInfoCache(
+    t: *const graph.GgmlTensor,
+    dev: *device_mod.VkDevice,
+    buf: *const buffer.VkBuffer,
+    offset: u64,
+) void {
+    if (tls_desc_cache_dev != dev or tls_desc_cache_len >= max_cached_descriptors) return;
+    if (buf.device == null or buf.device.? != dev) return;
+    if (buf.buffer == .null_handle or buf.size == 0 or t.view_offs < 0 or offset >= buf.size) return;
+    tls_desc_cache[tls_desc_cache_len] = .{
+        .tensor = t,
+        .info = .{
+            .buffer = buf.buffer,
+            .offset = offset,
+            .range = vk.WHOLE_SIZE,
+        },
+    };
+    tls_desc_cache_len += 1;
+}
+
 /// Get Vulkan buffer info for a tensor.
 /// A VkBuffer can only be bound to a descriptor set created by its parent VkDevice.
 /// Return an invalid sentinel so dispatch validation can fail before entering the driver.
 pub fn getBufferInfo(t: *const graph.GgmlTensor, dev: *device_mod.VkDevice) vk.DescriptorBufferInfo {
-    const name_len = std.mem.indexOfScalar(u8, t.name[0..], 0) orelse t.name.len;
-    const name = t.name[0..name_len];
+    if (tls_desc_cache_dev == dev) {
+        for (tls_desc_cache[0..tls_desc_cache_len]) |entry| {
+            if (entry.tensor == t) return entry.info;
+        }
+    }
+    const NameHelper = struct {
+        fn slice(tensor: *const graph.GgmlTensor) []const u8 {
+            const len = std.mem.indexOfScalar(u8, tensor.name[0..], 0) orelse tensor.name.len;
+            return tensor.name[0..len];
+        }
+    };
     const mutable_t: *graph.GgmlTensor = @constCast(t);
     const loc = buffer_context.getTensorBufferLocation(mutable_t) orelse {
-        std.log.err("Vulkan descriptor lookup: tensor='{s}' has no Vulkan owner; dispatch device={}", .{ name, dev.idx });
+        std.log.err("Vulkan descriptor lookup: tensor='{s}' has no Vulkan owner; dispatch device={}", .{ NameHelper.slice(t), dev.idx });
         return invalidBufferInfo();
     };
     if (loc.device_idx != dev.idx) {
         std.log.err(
             "Vulkan descriptor lookup: tensor='{s}' belongs to device {}, dispatch uses device {}",
-            .{ name, loc.device_idx, dev.idx },
+            .{ NameHelper.slice(t), loc.device_idx, dev.idx },
         );
         return invalidBufferInfo();
     }
@@ -859,14 +925,14 @@ pub fn getBufferInfo(t: *const graph.GgmlTensor, dev: *device_mod.VkDevice) vk.D
     if (buf.device == null or buf.device.? != dev) {
         std.log.err(
             "Vulkan descriptor lookup: tensor='{s}' buffer device pointer does not match dispatch device {}",
-            .{ name, dev.idx },
+            .{ NameHelper.slice(t), dev.idx },
         );
         return invalidBufferInfo();
     }
     if (buf.buffer == .null_handle or buf.size == 0 or t.view_offs < 0) {
         std.log.err(
             "Vulkan descriptor lookup: tensor='{s}' has invalid buffer/view on device {} (handle={x} size={} view_offs={})",
-            .{ name, dev.idx, buf.buffer, buf.size, t.view_offs },
+            .{ NameHelper.slice(t), dev.idx, buf.buffer, buf.size, t.view_offs },
         );
         return invalidBufferInfo();
     }
@@ -874,21 +940,20 @@ pub fn getBufferInfo(t: *const graph.GgmlTensor, dev: *device_mod.VkDevice) vk.D
     const base_off: u64 = loc.base_offset;
     const view_off: u64 = @as(u64, @intCast(t.view_offs));
     if (view_off > std.math.maxInt(u64) - base_off) {
-        std.log.err("Vulkan descriptor lookup: tensor='{s}' offset overflows on device {}", .{ name, dev.idx });
+        std.log.err("Vulkan descriptor lookup: tensor='{s}' offset overflows on device {}", .{ NameHelper.slice(t), dev.idx });
         return invalidBufferInfo();
     }
     const offset: u64 = base_off + view_off;
     if (offset >= buf.size) {
         std.log.err(
             "Vulkan descriptor lookup: tensor='{s}' offset exceeds its buffer on device {} (offset={} size={})",
-            .{ name, dev.idx, offset, buf.size },
+            .{ NameHelper.slice(t), dev.idx, offset, buf.size },
         );
         return invalidBufferInfo();
     }
 
     // DEBUG: Trace buffer info for logits tensors
-    const is_logits_related = (t.dims[0] == 151936 or t.dims[1] == 151936);
-    if (is_logits_related and dev.trace_buffers) {
+    if (dev.trace_buffers and (t.dims[0] == 151936 or t.dims[1] == 151936)) {
         std.debug.print("DEBUG_BUFFER: dims=[{},{},{},{}] type={} buffer={} base_off={} view_off={} raw_off={} buffer_size={}\n", .{
             t.dims[0], t.dims[1],  t.dims[2], t.dims[3],
             t.type_,   buf.buffer, base_off,  view_off,

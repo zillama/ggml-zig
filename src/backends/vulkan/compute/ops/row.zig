@@ -301,6 +301,12 @@ pub fn dispatchGetRows(
         offset: u64 = 0,
         size: u64 = 0,
     } = .{};
+    var resolved_infos: ?[3]vk.DescriptorBufferInfo = null;
+
+    defer if (global_buf_ctx) |buf_ctx| {
+        if (scratch_dst_buf != null) buf_ctx.deferFreeTensorBuffer(&scratch_dst);
+        if (scratch_s1_buf != null) buf_ctx.deferFreeTensorBuffer(&scratch_s1);
+    };
 
     if (global_buf_ctx) |buf_ctx| {
         const alignment_bytes = minStorageAlignBytes(dev);
@@ -308,6 +314,10 @@ pub fn dispatchGetRows(
         const info0 = getBufferInfo(s0, dev);
         const info1 = getBufferInfo(s1, dev);
         const info2 = getBufferInfo(dst, dev);
+        if (info0.buffer == .null_handle or info1.buffer == .null_handle or info2.buffer == .null_handle) {
+            return OpError.InvalidTensor;
+        }
+        resolved_infos = .{ info0, info1, info2 };
 
         // Avoid doing a huge scratch copy for the embedding weights: treat misalignment as an error.
         if (alignment_bytes != 1 and (info0.offset % alignment_bytes) != 0) {
@@ -367,17 +377,20 @@ pub fn dispatchGetRows(
     }
 
     const pc_bytes = std.mem.asBytes(&pc);
-    try opDispatchF32(ctx, pip, s0, effective_s1, effective_dst, pc_bytes, elements);
+    if (resolved_infos) |infos| {
+        const eff_info1 = if (scratch_s1_buf == null) infos[1] else getBufferInfo(effective_s1, dev);
+        const eff_info2 = if (scratch_dst_buf == null) infos[2] else getBufferInfo(effective_dst, dev);
+        if (infos[0].buffer == .null_handle or eff_info1.buffer == .null_handle or eff_info2.buffer == .null_handle) {
+            return OpError.InvalidTensor;
+        }
+        try h.opDispatchInfos(ctx, pip, &.{ infos[0], eff_info1, eff_info2 }, pc_bytes, elements);
+    } else {
+        try opDispatchF32(ctx, pip, s0, effective_s1, effective_dst, pc_bytes, elements);
+    }
 
-    // Copy-back and cleanup (after dispatch has completed).
-    if (global_buf_ctx) |buf_ctx| {
-        defer {
-            if (scratch_dst_buf != null) buf_ctx.deferFreeTensorBuffer(&scratch_dst);
-            if (scratch_s1_buf != null) buf_ctx.deferFreeTensorBuffer(&scratch_s1);
-        }
-        if (scratch_dst_buf != null) {
-            buffer.bufferCopy(dst_copy_back.buf.?, dst_copy_back.offset, scratch_dst_buf.?, 0, dst_copy_back.size) catch |err| return h.logAndMapSyncError("get_rows.copy_dst_back", err);
-        }
+    // Copy-back after dispatch has completed (deferred frees run on function exit).
+    if (scratch_dst_buf != null) {
+        buffer.bufferCopy(dst_copy_back.buf.?, dst_copy_back.offset, scratch_dst_buf.?, 0, dst_copy_back.size) catch |err| return h.logAndMapSyncError("get_rows.copy_dst_back", err);
     }
 
     // DEBUG: Trace GET_ROWS output

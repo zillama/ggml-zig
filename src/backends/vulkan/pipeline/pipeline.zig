@@ -562,31 +562,25 @@ pub fn dispatch_pipeline(
         return err;
     };
 
-    // Update descriptor set with buffer bindings
+    // Update descriptor set with contiguous storage buffer bindings in a single write.
     // The Vulkan struct fields for non-buffer descriptor info pointers are not optional in
     // our bindings, but they are ignored for `.storage_buffer`. Provide stable dummy
     // pointers to avoid passing `undefined` pointers into the driver.
-    var dummy_image_info: vk.DescriptorImageInfo = std.mem.zeroes(vk.DescriptorImageInfo);
-    var dummy_texel_view: vk.BufferView = .null_handle;
-    var writes: [16]vk.WriteDescriptorSet = undefined;
-    for (0..descriptor_buffer_infos.len) |i| {
-        writes[i] = vk.WriteDescriptorSet{
+    if (descriptor_buffer_infos.len > 0) {
+        var dummy_image_info: vk.DescriptorImageInfo = std.mem.zeroes(vk.DescriptorImageInfo);
+        var dummy_texel_view: vk.BufferView = .null_handle;
+        const write = vk.WriteDescriptorSet{
             .dst_set = descriptor_set,
-            .dst_binding = @intCast(i),
+            .dst_binding = 0,
             .dst_array_element = 0,
-            .descriptor_count = 1,
+            .descriptor_count = @intCast(descriptor_buffer_infos.len),
             .descriptor_type = .storage_buffer,
             .p_image_info = @ptrCast(&dummy_image_info), // Not used for storage buffers
-            .p_buffer_info = @ptrCast(&descriptor_buffer_infos[i]),
+            .p_buffer_info = descriptor_buffer_infos.ptr,
             .p_texel_buffer_view = @ptrCast(&dummy_texel_view), // Not used for storage buffers
         };
+        vkd.updateDescriptorSets(device, &.{write}, null);
     }
-
-    vkd.updateDescriptorSets(
-        device,
-        writes[0..descriptor_buffer_infos.len],
-        null,
-    );
 
     // Record commands into command buffer
     // 1. Push push constants

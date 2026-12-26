@@ -67,6 +67,15 @@ const compiled_shaders = blk: {
     break :blk shader_list;
 };
 
+const compiled_shader_map = blk: {
+    const KV = struct { []const u8, usize };
+    var entries: [compiled_shaders.len]KV = undefined;
+    for (compiled_shaders, 0..) |s, i| {
+        entries[i] = .{ s.name, i };
+    }
+    break :blk std.StaticStringMap(usize).initComptime(entries);
+};
+
 const vendored_shader_map = vendored_manifest.entries;
 const vendored_shader_values = vendored_shader_map.values();
 
@@ -185,12 +194,11 @@ pub fn getShader(
     vendored_registry: ?*const VendoredShaderRegistry,
     name: []const u8,
 ) ?ShaderData {
-    // Check compiled shaders first
-    for (compiled_shaders) |*s| {
-        if (std.mem.eql(u8, s.name, name)) {
-            if (s.isValidSpirV()) {
-                return s.*;
-            }
+    // Check compiled shaders first (O(1) comptime map instead of linear scan).
+    if (compiled_shader_map.get(name)) |idx| {
+        const s = &compiled_shaders[idx];
+        if (s.isValidSpirV()) {
+            return s.*;
         }
     }
 

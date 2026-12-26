@@ -213,11 +213,10 @@ pub fn dispatchRmsNorm(
         const compute_ctx = ctx.compute_ctx orelse return OpError.NoDevice;
 
         const a_type_size: u32 = h.getTypeSize(h.toVkType(s0.type_));
-        const b_type_size: u32 = a_type_size;
         const d_type_size: u32 = h.getTypeSize(h.toVkType(dst.type_));
 
         const a = try h.computeMisalignInfo(s0, dev, a_type_size);
-        const b = try h.computeMisalignInfo(s0, dev, b_type_size);
+        const b = a;
         const d = try h.computeMisalignInfo(dst, dev, d_type_size);
         pc.misalign_offsets = try h.packBinaryMisalign(a.elem_offset, b.elem_offset, d.elem_offset);
 

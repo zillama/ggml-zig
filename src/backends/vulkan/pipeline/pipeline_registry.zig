@@ -126,10 +126,11 @@ fn dynamicName(buf: []u8, comptime fmt: []const u8, args: anytype) DynamicPipeli
     return std.fmt.bufPrint(buf, fmt, args) catch error.NameGenerationFailed;
 }
 
-fn hashedDynamicPipelineKey(value: anytype, shader_name: []const u8) u64 {
+fn hashMatVecKey(dev_idx: usize, fields: []const u32) u64 {
+    const dev_idx_u64: u64 = @intCast(dev_idx);
     var hasher = std.hash.Wyhash.init(0);
-    hasher.update(std.mem.asBytes(&value));
-    hasher.update(shader_name);
+    hasher.update(std.mem.asBytes(&dev_idx_u64));
+    hasher.update(std.mem.sliceAsBytes(fields));
     return hasher.final();
 }
 
@@ -627,6 +628,17 @@ pub const PipelineRegistry = struct {
             return null;
         }
 
+        const want_rte = dev.float_controls_rte_fp16 and
+            (src0_type == .f16 or src1_type == .f16 or dst_type == .f16);
+        const key_base: u64 = (@as(u64, @backingInt(op)) << 32) |
+            (@as(u64, @backingInt(src0_type)) << 24) |
+            (@as(u64, @backingInt(src1_type)) << 16) |
+            (@as(u64, @backingInt(dst_type)) << 8);
+        if (want_rte) {
+            if (self.dynamic_pipelines.binary_elementwise.get(key_base | 1)) |p| return p;
+        }
+        if (self.dynamic_pipelines.binary_elementwise.get(key_base)) |p| return p;
+
         var base_buf: [96]u8 = undefined;
         var rte_buf: [112]u8 = undefined;
         const resolved = resolveBinaryElementwiseShaderName(
@@ -639,16 +651,7 @@ pub const PipelineRegistry = struct {
             rte_buf[0..],
         ) orelse return null;
 
-        const key: u64 = (@as(u64, @backingInt(op)) << 32) |
-            (@as(u64, @backingInt(src0_type)) << 24) |
-            (@as(u64, @backingInt(src1_type)) << 16) |
-            (@as(u64, @backingInt(dst_type)) << 8) |
-            resolved.used_rte;
-
-        if (self.dynamic_pipelines.binary_elementwise.get(key)) |pipeline_ptr| {
-            return pipeline_ptr;
-        }
-
+        const key: u64 = key_base | resolved.used_rte;
         var spec = shader.SpecializationConstants.init(self.allocator);
         defer spec.deinit();
         try spec.append(@as(u32, 0));
@@ -1761,14 +1764,13 @@ pub const PipelineRegistry = struct {
 
     fn resolveMulMatVecShaderName(
         dev: *const device_mod.VkDevice,
-        src0_type: ops.GgmlType,
         tuning: MulMatVecTuning,
+        force_base: bool,
         base_name: []const u8,
         subgroup_buf_primary: []u8,
         subgroup_buf_secondary: []u8,
     ) DynamicPipelineCreateError![]const u8 {
         const trace = env.trace();
-        const force_base = shouldForceMatVecBase(dev, src0_type, trace.matvec_force_base);
         if (!force_base and tuning.use_subgroup_shader) {
             const prefer_no_shmem = tuning.required_subgroup_size > 0 and tuning.wg_size == tuning.required_subgroup_size;
             const primary_suffix: []const u8 = if (prefer_no_shmem) "_subgroup_no_shmem" else "_subgroup";
@@ -1813,29 +1815,31 @@ pub const PipelineRegistry = struct {
         if (src1_type == .q8_1 and !supportsQ8_1MatVecSrcType(src0_type)) return null;
 
         const tuning = mulMatVecTuning(dev, src0_type, src1_type, m, k, false) orelse return null;
+        const force_base = shouldForceMatVecBase(dev, src0_type, env.trace().matvec_force_base);
+        const prefer_no_shmem = tuning.required_subgroup_size > 0 and tuning.wg_size == tuning.required_subgroup_size;
+        const key_flags: u32 = (@as(u32, @intFromBool(force_base)) << 3) |
+            (@as(u32, @intFromBool(prefer_no_shmem)) << 2) |
+            (@as(u32, @intFromBool(tuning.require_full_subgroups)) << 1) |
+            @as(u32, @intFromBool(tuning.use_subgroup_shader));
+        const key_fields = [_]u32{
+            @backingInt(src0_type),
+            @backingInt(src1_type),
+            @backingInt(dst_type),
+            n_cols,
+            tuning.wg_size,
+            tuning.rows_per_shader,
+            tuning.required_subgroup_size,
+            key_flags,
+        };
+        const key = hashMatVecKey(dev.idx, &key_fields);
+        if (self.dynamic_pipelines.mul_mat_vec.get(key)) |p| return p;
 
         var name_buf: [128]u8 = undefined;
         const base_name = (try mulMatVecPipelineName(name_buf[0..], src0_type, src1_type, dst_type)) orelse return null;
 
         var subgroup_buf_primary: [192]u8 = undefined;
         var subgroup_buf_secondary: [192]u8 = undefined;
-        const shader_name = try resolveMulMatVecShaderName(dev, src0_type, tuning, base_name, subgroup_buf_primary[0..], subgroup_buf_secondary[0..]);
-
-        const key = hashedDynamicPipelineKey(
-            [_]u32{
-                @backingInt(src0_type),
-                @backingInt(src1_type),
-                @backingInt(dst_type),
-                n_cols,
-                tuning.wg_size,
-                tuning.rows_per_shader,
-                tuning.required_subgroup_size,
-                (@as(u32, @intFromBool(tuning.require_full_subgroups)) << 1) | @as(u32, @intFromBool(tuning.use_subgroup_shader)),
-            },
-            shader_name,
-        );
-
-        if (self.dynamic_pipelines.mul_mat_vec.get(key)) |p| return p;
+        const shader_name = try resolveMulMatVecShaderName(dev, tuning, force_base, base_name, subgroup_buf_primary[0..], subgroup_buf_secondary[0..]);
 
         var spec = shader.SpecializationConstants.init(self.allocator);
         defer spec.deinit();
@@ -1922,28 +1926,30 @@ pub const PipelineRegistry = struct {
         if (src1_type == .q8_1 and !supportsQ8_1MatVecSrcType(src0_type)) return null;
 
         const tuning = mulMatVecTuning(dev, src0_type, src1_type, m, k, true) orelse return null;
+        const force_base = shouldForceMatVecBase(dev, src0_type, env.trace().matvec_force_base);
+        const prefer_no_shmem = tuning.required_subgroup_size > 0 and tuning.wg_size == tuning.required_subgroup_size;
+        const key_flags: u32 = (@as(u32, @intFromBool(force_base)) << 3) |
+            (@as(u32, @intFromBool(prefer_no_shmem)) << 2) |
+            (@as(u32, @intFromBool(tuning.require_full_subgroups)) << 1) |
+            @as(u32, @intFromBool(tuning.use_subgroup_shader));
+        const key_fields = [_]u32{
+            @backingInt(src0_type),
+            @backingInt(src1_type),
+            @backingInt(dst_type),
+            tuning.wg_size,
+            tuning.rows_per_shader,
+            tuning.required_subgroup_size,
+            key_flags,
+        };
+        const key = hashMatVecKey(dev.idx, &key_fields);
+        if (self.dynamic_pipelines.mul_mat_vec_id.get(key)) |p| return p;
 
         var name_buf: [128]u8 = undefined;
         const base_name = (try mulMatVecIdPipelineName(name_buf[0..], src0_type, src1_type, dst_type)) orelse return null;
 
         var subgroup_buf_primary: [192]u8 = undefined;
         var subgroup_buf_secondary: [192]u8 = undefined;
-        const shader_name = try resolveMulMatVecShaderName(dev, src0_type, tuning, base_name, subgroup_buf_primary[0..], subgroup_buf_secondary[0..]);
-
-        const key = hashedDynamicPipelineKey(
-            [_]u32{
-                @backingInt(src0_type),
-                @backingInt(src1_type),
-                @backingInt(dst_type),
-                tuning.wg_size,
-                tuning.rows_per_shader,
-                tuning.required_subgroup_size,
-                (@as(u32, @intFromBool(tuning.require_full_subgroups)) << 1) | @as(u32, @intFromBool(tuning.use_subgroup_shader)),
-            },
-            shader_name,
-        );
-
-        if (self.dynamic_pipelines.mul_mat_vec_id.get(key)) |p| return p;
+        const shader_name = try resolveMulMatVecShaderName(dev, tuning, force_base, base_name, subgroup_buf_primary[0..], subgroup_buf_secondary[0..]);
 
         var spec = shader.SpecializationConstants.init(self.allocator);
         defer spec.deinit();
@@ -2020,17 +2026,24 @@ pub const PipelineRegistry = struct {
         if (subgroup_size == 0) return null;
 
         const can_pin = dev.canRequireSubgroupSize(subgroup_size);
-        const use_subgroup = dev.subgroup_clustered and
+        const want_subgroup = dev.subgroup_clustered and
             dev.subgroup_require_full_support and
             (!dev.subgroup_size_control or can_pin) and
-            dev.fitsComputeWorkgroupX(subgroup_size, if (can_pin) subgroup_size else 0) and
-            dev.getShader("quantize_q8_1_x4_subgroup") != null;
-        const shader_name: []const u8 = if (use_subgroup) "quantize_q8_1_x4_subgroup" else "quantize_q8_1_x4";
-        const key: u64 = (@as(u64, @intFromBool(use_subgroup)) << 32) | subgroup_size;
-
-        if (self.dynamic_pipelines.quantize_q8_1.get(key)) |pipeline_ptr| {
+            dev.fitsComputeWorkgroupX(subgroup_size, if (can_pin) subgroup_size else 0);
+        const key_pin: u64 = @as(u64, @intFromBool(can_pin)) << 33;
+        const key_subgroup: u64 = key_pin | (@as(u64, 1) << 32) | subgroup_size;
+        const key_base: u64 = key_pin | subgroup_size;
+        if (want_subgroup) {
+            if (self.dynamic_pipelines.quantize_q8_1.get(key_subgroup)) |pipeline_ptr| {
+                return pipeline_ptr;
+            }
+        }
+        if (self.dynamic_pipelines.quantize_q8_1.get(key_base)) |pipeline_ptr| {
             return pipeline_ptr;
         }
+        const use_subgroup = want_subgroup and dev.getShader("quantize_q8_1_x4_subgroup") != null;
+        const shader_name: []const u8 = if (use_subgroup) "quantize_q8_1_x4_subgroup" else "quantize_q8_1_x4";
+        const key: u64 = if (use_subgroup) key_subgroup else key_base;
 
         var spec = shader.SpecializationConstants.init(self.allocator);
         defer spec.deinit();
@@ -2552,6 +2565,13 @@ pub const PipelineRegistry = struct {
         const src_name = supportedTypeName(src_type) orelse return null;
         const dst_name = supportedTypeName(dst_type) orelse return null;
         const want_rte = (src_type == .f16 or dst_type == .f16) and dev.float_controls_rte_fp16;
+        const key_base: u64 = (@as(u64, @backingInt(unary_op)) << 48) |
+            (@as(u64, @backingInt(src_type)) << 32) |
+            (@as(u64, @backingInt(dst_type)) << 16);
+        if (want_rte) {
+            if (self.dynamic_pipelines.unary_elementwise.get(key_base | 1)) |p| return p;
+        }
+        if (self.dynamic_pipelines.unary_elementwise.get(key_base)) |p| return p;
 
         var name_buf: [96]u8 = undefined;
         const op_name: []const u8 = @tagName(unary_op);
@@ -2574,12 +2594,7 @@ pub const PipelineRegistry = struct {
         if (chosen_name.len == 0) return null;
 
         const used_rte: u64 = if (want_rte and std.mem.eql(u8, chosen_name, shader_name)) 1 else 0;
-        const key: u64 = (@as(u64, @backingInt(unary_op)) << 48) |
-            (@as(u64, @backingInt(src_type)) << 32) |
-            (@as(u64, @backingInt(dst_type)) << 16) |
-            used_rte;
-
-        if (self.dynamic_pipelines.unary_elementwise.get(key)) |p| return p;
+        const key: u64 = key_base | used_rte;
 
         var spec = shader.SpecializationConstants.init(self.allocator);
         defer spec.deinit();

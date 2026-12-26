@@ -711,10 +711,7 @@ pub fn dispatchRepeat(
 
     // Since we forced a full sync, clear dependency tracking so subsequent nodes
     // don't perform redundant overlap bookkeeping across this hard boundary.
-    ctx.unsynced_nodes_written_active = 0;
-    ctx.unsynced_nodes_read_active = 0;
-    ctx.unsynced_nodes_written_range_count = 0;
-    ctx.unsynced_nodes_read_range_count = 0;
+    graph.clearTrackedHazardState(ctx);
 }
 
 /// Dispatch repeat_back operation

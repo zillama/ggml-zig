@@ -1906,11 +1906,17 @@ fn dispatchMulMatNoMSplit(
             q8_1X4SupportsElements(tensorNElements(s1)) and
             @mod(ne11 * ne10, 4) == 0 and
             shouldUseMmvq(dev, @intCast(ne01), @intCast(ne11), @intCast(ne10), src0_type);
-        if (can_try_mmvq and
-            getPipelineForMulMatVec(ctx, src0_type, .q8_1, dst_type, n_cols_for_pipeline, @intCast(ne0), @intCast(ne00)) != null and
-            getPipelineForQuantizeQ8_1(ctx) != null)
-        {
-            effective_src1_type = .q8_1;
+        var cached_q8_vec_pip: ?*pipeline.VkPipeline = null;
+        var cached_q8_quant_pip: ?*pipeline.VkPipeline = null;
+        if (can_try_mmvq) {
+            const probed_vec = getPipelineForMulMatVec(ctx, src0_type, .q8_1, dst_type, n_cols_for_pipeline, @intCast(ne0), @intCast(ne00));
+            if (probed_vec != null) {
+                if (getPipelineForQuantizeQ8_1(ctx)) |probed_quant| {
+                    effective_src1_type = .q8_1;
+                    cached_q8_vec_pip = probed_vec;
+                    cached_q8_quant_pip = probed_quant;
+                }
+            }
         }
 
         const p_vec = if (use_nc_path)
@@ -1918,6 +1924,8 @@ fn dispatchMulMatNoMSplit(
                 std.debug.print("ERROR: getMulMatVecNC returned null! src0_type={} src1_type={}\n", .{ src0_type, src1_type });
                 return OpError.NoPipeline;
             }
+        else if (cached_q8_vec_pip) |p|
+            p
         else
             getPipelineForMulMatVec(ctx, src0_type, effective_src1_type, dst_type, n_cols_for_pipeline, @intCast(ne0), @intCast(ne00)) orelse {
                 std.debug.print("ERROR: getMulMatVec returned null! src0_type={} src1_type={} dst_type={} n_cols_requested={}\n", .{ src0_type, effective_src1_type, dst_type, n_cols_for_pipeline });
@@ -2078,8 +2086,8 @@ fn dispatchMulMatNoMSplit(
 
             s1_temp = makeContigScratchAsType(s1, .Q8_1);
             const scratch_size: u64 = @intCast(s1_temp.nbytes());
-            const q8_pip = getPipelineForQuantizeQ8_1(ctx) orelse return OpError.NoPipeline;
-            const s1_src_info = getBufferInfo(s1, dev);
+            const q8_pip = cached_q8_quant_pip orelse getPipelineForQuantizeQ8_1(ctx) orelse return OpError.NoPipeline;
+            const s1_src_info = s1_buf;
             const s1_src_size: u64 = @intCast(s1.nbytes());
             const reuse_q8_1 = canReusePreallocYQ8_1(ctx, s1, s1_src_info, s1_src_size, scratch_size, q8_pip);
             const reuse_existing_y = ctx.prealloc_y != null and ctx.prealloc_y.?.size >= scratch_size;
