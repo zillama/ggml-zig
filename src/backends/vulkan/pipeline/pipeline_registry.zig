@@ -1767,7 +1767,8 @@ pub const PipelineRegistry = struct {
         subgroup_buf_primary: []u8,
         subgroup_buf_secondary: []u8,
     ) DynamicPipelineCreateError![]const u8 {
-        const force_base = shouldForceMatVecBase(dev, src0_type, env.getString("GGML_MATVEC_FORCE_BASE") != null);
+        const trace = env.trace();
+        const force_base = shouldForceMatVecBase(dev, src0_type, trace.matvec_force_base);
         if (!force_base and tuning.use_subgroup_shader) {
             const prefer_no_shmem = tuning.required_subgroup_size > 0 and tuning.wg_size == tuning.required_subgroup_size;
             const primary_suffix: []const u8 = if (prefer_no_shmem) "_subgroup_no_shmem" else "_subgroup";
@@ -1783,15 +1784,15 @@ pub const PipelineRegistry = struct {
                 return secondary_name;
             }
 
-            if (env.getString("GGML_TRACE_PIPELINE_CREATION") != null) {
+            if (trace.trace_pipeline_creation) {
                 std.debug.print("debug: subgroup shaders '{s}' and '{s}' not found, falling back to '{s}'\n", .{ primary_name, secondary_name, base_name });
             }
             return base_name;
         }
 
-        if (force_base and env.getString("GGML_TRACE_PIPELINE_CREATION") != null) {
+        if (force_base and trace.trace_pipeline_creation) {
             std.debug.print("debug: forcing base matvec shader for '{s}' via GGML_MATVEC_FORCE_BASE\n", .{base_name});
-        } else if (env.getString("GGML_TRACE_PIPELINE_CREATION") != null) {
+        } else if (trace.trace_pipeline_creation) {
             std.debug.print("debug: use_subgroup_shader=false for {s}, dev.subgroup_arithmetic={}\n", .{ base_name, dev.subgroup_arithmetic });
         }
 
@@ -1839,12 +1840,13 @@ pub const PipelineRegistry = struct {
         var spec = shader.SpecializationConstants.init(self.allocator);
         defer spec.deinit();
 
-        if (env.getString("GGML_DEBUG_SPEC_CONST") != null) {
+        const trace = env.trace();
+        if (trace.debug_spec_const) {
             std.debug.print("SPEC_CONST: Creating pipeline with wg_size={} rows_per_shader={} NUM_COLS={}\n", .{ tuning.wg_size, tuning.rows_per_shader, n_cols });
         }
         spec.appendSlice(&[_]u32{ tuning.wg_size, tuning.rows_per_shader, n_cols }) catch return error.OutOfMemory;
 
-        if (env.getString(env.Vars.TRACE_MATMUL_ID) != null) {
+        if (trace.trace_matmul_id) {
             std.debug.print(
                 "matvec-pipeline-create: base={s} shader={s} src0={s} src1={s} dst={s} cols={} m={} k={} wg={} rows={} subgroup_req={} full={} use_subgroup={} dev_subgroup={}\n",
                 .{
@@ -1947,7 +1949,7 @@ pub const PipelineRegistry = struct {
         defer spec.deinit();
         try spec.appendSlice(&[_]u32{ tuning.wg_size, tuning.rows_per_shader, 1 });
 
-        if (env.getString(env.Vars.TRACE_MATMUL_ID) != null) {
+        if (env.trace().trace_matmul_id) {
             std.debug.print(
                 "matvec_id-pipeline-create: base={s} shader={s} src0={s} src1={s} dst={s} m={} k={} wg={} rows={} subgroup_req={} full={} use_subgroup={} dev_subgroup={}\n",
                 .{
@@ -3319,8 +3321,9 @@ pub const PipelineRegistry = struct {
         // f16 mat-mat pipelines (matmul_f16)
         // Enable via explicit env or a lightweight self-test probe; allow opt-out via disable env.
         const enable_matmul_f16 = blk: {
-            if (env.getString("GGML_DISABLE_MATMUL_F16") != null) break :blk false;
-            if (env.getString("GGML_ENABLE_MATMUL_F16") != null) break :blk true;
+            const t_env = env.trace();
+            if (t_env.disable_matmul_f16) break :blk false;
+            if (t_env.enable_matmul_f16) break :blk true;
             break :blk self.matmulF16Probe(dev);
         };
 
@@ -3342,8 +3345,9 @@ pub const PipelineRegistry = struct {
         // Prefer the exact vendored family that matches the current device path:
         // coopmat1 -> scalar/fp16 -> scalar/fp32.
         const enable_matmul_f32 = blk: {
-            if (env.getString("GGML_DISABLE_MATMUL_F32") != null) break :blk false;
-            if (env.getString("GGML_ENABLE_MATMUL_F32") != null) break :blk true;
+            const t_env = env.trace();
+            if (t_env.disable_matmul_f32) break :blk false;
+            if (t_env.enable_matmul_f32) break :blk true;
             break :blk self.matmulF32Probe(dev);
         };
 

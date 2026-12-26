@@ -65,59 +65,26 @@ const ResolvedStagingConfig = struct {
 };
 
 fn resolveMemcpyStagingConfig(tune: ?StagingTune) ResolvedStagingConfig {
-    // Explicit env var always wins.
-    const enable_parallel: bool = blk: {
-        if (env.isSet(env.Vars.PARALLEL_STAGING_MEMCPY)) {
-            break :blk env.getBoolValue(env.Vars.PARALLEL_STAGING_MEMCPY, false);
-        }
-        break :blk (env.getBool(env.Vars.AUTOTUNE) and tune != null and tune.?.enable_memcpy_parallel);
-    };
-
-    const min_bytes: usize = blk: {
-        if (env.isSet(env.Vars.PARALLEL_STAGING_MIN_BYTES)) {
-            break :blk @intCast(env.getU64(env.Vars.PARALLEL_STAGING_MIN_BYTES, 8 * 1024 * 1024));
-        }
-        if (env.getBool(env.Vars.AUTOTUNE) and tune != null) break :blk tune.?.min_bytes;
-        break :blk 8 * 1024 * 1024;
-    };
-
-    const max_threads_cfg: usize = blk: {
-        if (env.isSet(env.Vars.PARALLEL_STAGING_MAX_THREADS)) {
-            break :blk @intCast(env.getU64(env.Vars.PARALLEL_STAGING_MAX_THREADS, 8));
-        }
-        if (env.getBool(env.Vars.AUTOTUNE) and tune != null) break :blk tune.?.max_threads;
-        break :blk 8;
-    };
-
+    const cfg = env.config();
+    const enable_parallel: bool = cfg.parallel_staging_memcpy orelse
+        (cfg.autotune and tune != null and tune.?.enable_memcpy_parallel);
+    const min_bytes: usize = @intCast(cfg.parallel_staging_min_bytes orelse
+        (if (cfg.autotune and tune != null) @as(u64, tune.?.min_bytes) else 8 * 1024 * 1024));
+    const max_threads_cfg: usize = @intCast(cfg.parallel_staging_max_threads orelse
+        (if (cfg.autotune and tune != null) @as(u64, tune.?.max_threads) else 8));
     const max_threads: usize = @min(@as(usize, 8), @max(@as(usize, 1), max_threads_cfg));
 
     return .{ .enable_parallel = enable_parallel, .min_bytes = min_bytes, .max_threads = max_threads };
 }
 
 fn resolveMemsetStagingConfig(tune: ?StagingTune) ResolvedStagingConfig {
-    const enable_parallel: bool = blk: {
-        if (env.isSet(env.Vars.PARALLEL_STAGING_MEMSET)) {
-            break :blk env.getBoolValue(env.Vars.PARALLEL_STAGING_MEMSET, false);
-        }
-        break :blk (env.getBool(env.Vars.AUTOTUNE) and tune != null and tune.?.enable_memset_parallel);
-    };
-
-    const min_bytes: usize = blk: {
-        if (env.isSet(env.Vars.PARALLEL_STAGING_MIN_BYTES)) {
-            break :blk @intCast(env.getU64(env.Vars.PARALLEL_STAGING_MIN_BYTES, 8 * 1024 * 1024));
-        }
-        if (env.getBool(env.Vars.AUTOTUNE) and tune != null) break :blk tune.?.min_bytes;
-        break :blk 8 * 1024 * 1024;
-    };
-
-    const max_threads_cfg: usize = blk: {
-        if (env.isSet(env.Vars.PARALLEL_STAGING_MAX_THREADS)) {
-            break :blk @intCast(env.getU64(env.Vars.PARALLEL_STAGING_MAX_THREADS, 8));
-        }
-        if (env.getBool(env.Vars.AUTOTUNE) and tune != null) break :blk tune.?.max_threads;
-        break :blk 8;
-    };
-
+    const cfg = env.config();
+    const enable_parallel: bool = cfg.parallel_staging_memset orelse
+        (cfg.autotune and tune != null and tune.?.enable_memset_parallel);
+    const min_bytes: usize = @intCast(cfg.parallel_staging_min_bytes orelse
+        (if (cfg.autotune and tune != null) @as(u64, tune.?.min_bytes) else 8 * 1024 * 1024));
+    const max_threads_cfg: usize = @intCast(cfg.parallel_staging_max_threads orelse
+        (if (cfg.autotune and tune != null) @as(u64, tune.?.max_threads) else 8));
     const max_threads: usize = @min(@as(usize, 8), @max(@as(usize, 1), max_threads_cfg));
     return .{ .enable_parallel = enable_parallel, .min_bytes = min_bytes, .max_threads = max_threads };
 }
@@ -959,9 +926,10 @@ pub fn ctx_begin(
     if (!ctx.staging_tune_attempted) {
         ctx.staging_tune_attempted = true;
 
-        const need_staging_tune = env.getBool(env.Vars.AUTOTUNE) and
-            !(env.getBool(env.Vars.PARALLEL_STAGING_MEMCPY) or env.getBool(env.Vars.PARALLEL_STAGING_MEMSET) or
-                env.isSet(env.Vars.PARALLEL_STAGING_MIN_BYTES) or env.isSet(env.Vars.PARALLEL_STAGING_MAX_THREADS));
+        const cfg = env.config();
+        const need_staging_tune = cfg.autotune and
+            !(cfg.parallel_staging_memcpy != null or cfg.parallel_staging_memset != null or
+                cfg.parallel_staging_min_bytes != null or cfg.parallel_staging_max_threads != null);
 
         if (need_staging_tune) {
             // CPU-side tune first.

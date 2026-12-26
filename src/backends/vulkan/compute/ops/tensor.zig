@@ -196,7 +196,7 @@ pub fn dispatchRepeat(
     const entry_trace = struct {
         var n: u32 = 0;
     };
-    if (ctx.hot_env.trace_order) {
+    if (ctx.trace.trace_order) {
         entry_trace.n += 1;
         if (entry_trace.n <= 4) {
             // Get command buffer handle to trace
@@ -239,7 +239,7 @@ pub fn dispatchRepeat(
         const trace_repeat_once = struct {
             var count: u32 = 0;
         };
-        if (ctx.hot_env.check_repeat and trace_repeat_once.count < 4) {
+        if (ctx.trace.check_repeat and trace_repeat_once.count < 4) {
             trace_repeat_once.count += 1;
 
             const dev = ctx.device orelse return;
@@ -345,7 +345,7 @@ pub fn dispatchRepeat(
     if (src_type != .f16) return OpError.NoPipeline;
 
     // Debug trace for F16 repeat
-    if (ctx.hot_env.trace_repeat_f16) {
+    if (ctx.trace.trace_repeat_f16) {
         const trace_count = struct {
             var n: u32 = 0;
         };
@@ -412,7 +412,7 @@ pub fn dispatchRepeat(
     }.call;
 
     // DEBUG: Verify source KV cache data BEFORE copying
-    if (ctx.hot_env.check_repeat_src) {
+    if (ctx.trace.check_repeat_src) {
         const check_count = struct {
             var n: u32 = 0;
         };
@@ -569,7 +569,7 @@ pub fn dispatchRepeat(
     recordRepeatScratchFallback(tmp_src_bytes, tmp_dst_bytes);
 
     // Debug trace the copy push constants
-    if (ctx.hot_env.trace_repeat_cpy) {
+    if (ctx.trace.trace_repeat_cpy) {
         const trace_cpy = struct {
             var n: u32 = 0;
         };
@@ -645,7 +645,7 @@ pub fn dispatchRepeat(
     ctx.prealloc_y_need_sync = true;
 
     // Check F16 REPEAT output
-    if (ctx.hot_env.check_repeat_f16_out) {
+    if (ctx.trace.check_repeat_f16_out) {
         // Debug-only: force completion so readbacks observe post-dispatch values.
         const trace_dev2 = ctx.device orelse return;
         const vkd2 = trace_dev2.vkd orelse return;

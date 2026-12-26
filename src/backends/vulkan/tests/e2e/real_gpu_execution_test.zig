@@ -11,7 +11,7 @@ const device_mod = ggml.backends.vulkan.device;
 const device_init = ggml.backends.vulkan.device_init;
 const dispatch = ggml.backends.vulkan.dispatch;
 const ops = ggml.backends.vulkan.ops;
-const env = ggml.backends.vulkan.env;
+const env = ggml.env;
 
 extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern fn unsetenv(name: [*:0]const u8) c_int;

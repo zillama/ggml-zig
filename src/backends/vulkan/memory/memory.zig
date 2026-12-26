@@ -300,18 +300,16 @@ pub fn canUseDirectHostRead(memory_flags: u32, caps: *const DeviceMemoryCapabili
 
 // Load memory configuration from environment variables
 pub fn loadMemoryConfigFromEnv(caps: *DeviceMemoryCapabilities) void {
-    // GGML_VK_PREFER_HOST_MEMORY - Force host memory allocation
-    if (env.getString("GGML_VK_PREFER_HOST_MEMORY")) |_| {
+    const cfg = env.config();
+    if (cfg.prefer_host_memory) {
         caps.prefer_host_memory = true;
     }
 
-    // GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM - Disable rebar
-    if (env.getString("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM")) |_| {
+    if (cfg.disable_host_visible_vidmem) {
         caps.disable_host_visible_vidmem = true;
     }
 
-    // GGML_VK_ALLOW_SYSMEM_FALLBACK - Allow system memory fallback
-    if (env.getString("GGML_VK_ALLOW_SYSMEM_FALLBACK")) |_| {
+    if (cfg.allow_sysmem_fallback) {
         caps.allow_sysmem_fallback = true;
     }
 }

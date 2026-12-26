@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const ggml = @import("ggml");
-const env = ggml.backends.vulkan.env;
+const env = ggml.env;
 const backend = ggml.backend;
 const vulkan_backend = ggml.backends.vulkan;
 

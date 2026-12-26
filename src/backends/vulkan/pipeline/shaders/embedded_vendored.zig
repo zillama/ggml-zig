@@ -133,10 +133,11 @@ pub fn getOrLoadGlobalVendoredShaders(
 
     if (global_registry_initialized) return &global_registry;
 
-    const log_times = env.getString("GGML_VK_LOG_LOAD_TIMES") != null;
+    const cfg = env.config();
+    const log_times = cfg.log_load_times;
     var timer = if (log_times) utils.Timer.start() else null;
 
-    if (env.getString("GGML_VK_VALIDATE_SHADERS") != null) {
+    if (cfg.validate_shaders) {
         const summary = global_registry.validateAll();
         if (summary.invalid != 0) {
             std.log.err(
@@ -269,7 +270,8 @@ test "vendored shader registry" {
 test "vendored shader directory validates (opt-in)" {
     // This can take a bit (scans all embedded vendored SPIR-V blobs), so keep it
     // opt-in for CI and normal `zig build test` runs.
-    if (env.getString("GGML_TEST_VALIDATE_ALL_SHADERS") == null) return error.SkipZigTest;
+    const root_env = @import("../../../../env.zig");
+    if (root_env.getString("GGML_TEST_VALIDATE_ALL_SHADERS") == null) return error.SkipZigTest;
 
     var registry = VendoredShaderRegistry.init(std.testing.allocator);
     defer registry.deinit();

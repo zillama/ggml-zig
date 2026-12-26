@@ -147,7 +147,7 @@ const LayerAutoOrder = enum { bench, visible, vram };
 
 fn autoLayerSplitEnabled() bool {
     // Default-on: match llama.cpp "auto tensor split" behavior when multiple devices are present.
-    return env.getBoolValue(env.Vars.LAYER_AUTO_SPLIT, true);
+    return env.config().layer_auto_split;
 }
 
 const AutoSplitPolicy = enum { fit, vram, bench };
@@ -155,7 +155,7 @@ const AutoSplitPolicy = enum { fit, vram, bench };
 fn parseAutoSplitPolicy() AutoSplitPolicy {
     // Default: budget-weighted fit policy; later allocation/headroom checks can move the tail
     // when real per-layer sizes differ from the initial free-memory estimate.
-    const raw = env.getString(env.Vars.LAYER_AUTO_SPLIT_POLICY) orelse return .fit;
+    const raw = env.config().layer_auto_split_policy orelse return .fit;
     if (std.ascii.eqlIgnoreCase(raw, "fit")) return .fit;
     if (std.ascii.eqlIgnoreCase(raw, "vram")) return .vram;
     if (std.ascii.eqlIgnoreCase(raw, "bench")) return .bench;
@@ -163,10 +163,11 @@ fn parseAutoSplitPolicy() AutoSplitPolicy {
 }
 
 fn parseLayerAutoOrder() LayerAutoOrder {
-    const raw = env.getString(env.Vars.LAYER_AUTO_ORDER) orelse {
+    const cfg = env.config();
+    const raw = cfg.layer_auto_order orelse {
         // If the user explicitly provided an ordered visible-device list, default
         // to respecting it for layer placement.
-        if (env.isSet(env.Vars.VISIBLE_DEVICES)) return .visible;
+        if (cfg.visible_devices != null) return .visible;
         return .bench;
     };
     if (std.ascii.eqlIgnoreCase(raw, "visible")) return .visible;
@@ -873,7 +874,7 @@ pub fn uploadHostTensorsBatch(
 
         // Model-load optimization: pipeline staging submits so we don't serialize every
         // batch on a single staging buffer + fence.
-        const log_times = env.getString("GGML_VK_LOG_LOAD_TIMES") != null;
+        const log_times = env.config().log_load_times;
         var timer = if (log_times) utils.Timer.start() else null;
         const res = try buffer.bufferWriteManySyncPipelined(scratch.write_regions.items);
         for (scratch.uploaded_params.items) |t| ctx.markParamUploaded(t);
@@ -1035,7 +1036,7 @@ pub fn ensureTensorsOnDeviceBatch(
 
     // Second pass: batch device-local -> device-local migrations by source device.
     const dst_dev = device_mod.getDevice(device_idx) orelse return MultiDeviceError.AllocationFailed;
-    const max_chunk_mib: u64 = @max(1, env.getU64("GGML_VK_MIGRATION_MAX_CHUNK_MIB", 64));
+    const max_chunk_mib: u64 = env.config().migration_max_chunk_mib;
     const max_batch_bytes: u64 = max_chunk_mib * 1024 * 1024;
 
     for (0..instance.GGML_VK_MAX_DEVICES) |src_idx| {
@@ -1325,7 +1326,7 @@ pub const BufferContext = struct {
         var bufs = try std.ArrayList(*buffer.VkBuffer).initCapacity(self.allocator, self.deferred_zero.items.len);
         defer bufs.deinit(self.allocator);
 
-        const log_times = env.getString("GGML_VK_LOG_LOAD_TIMES") != null;
+        const log_times = env.config().log_load_times;
         var timer = if (log_times) utils.Timer.start() else null;
         var total_bytes: u64 = 0;
 
@@ -1360,7 +1361,7 @@ pub const BufferContext = struct {
 
         // Only cache sufficiently large host uploads. This is targeted at model weights
         // to avoid re-uploading many GiB when building additional graphs (prefill variants).
-        const min_kib: u64 = env.getU64("GGML_VK_UPLOAD_CACHE_MIN_KIB", 256);
+        const min_kib: u64 = env.config().upload_cache_min_kib;
         const min_bytes: u64 = min_kib * 1024;
         const nbytes: u64 = @as(u64, @intCast(tensor.nbytes()));
         return nbytes >= min_bytes;
@@ -1459,7 +1460,7 @@ pub const BufferContext = struct {
         // Test hook: allow deterministic simulation of allocation failure on a specific
         // device index to exercise fallback paths without requiring actual VRAM pressure.
         if (builtin.is_test) {
-            if (env.getString("GGML_VK_TEST_FORCE_ALLOC_FAIL_DEVICE_IDX")) |raw| {
+            if (ggml.env.getString("GGML_VK_TEST_FORCE_ALLOC_FAIL_DEVICE_IDX")) |raw| {
                 const forced_idx = std.fmt.parseInt(usize, raw[0..raw.len], 10) catch null;
                 if (forced_idx != null and forced_idx.? == self.device.idx) {
                     return BufferContextError.AllocationFailed;
@@ -1507,8 +1508,9 @@ pub const BufferContext = struct {
         //
         // Opt-out: set `GGML_VK_DISABLE_ALLOC_ZERO=1`.
         // Force: `GGML_ZERO_NEW_BUFFERS=1` clears everything (including weights).
-        const force_zero = env.getString("GGML_ZERO_NEW_BUFFERS") != null;
-        const zero_enabled = (env.getString("GGML_VK_DISABLE_ALLOC_ZERO") == null) or force_zero;
+        const snap_zero = env.load();
+        const force_zero = snap_zero.trace.zero_new_buffers;
+        const zero_enabled = !snap_zero.config.disable_alloc_zero or force_zero;
         const should_zero = zero_enabled and (force_zero or (tensor.data == null));
 
         // Register buffer
@@ -1554,7 +1556,7 @@ pub const BufferContext = struct {
     }
 
     fn explicitSplitDeviceIdx(self: *BufferContext, tensor: *const ggml.ggml_tensor_struct) ?usize {
-        const spec = env.getString(env.LAYER_SPLIT) orelse return null;
+        const spec = env.config().layer_split orelse return null;
 
         if (!instance.isInitialized()) return null;
         const n_devices = instance.getDeviceCount();
@@ -1611,7 +1613,7 @@ pub const BufferContext = struct {
         var total: u64 = 0;
         getDeviceMemory(device_idx, &free, &total);
 
-        const reserve_mib: u64 = env.getU64(env.Vars.LAYER_AUTO_SPLIT_RESERVE_MIB, 1024);
+        const reserve_mib: u64 = env.config().layer_auto_split_reserve_mib;
         const reserve_bytes: u64 = reserve_mib * 1024 * 1024;
 
         var kv_future: u64 = 0;
@@ -1652,7 +1654,7 @@ pub const BufferContext = struct {
 
         if (!instance.isInitialized()) return null;
         const n_devices = instance.getDeviceCount();
-        if (n_devices > 1 and env.getString(env.LAYER_SPLIT) == null) {
+        if (n_devices > 1 and env.config().layer_split == null) {
             if (getOrComputeAutoSplitPlan(allocator, n_devices)) |ranges| {
                 if (deviceForLayerFromRanges(ranges, layer_idx)) |auto_idx| {
                     std.Io.Threaded.mutexLockUncancelable(&global_mutex);
@@ -1706,7 +1708,7 @@ pub const BufferContext = struct {
             setAutoLayerDevice(layer_idx, device_idx);
             return;
         }
-        if (env.getString(env.LAYER_SPLIT) != null) {
+        if (env.config().layer_split != null) {
             // Explicit split spec present: do not override ranges.
             setAutoLayerDevice(layer_idx, device_idx);
             return;
@@ -1939,7 +1941,7 @@ pub const BufferContext = struct {
                         // This allocation likely landed in system memory. That's usually an
                         // extremely slow path on discrete GPUs, so treat it as a signal that
                         // this device is "effectively out of VRAM" for new layer weights.
-                        if (env.getString("GGML_VK_TRACE_LAYER_PLACEMENT") != null) {
+                        if (env.config().trace_layer_placement) {
                             std.log.info(
                                 "vk layer placement: moving repeating layer {} tensor '{s}' from device {} -> device {} due to non-device-local allocation",
                                 .{ li, name, cur_idx, next_idx },
@@ -1967,7 +1969,7 @@ pub const BufferContext = struct {
         // when automatic multi-device placement is enabled. This includes graph
         // intermediates, whose names do not carry a repeating layer index.
         if (autoLayerSplitEnabled() and instance.isInitialized() and
-            instance.getDeviceCount() > 1 and env.getString(env.LAYER_SPLIT) == null)
+            instance.getDeviceCount() > 1 and env.config().layer_split == null)
         {
             const order = pickDeviceOrderByAvailableMemory(self.allocator, tensor) orelse
                 return BufferContextError.AllocationFailed;
@@ -2021,7 +2023,7 @@ pub const BufferContext = struct {
                 const src_ptr: [*]const u8 = @ptrCast(tensor.data.?);
 
                 // Debug trace for token upload
-                if (tensor.type_ == .I32 and size == 4 and env.getString("GGML_TRACE_UPLOAD") != null) {
+                if (tensor.type_ == .I32 and size == 4 and env.trace().trace_upload) {
                     const val: *const i32 = @ptrCast(@alignCast(src_ptr));
                     std.debug.print("[UPLOAD] I32 tensor: buf={x} base={} size={} value={} host_visible={} tensor_ptr={x}\n", .{
                         @backingInt(buf.buffer), base, size, val.*, buf.isHostVisible(), @intFromPtr(tensor),
@@ -2522,8 +2524,7 @@ pub fn recordTransferSubmitOnly(device_idx: usize) void {
 pub fn logMultiDeviceStatsIfEnabled() void {
     // Default-on for tests (so `zig build test-e2e` shows this), opt-in for normal runs.
     // Opt-out supported via `GGML_VK_MULTI_DEVICE_STATS=0`.
-    const default_enabled = builtin.is_test;
-    if (!env.getBoolValue("GGML_VK_MULTI_DEVICE_STATS", default_enabled)) return;
+    if (!env.config().multi_device_stats) return;
 
     std.Io.Threaded.mutexLockUncancelable(&global_mutex);
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
@@ -2851,7 +2852,7 @@ fn getOrComputeAutoSplitPlan(
 ) ?[]const layer_split.LayerSplitRange {
     if (!autoLayerSplitEnabled()) return null;
     if (n_devices < 2) return null;
-    if (env.getString(env.LAYER_SPLIT) != null) return null;
+    if (env.config().layer_split != null) return null;
 
     const policy = parseAutoSplitPolicy();
     // Seed fit placement from each device's available budget instead of assigning the
@@ -2898,7 +2899,7 @@ fn getOrComputeAutoSplitPlan(
 
     const avoid_mask = snapshotDeviceSkipMask();
 
-    const reserve_mib: u64 = env.getU64(env.Vars.LAYER_AUTO_SPLIT_RESERVE_MIB, 1024);
+    const reserve_mib: u64 = env.config().layer_auto_split_reserve_mib;
     const reserve_bytes: u64 = reserve_mib * 1024 * 1024;
     var max_score: u64 = 0;
     if (policy == .bench) {
@@ -2960,7 +2961,7 @@ fn getOrComputeAutoSplitPlan(
         if (!contexts.auto_split_logged) {
             contexts.auto_split_logged = true;
             logAutoSplitPlanLocked(contexts, n_layers, n_devices, policy);
-        } else if (env.getBoolValue("GGML_VK_TRACE_LAYER_PLACEMENT", false)) {
+        } else if (env.config().trace_layer_placement) {
             logAutoSplitPlanLocked(contexts, n_layers, n_devices, policy);
         }
 
@@ -3349,7 +3350,7 @@ pub fn getTensorDeviceIdx(tensor: *ggml.ggml_tensor_struct) ?usize {
 /// Refactor: helper for ggml multi-device scheduling (no vendor equivalent).
 pub fn ensureTensorOnDevice(allocator: std.mem.Allocator, tensor: *ggml.ggml_tensor_struct, device_idx: usize) MultiDeviceError!void {
     // DEBUG: Trace tensor uploads
-    if (env.getString("GGML_TRACE_ENSURE") != null) {
+    if (env.trace().trace_ensure) {
         const name_slice = std.mem.sliceTo(&tensor.name, 0);
         std.debug.print("[ENSURE] name={s} size={d} device={d}\n", .{
             name_slice, tensor.nbytes(), device_idx,
@@ -3418,7 +3419,7 @@ pub fn ensureTensorOnDevice(allocator: std.mem.Allocator, tensor: *ggml.ggml_ten
             // Tuning:
             // - `GGML_VK_MIGRATION_MAX_CHUNK_MIB` controls the preferred max chunk size.
             // - If allocation fails at that size, we fall back by halving down to 1 MiB.
-            const max_chunk_mib: u64 = @max(1, env.getU64("GGML_VK_MIGRATION_MAX_CHUNK_MIB", 64));
+            const max_chunk_mib: u64 = env.config().migration_max_chunk_mib;
             const preferred_max_chunk: u64 = max_chunk_mib * 1024 * 1024;
 
             var transferred: u64 = 0;
@@ -3592,7 +3593,7 @@ fn getOrAssignAutoLayerDeviceGlobal(allocator: std.mem.Allocator, layer_idx: u32
 
     if (!instance.isInitialized()) return null;
     const n_devices = instance.getDeviceCount();
-    if (n_devices > 1 and env.getString(env.LAYER_SPLIT) == null) {
+    if (n_devices > 1 and env.config().layer_split == null) {
         if (getOrComputeAutoSplitPlan(allocator, n_devices)) |ranges| {
             if (deviceForLayerFromRanges(ranges, layer_idx)) |auto_idx| {
                 std.Io.Threaded.mutexLockUncancelable(&global_mutex);
@@ -3652,7 +3653,7 @@ pub fn predictDeviceForTensor(allocator: std.mem.Allocator, tensor: *const ggml.
     // honor it for scheduling even when an explicit split spec is present.
     if (getAssignedLayerDevice(layer_idx)) |idx| return idx;
 
-    if (env.getString(env.LAYER_SPLIT)) |spec| {
+    if (env.config().layer_split) |spec| {
         // Weights split (requires model layer count).
         if (getOrComputeWeightsSplitPlan(allocator, spec, n_devices)) |ranges| {
             if (deviceForLayerFromRanges(ranges, layer_idx)) |idx| return idx;
@@ -3690,7 +3691,7 @@ pub fn predictDeviceForLayer(allocator: std.mem.Allocator, layer_idx: u32) ?usiz
     const n_devices = instance.getDeviceCount();
     if (n_devices == 0) return null;
 
-    if (env.getString(env.LAYER_SPLIT)) |spec| {
+    if (env.config().layer_split) |spec| {
         // Weights split (requires model layer count).
         if (getOrComputeWeightsSplitPlan(allocator, spec, n_devices)) |ranges| {
             if (deviceForLayerFromRanges(ranges, layer_idx)) |idx| return idx;
@@ -3776,7 +3777,7 @@ pub fn deinitGlobalContext(allocator: std.mem.Allocator) void {
     defer std.Io.Threaded.mutexUnlock(&global_mutex);
 
     if (global_contexts) |*contexts| {
-        if (env.getBoolValue("GGML_VK_TRACE_OPS", false)) {
+        if (env.config().trace_ops) {
             var total_buffers: usize = 0;
             var total_bytes: u64 = 0;
             var it = contexts.contexts.iterator();

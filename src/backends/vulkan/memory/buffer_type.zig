@@ -66,7 +66,7 @@ pub fn ggml_backend_vk_buffer_type_alloc_buffer(buft: bt.ggml_backend_buffer_typ
     // as zero; ensure deterministic behavior by clearing buffers on allocation.
     //
     // Opt-out: set `GGML_VK_DISABLE_ALLOC_ZERO=1` for performance experiments.
-    if (env.getString("GGML_VK_DISABLE_ALLOC_ZERO") == null) {
+    if (!env.config().disable_alloc_zero) {
         buffer.bufferMemset(dev_buffer, 0, 0, @intCast(size)) catch |err| {
             std.log.err("ggml_backend_vk_buffer_type_alloc_buffer: Failed to clear new buffer: {}", .{err});
             buffer.destroyBuffer(dev.allocator, dev_buffer);

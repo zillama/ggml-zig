@@ -1152,7 +1152,7 @@ pub fn backendVkInit(allocator: std.mem.Allocator, dev_num: usize) BackendError!
             ctx.fence = vkd.createFence(d.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch |err| return logAndMapVulkanError("init.createFence", dev_num, err);
             ctx.almost_ready_fence = vkd.createFence(d.device, &vk.FenceCreateInfo{ .flags = .{} }, null) catch |err| return logAndMapVulkanError("init.createAlmostReadyFence", dev_num, err);
             ctx.fence_pending = false;
-            if (env.getBoolValue("GGML_VK_SYNC_LOG", false)) {
+            if (env.config().sync_log) {
                 std.debug.print("vk fences created: ctx=0x{x} almost_ready=0x{x}\n", .{ @backingInt(ctx.fence), @backingInt(ctx.almost_ready_fence) });
             }
         }
@@ -1169,8 +1169,9 @@ pub fn backendVkInit(allocator: std.mem.Allocator, dev_num: usize) BackendError!
     // Optional correctness probes (self-tests).
     // These run a tiny GPU computation and compare against a CPU reference.
     // If the result is wrong, we warn and (best-effort) disable the feature for this run.
-    if (env.getBool(env.Vars.FEATURE_SELF_TEST)) {
-        const strict = env.getBool(env.Vars.FEATURE_SELF_TEST_STRICT);
+    const init_cfg = env.config();
+    if (init_cfg.feature_self_test) {
+        const strict = init_cfg.feature_self_test_strict;
         const self_tests_ok = runFeatureSelfTests(ctx, allocator) catch |err| return logAndMapVulkanError("init.runFeatureSelfTests", dev_num, err);
         if (!self_tests_ok) {
             if (strict) {
@@ -1194,7 +1195,7 @@ pub fn backendVkInit(allocator: std.mem.Allocator, dev_num: usize) BackendError!
 fn applyMatVecQ6KGuard(ctx: *VkBackendContext, allocator: std.mem.Allocator) error{FatalBackend}!void {
     const dev = ctx.device orelse return;
     if (dev.matvec_q6k_self_tested) return;
-    if (env.getString("GGML_DISABLE_Q6K_MATVEC_GUARD") != null) return;
+    if (env.trace().disable_q6k_matvec_guard) return;
 
     dev.matvec_q6k_self_tested = true;
 
@@ -1448,7 +1449,7 @@ fn selfTestMulMatVecQ4_0(ctx: *VkBackendContext, allocator: std.mem.Allocator) e
         if (dev.integer_dot_product) {
             std.log.warn(
                 "vk feature self-test: q4_0 quant matvec mismatch (max_abs_q={d}, dequant path OK); disabling integer dot product for this run (set {s}=1 to override or {s}=1 to disable explicitly)",
-                .{ max_abs_q, env.Vars.FORCE_INTEGER_DOT_PRODUCT, env.Vars.DISABLE_INTEGER_DOT_PRODUCT },
+                .{ max_abs_q, "GGML_VK_FORCE_INTEGER_DOT_PRODUCT", "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT" },
             );
             dev.integer_dot_product = false;
         } else {
@@ -3122,37 +3123,40 @@ fn debugCheckNodeNan(t: *ggml_root.ggml_tensor_struct, node_idx: usize, n_nodes:
 pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) BackendError!void {
     const ggml_mod = @import("../../ggml.zig");
 
-    const hot_env = env.HotEnvFlags.load();
-    const trace_ops = hot_env.trace_ops;
-    const trace_every: usize = hot_env.trace_every;
+    const vk_env = env.load();
+    const cfg = vk_env.config;
+    const tr = vk_env.trace;
+    const trace_ops = cfg.trace_ops;
+    const trace_every: usize = cfg.trace_every;
     // Debugging aid: force submit + queueWaitIdle frequently to pinpoint which node triggers DeviceLost.
-    const trace_nan = hot_env.trace_nan;
-    const trace_nan_max_node: usize = hot_env.trace_nan_max_node;
+    const trace_nan = cfg.trace_nan;
+    const trace_nan_max_node: usize = cfg.trace_nan_max_node;
     var nan_trace_done = false;
-    const sync_per_submit = hot_env.sync_per_submit or trace_nan;
-    const sync_log = hot_env.sync_log;
-    const fence_wait_timeout_ns: u64 = hot_env.fence_wait_timeout_ms * 1_000_000;
+    const sync_per_submit = cfg.sync_per_submit or trace_nan;
+    const sync_log = cfg.sync_log;
+    const fence_wait_timeout_ns: u64 = (cfg.fence_wait_timeout_ms orelse 10_000) * 1_000_000;
     // This backend synchronizes before returning, so the old almost-ready split
     // adds another submit/fence without overlapping caller work. Keep it opt-in
     // for experiments, but disable it by default on the synchronous path.
-    const enable_almost_ready_split = hot_env.enable_almost_ready_split;
+    const enable_almost_ready_split = cfg.enable_almost_ready_split;
     // Vendor uses fence-backed submits only for debug/per-submit sync or the special
     // almost-ready overlap point. Normal mid-graph submits stay unfenced to avoid
     // stalling CPU command generation on fence reuse.
-    const submit_with_fence = sync_per_submit or hot_env.submit_with_fence;
+    const submit_with_fence = sync_per_submit or cfg.submit_with_fence;
 
-    ctx.trace_graph_perf = hot_env.trace_graph_perf;
-    ctx.trace_matmul_id_stats = hot_env.trace_matmul_id_stats;
-    ctx.trace_matvec_scratch_stats = hot_env.trace_matvec_scratch_stats;
-    ctx.trace_get_rows_scratch_stats = hot_env.trace_get_rows_scratch_stats;
-    ctx.trace_repeat_scratch_stats = hot_env.trace_repeat_scratch_stats;
+    ctx.trace_graph_perf = cfg.trace_graph_perf;
+    ctx.trace_matmul_id_stats = tr.trace_matmul_id_stats;
+    ctx.trace_matvec_scratch_stats = tr.trace_matvec_scratch_stats;
+    ctx.trace_get_rows_scratch_stats = tr.trace_get_rows_scratch_stats;
+    ctx.trace_repeat_scratch_stats = tr.trace_repeat_scratch_stats;
     if (ctx.compute_ctx) |compute_ctx| {
-        compute_ctx.hot_env = hot_env;
+        compute_ctx.vk_config = cfg;
+        compute_ctx.trace = tr;
         compute_ctx.trace_ops = trace_ops;
         compute_ctx.trace_perf = ctx.trace_graph_perf;
         if (compute_ctx.compute_ctx) |vkctx| {
-            vkctx.trace_descriptor_updates = hot_env.trace_descriptor_updates;
-            vkctx.trace_dispatch = hot_env.trace_dispatch;
+            vkctx.trace_descriptor_updates = cfg.trace_descriptor_updates;
+            vkctx.trace_dispatch = cfg.trace_dispatch;
         }
     }
     ctx.graph_perf_stats = .{};
@@ -3176,8 +3180,8 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
     }
     const dev = ctx.device orelse return BackendError.NotInitialized;
     const graph_scratch = ctx.graph_scratch orelse return BackendError.NotInitialized;
-    const enable_graph_optimize = hot_env.enable_graph_optimize and !dev.disable_graph_optimize;
-    const enable_additional_fusion = hot_env.enable_fusion and !dev.disable_fusion;
+    const enable_graph_optimize = cfg.enable_graph_optimize and !dev.disable_graph_optimize;
+    const enable_additional_fusion = cfg.enable_fusion and !dev.disable_fusion;
 
     if (enable_graph_optimize) {
         const optimize_timer = startPerfTimer(ctx.trace_graph_perf);
@@ -3296,7 +3300,7 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
         };
 
         // DEBUG: Trace barrier insertion
-        if (hot_env.trace_barrier) {
+        if (tr.trace_barrier) {
             std.debug.print("[BARRIER] Inserting transfer->compute barrier at start of graph\n", .{});
         }
 
@@ -3320,7 +3324,7 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
     const nodes_per_submit: usize = if (sync_per_submit)
         1
     else
-        @max(@as(usize, 1), hot_env.nodes_per_submit);
+        @max(@as(usize, 1), cfg.nodes_per_submit orelse 100);
     var submitted_nodes: usize = 0;
     var submit_count: u32 = 0;
     var mul_mat_bytes: u64 = 0;
@@ -3735,7 +3739,7 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
     const trace_graph_state = struct {
         var iter_count: u32 = 0;
     };
-    if (hot_env.trace_graph_output) {
+    if (tr.trace_graph_output) {
         trace_graph_state.iter_count += 1;
 
         // Only trace first few iterations
@@ -3795,9 +3799,10 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
     // Multi-device scheduler can block forever if a GPU submission never completes.
     // Allow opting into a finite fence wait timeout via `GGML_VK_FENCE_WAIT_TIMEOUT_MS`.
-    const hot_env = env.HotEnvFlags.load();
-    const fence_wait_timeout_ns: u64 = if (hot_env.has_fence_wait_timeout_ms)
-        hot_env.fence_wait_timeout_ms * 1_000_000
+    const vk_env = env.load();
+    const cfg = vk_env.config;
+    const fence_wait_timeout_ns: u64 = if (cfg.fence_wait_timeout_ms) |ms|
+        ms * 1_000_000
     else
         std.math.maxInt(u64);
 
@@ -4174,12 +4179,9 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
     // Default behavior:
     // - If `GGML_VK_NODES_PER_SUBMIT` is set: honor it.
     // - Otherwise: use 1024 for very large graphs, 4096 for smaller graphs.
-    const configured_nodes_per_submit: ?usize = if (hot_env.has_nodes_per_submit)
-        hot_env.nodes_per_submit
-    else
-        null;
+    const configured_nodes_per_submit: ?usize = cfg.nodes_per_submit;
     const nodes_per_submit = multiDeviceNodesPerSubmit(n_nodes, configured_nodes_per_submit);
-    const log_device_switch = hot_env.log_device_switch;
+    const log_device_switch = cfg.log_device_switch;
     var segment_count: u64 = 0;
     var switch_count: u64 = 0;
 
@@ -4194,7 +4196,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
     const src_use_count = graph_scratch.prepareUseCounts();
     buildTensorUseCountMap(src_use_count, cgraph, n_nodes) catch return BackendError.OutOfMemory;
     const root_device = root_ctx.device orelse return BackendError.NotInitialized;
-    const enable_additional_fusion = hot_env.enable_fusion and !root_device.disable_fusion;
+    const enable_additional_fusion = cfg.enable_fusion and !root_device.disable_fusion;
 
     const sameTensorLayout = struct {
         fn call(a: *const Tensor, b: *const Tensor) bool {
@@ -4537,9 +4539,10 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
             context_mod.ctx_begin(vkctx, dev.device, vkd) catch |err| return logAndMapVulkanError("multi_device.switch.ctx_begin", node_device_idx, err);
             compute_ctx.reset(n_nodes) catch return BackendError.OutOfMemory;
-            compute_ctx.hot_env = hot_env;
-            vkctx.trace_descriptor_updates = hot_env.trace_descriptor_updates;
-            vkctx.trace_dispatch = hot_env.trace_dispatch;
+            compute_ctx.vk_config = cfg;
+            compute_ctx.trace = vk_env.trace;
+            vkctx.trace_descriptor_updates = cfg.trace_descriptor_updates;
+            vkctx.trace_dispatch = cfg.trace_dispatch;
         }
 
         const active_backend = current_backend orelse return BackendError.NotInitialized;
@@ -4791,7 +4794,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
     // Emit summary stats if enabled.
     // Default-on in tests; opt-in for normal runs to avoid spamming benchmarks.
-    if (hot_env.multi_device_stats_every_graph) {
+    if (cfg.multi_device_stats_every_graph) {
         buffer_context.logMultiDeviceStatsIfEnabled();
     }
 
@@ -4816,7 +4819,8 @@ pub fn backendSynchronize(ctx: *VkBackendContext) BackendError!void {
         }
     };
 
-    const sync_log = env.getBoolValue("GGML_VK_SYNC_LOG", false);
+    const cfg_sync = env.config();
+    const sync_log = cfg_sync.sync_log;
     const maybe_vkctx: ?*context_mod.VkContext = blk: {
         if (ctx.compute_ctx) |compute_ctx| break :blk compute_ctx.compute_ctx;
         break :blk null;
@@ -4860,7 +4864,7 @@ pub fn backendSynchronize(ctx: *VkBackendContext) BackendError!void {
     // Prefer fence waits when we have an in-flight submission tracked by `ctx.fence`.
     // This avoids vkQueueWaitIdle, which can hang indefinitely when a dispatch wedges.
     if (ctx.fence != .null_handle and ctx.fence_pending) {
-        const fence_wait_timeout_ns: u64 = env.getU64("GGML_VK_FENCE_WAIT_TIMEOUT_MS", 10_000) * 1_000_000;
+        const fence_wait_timeout_ns: u64 = (cfg_sync.fence_wait_timeout_ms orelse 10_000) * 1_000_000;
         const wait_timer = startPerfTimer(ctx.trace_graph_perf);
         if (sync_log) {
             std.debug.print("vk waitForFences: begin timeout_ms={d}\n", .{fence_wait_timeout_ns / 1_000_000});

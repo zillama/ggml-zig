@@ -18,10 +18,6 @@ fn currentPosixEntries() []const ?[*:0]const u8 {
     return posix_libc.environ[0..len];
 }
 
-pub inline fn getBool(name: []const u8) bool {
-    return getString(name) != null;
-}
-
 pub fn parseBoolValue(val: []const u8, default: bool) bool {
     const trimmed = std.mem.trim(u8, val, " \t\n\r");
     if (trimmed.len == 0) return default;
@@ -60,25 +56,6 @@ pub fn scan(ctx: anytype, comptime cb: fn (@TypeOf(ctx), []const u8, []const u8)
     }
 }
 
-pub inline fn isSet(name: []const u8) bool {
-    return getString(name) != null;
-}
-
-pub fn getU64(name: []const u8, default: u64) u64 {
-    const val = getString(name) orelse return default;
-    return std.fmt.parseInt(u64, val, 10) catch default;
-}
-
-pub fn getI64(name: []const u8, default: i64) i64 {
-    const val = getString(name) orelse return default;
-    return std.fmt.parseInt(i64, val, 10) catch default;
-}
-
-pub fn getUsizeValue(name: []const u8, default: usize) usize {
-    const val = getString(name) orelse return default;
-    return std.fmt.parseInt(usize, val, 10) catch default;
-}
-
 pub fn getString(name: []const u8) ?[]const u8 {
     if (name.len == 0 or std.mem.indexOfScalar(u8, name, '=') != null) return null;
 
@@ -99,22 +76,134 @@ pub fn getStringAlloc(allocator: std.mem.Allocator, name: []const u8) ?[]u8 {
     return allocator.dupe(u8, val) catch null;
 }
 
-pub fn getIndices(allocator: std.mem.Allocator, name: []const u8) !std.ArrayList(usize) {
-    var result: std.ArrayList(usize) = .empty;
-    errdefer result.deinit(allocator);
+// Generic POSIX environ helpers, comptime `Schema` parser, and `Cached` loader.
+// Backend-specific env definitions (e.g. Vulkan `VkConfig` and legacy `TraceFlags`)
+// live with their respective backends.
 
-    const val = getString(name) orelse return result;
+pub const ParseRule = union(enum) {
+    presence,
+    bool_val: bool,
+    u64_val: u64,
+    min1_u64_val: u64,
+    usize_val: usize,
+    str_val,
+};
 
-    var it = std.mem.splitScalar(u8, val, ',');
-    while (it.next()) |part| {
-        const trimmed = std.mem.trim(u8, part, " \t");
-        if (trimmed.len == 0) continue;
+pub const Override = struct { []const u8, ParseRule };
 
-        const idx = std.fmt.parseInt(usize, trimmed, 10) catch continue;
-        try result.append(allocator, idx);
-    }
+/// Builds a comptime env-variable schema mapping `"PREFIX" ++ UPPER(field)` to struct fields.
+/// Unlisted fields default to presence-based booleans (`ParseRule.presence`).
+/// Note: `.str_val` slices borrow directly from POSIX `environ` memory and remain valid
+/// for the process lifetime unless the variable is concurrently mutated via `setenv`/`unsetenv`.
+pub fn Schema(
+    comptime StructType: type,
+    comptime prefix: []const u8,
+    comptime overrides: []const Override,
+) type {
+    return struct {
+        const Spec = struct {
+            name: []const u8,
+            field: []const u8,
+            parse: ParseRule,
+        };
 
-    return result;
+        const override_map = std.StaticStringMap(ParseRule).initComptime(overrides);
+
+        fn makeName(comptime field_name: []const u8) []const u8 {
+            comptime var buf: [prefix.len + field_name.len]u8 = undefined;
+            inline for (prefix, 0..) |c, i| buf[i] = c;
+            inline for (field_name, 0..) |c, i| buf[prefix.len + i] = std.ascii.toUpper(c);
+            const final = buf;
+            return final[0..];
+        }
+
+        const specs = blk: {
+            @setEvalBranchQuota(50_000);
+            const field_names = @typeInfo(StructType).@"struct".field_names;
+            var out: [field_names.len]Spec = undefined;
+            for (field_names, 0..) |field_name, i| {
+                const parse: ParseRule = override_map.get(field_name) orelse .presence;
+                out[i] = .{
+                    .name = makeName(field_name),
+                    .field = field_name,
+                    .parse = parse,
+                };
+            }
+            break :blk out;
+        };
+
+        const map = blk: {
+            @setEvalBranchQuota(20_000);
+            const KV = struct { []const u8, usize };
+            var entries: [specs.len]KV = undefined;
+            for (specs, 0..) |spec, idx| {
+                entries[idx] = .{ spec.name, idx };
+            }
+            break :blk std.StaticStringMap(usize).initComptime(entries);
+        };
+
+        fn apply(self: *StructType, comptime spec: Spec, val: []const u8) void {
+            @field(self, spec.field) = switch (spec.parse) {
+                .presence => true,
+                .bool_val => |default| parseBoolValue(val, default),
+                .u64_val => |default| std.fmt.parseInt(u64, val, 10) catch default,
+                .min1_u64_val => |default| @max(1, std.fmt.parseInt(u64, val, 10) catch default),
+                .usize_val => |default| std.fmt.parseInt(usize, val, 10) catch default,
+                .str_val => val,
+            };
+        }
+
+        pub fn record(self: *StructType, key: []const u8, val: []const u8) void {
+            const idx = map.get(key) orelse return;
+            switch (idx) {
+                inline 0...specs.len - 1 => |i| apply(self, specs[i], val),
+                else => {},
+            }
+        }
+    };
+}
+
+/// Atomic once-cached env snapshot loader for any struct exposing `pub fn record(*T, []const u8, []const u8) void`.
+/// Scans live under `builtin.is_test` so tests mutating env vars observe updates immediately.
+pub fn Cached(comptime SnapshotType: type) type {
+    return struct {
+        var initialized: std.atomic.Value(bool) = .init(false);
+        var mutex: std.Io.Mutex = .init;
+        var snapshot: SnapshotType = .{};
+
+        pub fn loadFresh() SnapshotType {
+            var snap: SnapshotType = .{};
+            scan(&snap, SnapshotType.record);
+            return snap;
+        }
+
+        pub fn loadCached() SnapshotType {
+            if (initialized.load(.acquire)) return snapshot;
+            std.Io.Threaded.mutexLockUncancelable(&mutex);
+            defer std.Io.Threaded.mutexUnlock(&mutex);
+            if (initialized.load(.monotonic)) return snapshot;
+            const fresh = loadFresh();
+            snapshot = fresh;
+            initialized.store(true, .release);
+            return fresh;
+        }
+
+        pub fn load() SnapshotType {
+            if (builtin.is_test) return loadFresh();
+            return loadCached();
+        }
+
+        pub fn isInitialized() bool {
+            return initialized.load(.acquire);
+        }
+
+        pub fn reset() void {
+            std.Io.Threaded.mutexLockUncancelable(&mutex);
+            defer std.Io.Threaded.mutexUnlock(&mutex);
+            initialized.store(false, .release);
+            snapshot = .{};
+        }
+    };
 }
 
 extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -124,27 +213,7 @@ fn requireLibcEnv() !void {
     if (!has_posix_environ) return error.SkipZigTest;
 }
 
-test "getBool returns false for unset var" {
-    try std.testing.expect(!getBool("GGML_TEST_UNSET_VAR_12345"));
-}
-
-test "isSet returns false for unset var" {
-    try std.testing.expect(!isSet("GGML_TEST_UNSET_VAR_12345"));
-}
-
-test "getU64 returns default for unset var" {
-    const result = getU64("GGML_TEST_UNSET_VAR_12345", 42);
-    try std.testing.expectEqual(@as(u64, 42), result);
-}
-
-test "getIndices returns empty for unset var" {
-    const allocator = std.testing.allocator;
-    var indices = try getIndices(allocator, "GGML_TEST_UNSET_VAR_12345");
-    defer indices.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 0), indices.items.len);
-}
-
-test "env: getBoolValue parses explicit values while getBool is presence-based" {
+test "env: getBoolValue parses explicit values" {
     try requireLibcEnv();
 
     const name = "GGML_TEST_BOOL_VALUE_PARSE";
@@ -153,8 +222,6 @@ test "env: getBoolValue parses explicit values while getBool is presence-based" 
     try std.testing.expectEqual(false, getBoolValue(name, false));
 
     _ = setenv(name, "0", 1);
-    try std.testing.expect(getBool(name));
-    try std.testing.expect(isSet(name));
     try std.testing.expectEqual(false, getBoolValue(name, true));
 
     _ = setenv(name, "true", 1);
@@ -171,51 +238,20 @@ test "env: getBoolValue parses explicit values while getBool is presence-based" 
     try std.testing.expectEqual(false, getBoolValue(name, false));
 }
 
-test "env: numeric and string helpers parse and fall back" {
+test "env: string helpers read and duplicate values" {
     try requireLibcEnv();
 
     const allocator = std.testing.allocator;
-
-    defer _ = unsetenv("GGML_TEST_U64_PARSE");
-    defer _ = unsetenv("GGML_TEST_I64_PARSE");
-    defer _ = unsetenv("GGML_TEST_USIZE_PARSE");
     defer _ = unsetenv("GGML_TEST_STRING_PARSE");
 
-    _ = setenv("GGML_TEST_U64_PARSE", "1234", 1);
-    _ = setenv("GGML_TEST_I64_PARSE", "-88", 1);
-    _ = setenv("GGML_TEST_USIZE_PARSE", "55", 1);
-    _ = setenv("GGML_TEST_STRING_PARSE", "hello", 1);
+    try std.testing.expectEqual(@as(?[]const u8, null), getString("GGML_TEST_UNSET_VAR_12345"));
 
-    try std.testing.expectEqual(@as(u64, 1234), getU64("GGML_TEST_U64_PARSE", 0));
-    try std.testing.expectEqual(@as(i64, -88), getI64("GGML_TEST_I64_PARSE", 0));
-    try std.testing.expectEqual(@as(usize, 55), getUsizeValue("GGML_TEST_USIZE_PARSE", 0));
+    _ = setenv("GGML_TEST_STRING_PARSE", "hello", 1);
     try std.testing.expectEqualStrings("hello", getString("GGML_TEST_STRING_PARSE").?);
 
     const copied = getStringAlloc(allocator, "GGML_TEST_STRING_PARSE").?;
     defer allocator.free(copied);
     try std.testing.expectEqualStrings("hello", copied);
-
-    _ = setenv("GGML_TEST_U64_PARSE", "bogus", 1);
-    try std.testing.expectEqual(@as(u64, 99), getU64("GGML_TEST_U64_PARSE", 99));
-}
-
-test "env: getIndices parses comma-separated values" {
-    try requireLibcEnv();
-
-    const allocator = std.testing.allocator;
-    const name = "GGML_TEST_INDICES_PARSE";
-    defer _ = unsetenv(name);
-
-    _ = setenv(name, "1, 3, 7, nope, 11", 1);
-
-    var indices = try getIndices(allocator, name);
-    defer indices.deinit(allocator);
-
-    try std.testing.expectEqual(@as(usize, 4), indices.items.len);
-    try std.testing.expectEqual(@as(usize, 1), indices.items[0]);
-    try std.testing.expectEqual(@as(usize, 3), indices.items[1]);
-    try std.testing.expectEqual(@as(usize, 7), indices.items[2]);
-    try std.testing.expectEqual(@as(usize, 11), indices.items[3]);
 }
 
 test "env: scan visits set environment entries once" {

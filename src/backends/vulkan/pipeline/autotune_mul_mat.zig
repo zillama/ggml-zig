@@ -470,7 +470,8 @@ fn benchmarkVariantsForSize(
 /// - Picks the smallest size where M beats S as `m_threshold`.
 /// - Falls back to defaults if the measurements are inconclusive.
 pub fn autotuneMulMatThresholdsF32(dev: *device_mod.VkDevice, allocator: std.mem.Allocator) error{DeviceLost}!void {
-    if (!env.getBool(env.Vars.AUTOTUNE)) return;
+    const cfg = env.config();
+    if (!cfg.autotune) return;
     if (dev.pipeline_registry_initialized == false) return;
 
     // Avoid repeated work (per device).
@@ -479,7 +480,7 @@ pub fn autotuneMulMatThresholdsF32(dev: *device_mod.VkDevice, allocator: std.mem
     // Best-effort: never fail init because of autotune.
     const iterations_cfg: u32 = @intCast(@max(
         @as(u64, 1),
-        env.getU64(env.Vars.AUTOTUNE_ITERS, 16),
+        cfg.autotune_iters orelse 16,
     ));
 
     const mp_f32 = &dev.pipeline_registry.matmul_pipelines.f32;

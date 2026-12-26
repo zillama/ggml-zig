@@ -32,7 +32,8 @@ pub fn autotune(dev: *device_mod.VkDevice, allocator: std.mem.Allocator) error{D
     if (!queueFamilyHasTimestamps(dev, allocator, dev.transfer_queue.queue_family_index)) return null;
 
     // Keep this fast.
-    const iters_env: u64 = env.getU64(env.Vars.AUTOTUNE_ITERS, 8);
+    const cfg = env.config();
+    const iters_env: u64 = cfg.autotune_iters orelse 8;
     const iters: u32 = @intCast(@min(@as(u64, 32), @max(@as(u64, 1), iters_env)));
 
     // Sizes: large enough to amortize overhead, small enough to avoid allocation pain.

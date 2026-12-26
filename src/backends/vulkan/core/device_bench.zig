@@ -200,7 +200,7 @@ pub fn benchDeviceMatmul(dev: *device_mod.VkDevice, allocator: std.mem.Allocator
     const pip = pickAnyCompiledMatmulPipeline(dev) orelse return null;
 
     // Keep this quick.
-    const iters_env: u64 = env.getU64(env.Vars.AUTOTUNE_ITERS, 8);
+    const iters_env: u64 = env.config().autotune_iters orelse 8;
     const iters: u32 = @intCast(@min(@as(u64, 16), @max(@as(u64, 1), iters_env)));
 
     // Representative-ish but small.

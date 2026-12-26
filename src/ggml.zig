@@ -4,6 +4,9 @@ const types = @import("types.zig");
 const tensor = @import("tensor.zig");
 const graph = @import("graph.zig");
 
+// Shared environment helpers and declarative schema/cache loader.
+pub const env = @import("env.zig");
+
 // Backend registry / selection (kept separate to avoid circular deps).
 pub const backend = @import("backend.zig");
 

@@ -90,7 +90,7 @@ fn hasExtension(extensions: []const vk.ExtensionProperties, name: []const u8) bo
 
 /// Check if debug markers are enabled via environment variable
 fn debugMarkersEnabled() bool {
-    return env.getString("GGML_VK_DEBUG_MARKERS") != null;
+    return env.config().debug_markers;
 }
 
 /// Initializes the global Vulkan instance, enumerates physical devices, and selects GPUs.
@@ -181,7 +181,7 @@ pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
     }
 
     // Opt-in Khronos validation layer for diagnosing DeviceLost / OOB faults.
-    const use_validation = env.getBoolValue("GGML_VK_VALIDATION", false);
+    const use_validation = env.config().validation;
     const validation_layers = [_][*:0]const u8{"VK_LAYER_KHRONOS_validation"};
 
     // Application info
@@ -238,10 +238,7 @@ pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
     };
 
     // Check for GGML_VK_VISIBLE_DEVICES environment variable
-    const visible_devices_value = env.getStringAlloc(allocator, env.Vars.VISIBLE_DEVICES);
-    defer if (visible_devices_value) |value| allocator.free(value);
-
-    if (visible_devices_value) |value| {
+    if (env.config().visible_devices) |value| {
         try parseVisibleDevicesEnv(allocator, value, device_count, &instance.device_indices, true);
     } else {
         // Default: select all non-CPU devices.

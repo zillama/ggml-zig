@@ -304,23 +304,26 @@ fn queryDeviceCaps(
     device.subgroup_vote = compute_supported and ops.vote;
 
     // Maintenance limits (overrideable via env).
+    const init_env = env.load();
+    const init_cfg = init_env.config;
     const maint3_limit: u64 = @intCast(maint3_props.max_memory_allocation_size);
     const maint4_limit: u64 = @intCast(maint4_props.max_buffer_size);
-    device.max_memory_allocation_size = env.getU64("GGML_VK_FORCE_MAX_ALLOCATION_SIZE", if (maint3_limit != 0) maint3_limit else 0);
-    device.max_buffer_size = env.getU64("GGML_VK_FORCE_MAX_BUFFER_SIZE", if (maint4_limit != 0) maint4_limit else device.max_memory_allocation_size);
+    device.max_memory_allocation_size = init_cfg.force_max_allocation_size orelse
+        (if (maint3_limit != 0) maint3_limit else @as(u64, device.properties.limits.max_storage_buffer_range));
+    device.max_buffer_size = init_cfg.force_max_buffer_size orelse
+        (if (maint4_limit != 0) maint4_limit else device.max_memory_allocation_size);
     if (device.max_memory_allocation_size == 0) {
-        // Conservative fallback if maintenance props are unavailable.
-        device.max_memory_allocation_size = env.getU64("GGML_VK_FORCE_MAX_ALLOCATION_SIZE", @as(u64, device.properties.limits.max_storage_buffer_range));
+        device.max_memory_allocation_size = @as(u64, device.properties.limits.max_storage_buffer_range);
     }
     if (device.max_buffer_size == 0) {
-        device.max_buffer_size = env.getU64("GGML_VK_FORCE_MAX_BUFFER_SIZE", device.max_memory_allocation_size);
+        device.max_buffer_size = device.max_memory_allocation_size;
     }
     device.suballocation_block_size = @min(
-        env.getU64("GGML_VK_SUBALLOCATION_BLOCK_SIZE", 1024 * 1024 * 1024),
+        init_cfg.suballocation_block_size orelse (1024 * 1024 * 1024),
         device.max_memory_allocation_size,
     );
     device.suballoc_slab_max_bytes = @min(
-        env.getU64(env.Vars.SUBALLOCATION_BLOCK_SIZE, 64 * 1024 * 1024),
+        init_cfg.suballocation_block_size orelse (64 * 1024 * 1024),
         device.max_memory_allocation_size,
     );
 
@@ -1426,36 +1429,38 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     const fp16_storage = hasExtension(extensions, "VK_KHR_16bit_storage");
     const fp16_compute = hasExtension(extensions, "VK_KHR_shader_float16_int8");
     const pipeline_robustness = hasExtension(extensions, "VK_EXT_pipeline_robustness");
+    const init_env = env.load();
+    const init_cfg = init_env.config;
     const bfloat16_support = hasExtension(extensions, "VK_KHR_shader_bfloat16") and
-        !env.getBool("GGML_VK_DISABLE_BF16");
+        !init_cfg.disable_bf16;
     device.bf16 = bfloat16_support;
     device.subgroup_size_control = hasExtension(extensions, "VK_EXT_subgroup_size_control");
     device.coopmat_support = hasExtension(extensions, "VK_KHR_cooperative_matrix") and
-        !env.getBool("GGML_VK_DISABLE_COOPMAT");
+        !init_cfg.disable_coopmat;
     device.coopmat2 = hasExtension(extensions, "VK_NV_cooperative_matrix2") and
-        !env.getBool(env.Vars.DISABLE_COOPMAT2) and
-        !env.getBool(env.Vars.DISABLE_COOPMAT);
+        !init_cfg.disable_coopmat2 and
+        !init_cfg.disable_coopmat;
     device.integer_dot_product = hasExtension(extensions, "VK_KHR_shader_integer_dot_product") and
-        !env.getBool("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT");
+        !init_cfg.disable_integer_dot_product;
 
     // Environment-controlled options
-    device.prefer_host_memory = env.getBool("GGML_VK_PREFER_HOST_MEMORY");
-    device.disable_host_visible_vidmem = env.getBool("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM");
-    device.allow_sysmem_fallback = env.getBool("GGML_VK_ALLOW_SYSMEM_FALLBACK");
-    device.disable_graph_optimize = env.getBool("GGML_VK_DISABLE_GRAPH_OPTIMIZE");
-    device.disable_suballocation = env.getBool(env.Vars.DISABLE_SUBALLOCATION);
-    device.disable_split_k = env.getBool(env.Vars.DISABLE_SPLIT_K);
-    device.force_split_k = @intCast(@min(env.getU64(env.Vars.FORCE_SPLIT_K, 0), 8));
-    device.trace_buffers = env.getString("GGML_TRACE_BUFFERS") != null;
-    device.disable_fusion = env.getBool("GGML_VK_DISABLE_FUSION");
+    device.prefer_host_memory = init_cfg.prefer_host_memory;
+    device.disable_host_visible_vidmem = init_cfg.disable_host_visible_vidmem;
+    device.allow_sysmem_fallback = init_cfg.allow_sysmem_fallback;
+    device.disable_graph_optimize = init_cfg.disable_graph_optimize;
+    device.disable_suballocation = init_cfg.disable_suballocation;
+    device.disable_split_k = init_cfg.disable_split_k;
+    device.force_split_k = @intCast(@min(init_cfg.force_split_k, 8));
+    device.trace_buffers = init_env.trace.trace_buffers;
+    device.disable_fusion = init_cfg.disable_fusion;
     device.memory_priority = hasExtension(extensions, "VK_EXT_memory_priority") and
-        env.getBool("GGML_VK_ENABLE_MEMORY_PRIORITY");
+        init_cfg.enable_memory_priority;
 
     // Memory budget extension support
     device.memory_budget_supported = hasExtension(extensions, "VK_EXT_memory_budget");
 
     // FP16 support (need both storage and compute)
-    const force_disable_f16 = env.getBool("GGML_VK_DISABLE_F16");
+    const force_disable_f16 = init_cfg.disable_f16;
     device.fp16 = !force_disable_f16 and fp16_storage and fp16_compute;
     device.pipeline_robustness = pipeline_robustness;
 
@@ -1491,7 +1496,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     );
     queryCooperativeMatrixCaps(device, vki, physical_device, gpa);
 
-    if (env.getBool("GGML_VK_LOG_DEVICE_FEATURES")) {
+    if (init_cfg.log_device_features) {
         const cv = device.driver_conformance_version;
         std.log.info(
             "vk device {s}: driver_id={s} driver_name='{s}' driver_info='{s}' conformance={d}.{d}.{d}.{d} api=0x{x} driver_ver=0x{x} uma={} fp16={} bf16={} storage8={} storage16={} int8={} f16={} pipeline_robustness={}",
@@ -1557,7 +1562,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     // Env precedence:
     // - GGML_VK_DISABLE_INTEGER_DOT_PRODUCT: always disables
     // - GGML_VK_FORCE_INTEGER_DOT_PRODUCT: overrides auto-disable (skip self-test)
-    const force_integer_dot_product = env.getBool(env.Vars.FORCE_INTEGER_DOT_PRODUCT);
+    const force_integer_dot_product = init_cfg.force_integer_dot_product;
     const disable_integer_dot_product = if (!force_integer_dot_product and device.integer_dot_product)
         try shouldAutoDisableIntegerDotProduct(device)
     else
@@ -1565,7 +1570,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     if (disable_integer_dot_product) {
         std.log.warn(
             "Disabling VK_KHR_shader_integer_dot_product on {s} (driver_id={s}) due to self-test failure; set {s}=1 to override",
-            .{ device.getName(), driverIdName(device.driver_id), env.Vars.FORCE_INTEGER_DOT_PRODUCT },
+            .{ device.getName(), driverIdName(device.driver_id), "GGML_VK_FORCE_INTEGER_DOT_PRODUCT" },
         );
         device.integer_dot_product = false;
     }
@@ -1602,7 +1607,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     // Profiling support: allow requiring a compute-only queue family (no graphics bit).
     // Many drivers only expose a graphics+compute queue family; in that case we must fall
     // back to it unless the user explicitly requires compute-only.
-    if (env.getBoolValue(env.Vars.REQUIRE_COMPUTE_ONLY_QUEUE, false)) {
+    if (init_cfg.require_compute_only_queue) {
         if (queue_props[compute_queue_family].queue_flags.graphics) {
             return DeviceError.NoComputeOnlyQueueFamily;
         }
@@ -1617,7 +1622,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
         1,
     ) catch compute_queue_family; // Fallback to compute queue if no dedicated transfer
 
-    if (env.getBool("GGML_VK_LOG_QUEUE_SELECTION")) {
+    if (init_cfg.log_queue_selection) {
         const cflags = queue_props[compute_queue_family].queue_flags;
         const tflags = queue_props[transfer_queue_family].queue_flags;
         std.log.info(
@@ -1799,7 +1804,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     if (device.single_queue) {
         // Same queue for transfer
         device.transfer_queue = device.compute_queue;
-        if (env.getBool("GGML_VK_LOG_QUEUE_SELECTION")) {
+        if (init_cfg.log_queue_selection) {
             std.log.info(
                 "vk device {s}: selected queue indices compute_idx=0 transfer_idx=0 single_queue={}",
                 .{ device.getName(), device.single_queue },
@@ -1813,7 +1818,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
         device.transfer_queue.stage_flags = queue_mod.StageFlags.Transfer;
         device.transfer_queue.transfer_only = true;
 
-        if (env.getBool("GGML_VK_LOG_QUEUE_SELECTION")) {
+        if (init_cfg.log_queue_selection) {
             std.log.info(
                 "vk device {s}: selected queue indices compute_idx=0 transfer_idx={} single_queue={}",
                 .{ device.getName(), transfer_queue_idx, device.single_queue },
@@ -1957,12 +1962,12 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     const push_constants = @import("../pipeline/push_constants.zig");
     device.multi_add = device.float_controls_rte_fp16 and
         device.properties.limits.max_push_constants_size >= @sizeOf(push_constants.OpMultiAddPushConstants) and
-        !env.getBool("GGML_VK_DISABLE_MULTI_ADD");
+        !init_cfg.disable_multi_add;
 
     // MMVQ mode
-    if (env.getBool("GGML_VK_DISABLE_MMVQ")) {
+    if (init_cfg.disable_mmvq) {
         device.mmvq_mode = -1;
-    } else if (env.getBool("GGML_VK_FORCE_MMVQ")) {
+    } else if (init_cfg.force_mmvq) {
         device.mmvq_mode = 1;
     } else {
         device.mmvq_mode = 0;
@@ -1973,7 +1978,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     const device_name = std.mem.sliceTo(&device.properties.device_name, 0);
     const intel_dg1_async_broken = device.vendor_id == constants.VK_VENDOR_ID_INTEL and
         std.mem.indexOf(u8, device_name, "(DG1)") != null;
-    device.support_async = !intel_dg1_async_broken and !env.isSet(env.Vars.DISABLE_ASYNC);
+    device.support_async = !intel_dg1_async_broken and !init_cfg.disable_async;
 
     // Store device globally
     device_mod.setDevice(idx, device);

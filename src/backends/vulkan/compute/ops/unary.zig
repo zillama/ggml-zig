@@ -227,7 +227,7 @@ pub fn dispatchUnary(
     };
     if (unary_silu_check_once.count < 4 and
         mapped_op == .silu and
-        ctx.hot_env.check_silu)
+        ctx.trace.check_silu)
     {
         unary_silu_check_once.count += 1;
 

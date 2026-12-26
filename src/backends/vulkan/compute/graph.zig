@@ -210,13 +210,15 @@ pub const GraphComputeContext = struct {
     // Allocator
     allocator: std.mem.Allocator,
     // Debug/trace controls (set by backendGraphCompute).
-    hot_env: env.HotEnvFlags = .{},
+    vk_config: env.VkConfig = .{},
+    trace: env.TraceFlags = .{},
     trace_ops: bool = false,
     trace_perf: bool = false,
     build_phase_stats: BuildGraphPhasePerfStats = .{},
 
     /// Initialize a graph compute context
     pub fn init(allocator: std.mem.Allocator) GraphComputeContext {
+        const snap = env.load();
         return GraphComputeContext{
             .tensor_ctxs = .empty,
             .unsynced_nodes_written = .empty,
@@ -228,7 +230,8 @@ pub const GraphComputeContext = struct {
             .unsynced_nodes_written_range_count = 0,
             .unsynced_nodes_read_range_count = 0,
             .allocator = allocator,
-            .hot_env = env.HotEnvFlags.load(),
+            .vk_config = snap.config,
+            .trace = snap.trace,
         };
     }
 
@@ -698,7 +701,7 @@ pub fn buildGraph(
     const trace_all_ops = struct {
         var count: u32 = 0;
     };
-    if (trace_all_ops.count < 50 and ctx.hot_env.trace_all_ops) {
+    if (trace_all_ops.count < 50 and ctx.trace.trace_all_ops) {
         trace_all_ops.count += 1;
         const name_ptr = &node.name;
         const name_slice = std.mem.sliceTo(name_ptr, 0);
@@ -742,7 +745,7 @@ pub fn buildGraph(
         var cached_ranges: [constants.MAX_FUSED_ADDS + 1]CachedGroupRanges = @splat(.{});
 
         // Debug: allow forcing sync before every operation via env var.
-        var need_sync = ctx.hot_env.force_sync;
+        var need_sync = ctx.trace.force_sync;
         var i: usize = 0;
         while (i <= additional_fused_ops and !need_sync) : (i += 1) {
             const cur_node_ptr = cgraph.getNode(node_idx + i) orelse break;
@@ -771,7 +774,7 @@ pub fn buildGraph(
                 const unsynced_written = ctx.unsynced_nodes_written.items[0..ctx.unsynced_nodes_written_active];
 
                 // DEBUG: Trace why sync is not detected for MUL->MUL_MAT
-                if (ctx.hot_env.trace_sync_detect) {
+                if (ctx.trace.trace_sync_detect) {
                     if (src_t.op == types.ggml_op.MUL and cur_node.op == types.ggml_op.MUL_MAT) {
                         std.debug.print("[SYNC_DETECT] Checking MUL->MUL_MAT: src_buf={x} src_range.base={x} src_range.size={} unsynced_buckets={}\n", .{ @intFromPtr(src_tr.buf), src_tr.range.base, src_tr.range.size, unsynced_written.len });
                         if (findBucket(&ctx.unsynced_nodes_written_bucket_map, src_tr.buf)) |bucket_idx| {
@@ -802,7 +805,7 @@ pub fn buildGraph(
         const trace_sync_logic = struct {
             var count: u32 = 0;
         };
-        if (trace_sync_logic.count < 200 and ctx.hot_env.trace_sync_logic) {
+        if (trace_sync_logic.count < 200 and ctx.trace.trace_sync_logic) {
             trace_sync_logic.count += 1;
             const name_slice = std.mem.sliceTo(&node.name, 0);
             std.debug.print(
@@ -821,7 +824,7 @@ pub fn buildGraph(
             );
 
             // Extra detail for operations with need_sync=false
-            if (!need_sync and ctx.hot_env.trace_no_sync) {
+            if (!need_sync and ctx.trace.trace_no_sync) {
                 std.debug.print("  [NO_SYNC] dst.dims=[{},{},{},{}] dst.op={}\n", .{ node.dims[0], node.dims[1], node.dims[2], node.dims[3], node.op });
                 if (src0) |s0| {
                     std.debug.print("  [NO_SYNC] src0.dims=[{},{},{},{}] src0.op={}\n", .{ s0.dims[0], s0.dims[1], s0.dims[2], s0.dims[3], s0.op });
@@ -835,7 +838,7 @@ pub fn buildGraph(
         if (need_sync) {
             const forced_sync_timer = startBuildPerfTimer(ctx.trace_perf);
             clearTrackedHazardState(ctx);
-            if (ctx.hot_env.legacy_forced_sync) {
+            if (ctx.vk_config.legacy_forced_sync) {
                 context_mod.ctx_end(subctx, vkd) catch |err| return logAndMapSyncError("legacy_forced_sync.ctx_end", err);
                 context_mod.execute_staging_inputs(subctx);
                 context_mod.submit(subctx, .null_handle, vkd, dev.compute_queue.queue) catch |err| return logAndMapSyncError("legacy_forced_sync.submit", err);
@@ -951,7 +954,7 @@ pub fn buildGraph(
             const trace_graph_mul = struct {
                 var count: u32 = 0;
             };
-            if (trace_graph_mul.count < 20 and ctx.hot_env.trace_mul_all) {
+            if (trace_graph_mul.count < 20 and ctx.trace.trace_mul_all) {
                 trace_graph_mul.count += 1;
                 const name_ptr = &node.name;
                 const name_slice = std.mem.sliceTo(name_ptr, 0);
@@ -1015,7 +1018,7 @@ pub fn buildGraph(
             const trace_rms = struct {
                 var count: u32 = 0;
             };
-            if (trace_rms.count < 20 and ctx.hot_env.trace_rms) {
+            if (trace_rms.count < 20 and ctx.trace.trace_rms) {
                 trace_rms.count += 1;
                 const name_ptr = &node.name;
                 const name_slice = std.mem.sliceTo(name_ptr, 0);
@@ -1143,7 +1146,7 @@ pub fn buildGraph(
     // is insufficient.
     //
     // Toggle: `GGML_VK_BARRIER_EVERY_OP=1`
-    if (ctx.hot_env.barrier_every_op) {
+    if (ctx.vk_config.barrier_every_op) {
         try insertComputeBarrier(ctx);
         // When we force barriers, we don't need to keep growing the hazard trackers.
         clearTrackedHazardState(ctx);
@@ -1424,7 +1427,7 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
     const trace_rms_mul = struct {
         var checked: bool = false;
     };
-    if (!trace_rms_mul.checked and ctx.hot_env.trace_rms_mul) {
+    if (!trace_rms_mul.checked and ctx.trace.trace_rms_mul) {
         trace_rms_mul.checked = true;
         std.debug.print("[RMS_MUL] Entry: node_idx={d}\n", .{node_idx});
     }
@@ -1535,7 +1538,7 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
 
     // Fallback: dispatch separately
     // DEBUG: Trace fallback path
-    if (ctx.hot_env.trace_rms_mul) {
+    if (ctx.trace.trace_rms_mul) {
         std.debug.print("[RMS_MUL] Using FALLBACK path (add_rms_fusion disabled or no fused pipeline)\n", .{});
         const name_ptr = &mul_node.name;
         const name_slice = std.mem.sliceTo(name_ptr, 0);
@@ -1552,7 +1555,7 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
     const trace_pre_rms = struct {
         var checked: bool = false;
     };
-    if (!trace_pre_rms.checked and ctx.hot_env.trace_post_mul) {
+    if (!trace_pre_rms.checked and ctx.trace.trace_post_mul) {
         trace_pre_rms.checked = true;
         std.debug.print("[PRE_RMS] About to dispatch RMS_NORM\n", .{});
         if (rms_src) |src| {
@@ -1607,7 +1610,7 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
     const trace_post_rms = struct {
         var checked: bool = false;
     };
-    if (!trace_post_rms.checked and ctx.hot_env.trace_post_mul) {
+    if (!trace_post_rms.checked and ctx.trace.trace_post_mul) {
         trace_post_rms.checked = true;
         // Sync GPU to ensure RMS_NORM is complete
         const vk_dev = ctx.device orelse return GraphComputeError.NoDevice;
@@ -1637,7 +1640,7 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
     const trace_post_mul = struct {
         var checked: bool = false;
     };
-    if (!trace_post_mul.checked and ctx.hot_env.trace_post_mul) {
+    if (!trace_post_mul.checked and ctx.trace.trace_post_mul) {
         trace_post_mul.checked = true;
         // Read back buffers AFTER dispatch (but before full graph sync)
         if (buffer_context.getGlobalContext()) |buf_ctx| {
@@ -1693,7 +1696,7 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
     // Most complex fusion: combines normalization, multiplication, and position embedding
 
     // DEBUG: Trace if fused path is entered
-    if (ctx.hot_env.trace_rope_pc) {
+    if (ctx.trace.trace_rope_pc) {
         std.debug.print("[FUSED_RMS_MUL_ROPE] Entering fused dispatch\n", .{});
     }
 
@@ -1832,7 +1835,7 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
         pc.rope = op_impl.makeRopePushConstants(mul_node, rope_node, ff_tensor != null, false, 0);
 
         // DEBUG: Trace RoPE push constants for position indexing bug
-        if (ctx.hot_env.trace_rope_pc) {
+        if (ctx.trace.trace_rope_pc) {
             const trace_rope_pc = struct {
                 var printed: bool = false;
             };
@@ -1848,7 +1851,7 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
         const trace_qk_norm = struct {
             var printed: bool = false;
         };
-        if (!trace_qk_norm.printed and ctx.hot_env.trace_qk_norm) {
+        if (!trace_qk_norm.printed and ctx.trace.trace_qk_norm) {
             trace_qk_norm.printed = true;
             const eps: f32 = pc.bin.param1;
             std.debug.print(
