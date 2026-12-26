@@ -946,7 +946,7 @@ test "rms_norm_mul_f32 fused matches reference with broadcast scale" {
     const dev = ctx.vk_backend.device orelse return error.SkipZigTest;
     const pip = dev.pipeline_registry.pipelines.pipeline_rms_norm_mul orelse return error.MissingFusedPipeline;
     try testing.expect(pip.compiled.load(.acquire));
-    try testing.expect(dev.add_rms_fusion);
+    try testing.expect(!dev.disable_fusion);
 
     // Exercise multi-block row width (> 512) with broadcast 1D scale.
     const ncols: usize = 768;

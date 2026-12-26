@@ -1989,7 +1989,10 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
         }
     }
 
-    // Set up add_rms_fusion (matches vendor: no Intel exclusion).
+    // Reserved for add_rms / multi_add_rms partials (not yet wired).
+    // rms_norm_mul and rms_norm_mul_rope do not use partial sums and are gated
+    // on !disable_fusion + pipeline readiness. Vendor excludes Intel due to a
+    // possible add.comp driver bug; verify live on Intel before wiring add_rms.
     device.add_rms_fusion = !device.disable_fusion and device.subgroup_arithmetic;
 
     device.partials_binding_alignment = @max(

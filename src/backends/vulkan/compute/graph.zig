@@ -1579,9 +1579,8 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
     const rms_dev = ctx.device orelse return GraphComputeError.NoDevice;
     const rms_registry = &rms_dev.pipeline_registry;
 
-    // Safety: some fused kernels are known to be problematic on certain drivers.
-    // Honor device-level fusion gating (e.g., disabled on Intel).
-    if (!rms_dev.add_rms_fusion) {
+    // rms_norm_mul does not use add_rms partial sums; honor only disable_fusion.
+    if (rms_dev.disable_fusion) {
         // Fallback: dispatch separately (below).
     } else if (rms_registry.pipelines.pipeline_rms_norm_mul) |pipeline_ptr| {
         if (ctx.trace_ops) {
@@ -1674,7 +1673,7 @@ fn dispatchRmsNormMul(ctx: *GraphComputeContext, cgraph: *const ComputationGraph
     // Fallback: dispatch separately
     // DEBUG: Trace fallback path
     if (ctx.trace.trace_rms_mul) {
-        std.debug.print("[RMS_MUL] Using FALLBACK path (add_rms_fusion disabled or no fused pipeline)\n", .{});
+        std.debug.print("[RMS_MUL] Using FALLBACK path (fusion disabled or no fused pipeline)\n", .{});
         const name_ptr = &mul_node.name;
         const name_slice = std.mem.sliceTo(name_ptr, 0);
         std.debug.print("[RMS_MUL] mul_node name='{s}' dst_ptr={x}\n", .{
@@ -1885,7 +1884,7 @@ fn dispatchRmsNormMulRope(ctx: *GraphComputeContext, cgraph: *const ComputationG
 
     // Get mode-specific fused pipeline
     const dev = ctx.device orelse return GraphComputeError.NoDevice;
-    if (!dev.add_rms_fusion) {
+    if (dev.disable_fusion) {
         return dispatchRmsNormMulRopeFallback(ctx, rms_node, mul_node, scale_tensor, rope_node);
     }
     const registry = &dev.pipeline_registry;

@@ -993,7 +993,7 @@ fn canFuseRmsNormMulRopeBase(
     start_idx: usize,
     n_nodes: usize,
 ) bool {
-    if (!dev.add_rms_fusion) return false;
+    if (dev.disable_fusion) return false;
     if (dev.properties.limits.max_push_constants_size < @sizeOf(push_constants.OpRmsNormMulRopePushConstants)) return false;
     if (!canFuseRmsNormMulBase(cgraph, start_idx, n_nodes)) return false;
     if (start_idx + 2 >= n_nodes) return false;
@@ -5828,11 +5828,11 @@ test "canFuseRmsNormMulRopeBase validates device caps, types, and pipeline readi
     fake_pip.compiled.store(true, .release);
     dev.pipeline_registry.pipelines.pipeline_rms_norm_mul_rope_norm = &fake_pip;
 
-    dev.add_rms_fusion = false;
+    dev.disable_fusion = true;
     dev.properties.limits.max_push_constants_size = 256;
     try std.testing.expect(!canFuseRmsNormMulRopeBase(&dev, &cgraph, 0, nodes.len));
 
-    dev.add_rms_fusion = true;
+    dev.disable_fusion = false;
     dev.properties.limits.max_push_constants_size = 128;
     try std.testing.expect(!canFuseRmsNormMulRopeBase(&dev, &cgraph, 0, nodes.len));
 
