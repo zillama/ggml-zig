@@ -1244,7 +1244,7 @@ pub const PipelineRegistry = struct {
         // a specific subgroup size.
         const effective_required_subgroup_size: u32 = if (required_subgroup_size != 0)
             required_subgroup_size
-        else if (use_coop_dims and dev.vendor_id == 0x8086 and dev.subgroup_size_control)
+        else if (use_coop_dims and dev.vendor_id == 0x8086 and dev.canRequireSubgroupSize(@max(spec_subgroup_size, 8)))
             @max(spec_subgroup_size, 8)
         else
             0;
@@ -1754,8 +1754,11 @@ pub const PipelineRegistry = struct {
             dev.subgroup_size;
         if (subgroup_size == 0) return null;
 
+        const can_pin = dev.canRequireSubgroupSize(subgroup_size);
         const use_subgroup = dev.subgroup_clustered and
             dev.subgroup_require_full_support and
+            (!dev.subgroup_size_control or can_pin) and
+            dev.fitsComputeWorkgroupX(subgroup_size, if (can_pin) subgroup_size else 0) and
             dev.getShader("quantize_q8_1_x4_subgroup") != null;
         const shader_name: []const u8 = if (use_subgroup) "quantize_q8_1_x4_subgroup" else "quantize_q8_1_x4";
         const key: u64 = (@as(u64, @intFromBool(use_subgroup)) << 32) | subgroup_size;
@@ -1782,7 +1785,7 @@ pub const PipelineRegistry = struct {
                 .disable_robustness = use_subgroup,
                 .require_full_subgroups = use_subgroup,
                 // Pin subgroup size to match SpecId 0 (`GROUP_SIZE`) when supported so drivers cannot pick SIMD8/32.
-                .required_subgroup_size = if (use_subgroup and dev.subgroup_size_control) subgroup_size else 0,
+                .required_subgroup_size = if (use_subgroup and can_pin) subgroup_size else 0,
             },
             spec,
         );
@@ -1972,12 +1975,15 @@ pub const PipelineRegistry = struct {
         // Match vendor subgroup sizing behavior used for specialization constant 0.
         // Vendor uses `subgroup_size` for DMMV_WG_SIZE_SUBGROUP and `subgroup_size*4` for DMMV_WG_SIZE_LARGE.
         // For Intel with subgroup size control, vendor forces 16 if available.
+        const subgroup_size_int: u32 = if (dev.vendor_id == constants.VK_VENDOR_ID_INTEL and dev.subgroup_size_control and dev.subgroup_min_size > 0)
+            dev.subgroup_min_size
+        else
+            dev.subgroup_size;
         const subgroup_size: u32 = if (dev.vendor_id == constants.VK_VENDOR_ID_INTEL and dev.subgroup_size_control and dev.subgroup_min_size <= 16 and dev.subgroup_max_size >= 16)
             16
         else
             dev.subgroup_size;
         const subgroup_size16: u32 = @max(subgroup_size, 16);
-        const max_wg: u32 = @as(u32, 1) << @intCast(dev.max_workgroup_size_log2);
 
         // If we can use subgroup-based kernels, prefer the SUBGROUP variant for correctness.
         // This mirrors vendor's DMMV_WG_SIZE_SUBGROUP choice.
@@ -2004,7 +2010,8 @@ pub const PipelineRegistry = struct {
             else => return null,
         };
 
-        const use_16: bool = switch (src0_type) {
+        // Only non-q8_1 K/IQ/MXFP4 shaders require subgroup_size >= 16; q8_1 shaders use subgroup_size_int.
+        const use_16: bool = (src1_type != .q8_1) and switch (src0_type) {
             .q2_k,
             .q3_k,
             .q4_k,
@@ -2023,10 +2030,20 @@ pub const PipelineRegistry = struct {
             else => false,
         };
 
-        // Vendor uses `use_subgroups16` for K/IQ types; otherwise it falls back to SHMEM.
-        const use_subgroups_for_type: bool = if (use_16) (use_subgroups and subgroup_size_16_available) else use_subgroups;
-
-        const subgroup_lane_count: u32 = if (use_16) subgroup_size16 else subgroup_size;
+        const subgroup_lane_count: u32 = if (src1_type == .q8_1)
+            subgroup_size_int
+        else if (use_16)
+            subgroup_size16
+        else
+            subgroup_size;
+        const can_pin_subgroup: bool = dev.canRequireSubgroupSize(subgroup_lane_count);
+        const subgroup_stage_ok: bool = !dev.subgroup_size_control or can_pin_subgroup;
+        const use_subgroups_for_type: bool = subgroup_stage_ok and (if (use_16) (use_subgroups and subgroup_size_16_available) else use_subgroups);
+        const required_subgroup_size: u32 = if (use_subgroups_for_type and can_pin_subgroup)
+            subgroup_lane_count
+        else
+            0;
+        const max_wg: u32 = dev.maxComputeWorkgroupSizeX(if (use_subgroups_for_type) subgroup_lane_count else 0);
         const wg_size: u32 = if (use_subgroups_for_type)
             @max(
                 1,
@@ -2038,13 +2055,6 @@ pub const PipelineRegistry = struct {
         else
             // DMMV_WG_SIZE_LARGE (SHMEM reduction)
             @max(1, @min(max_wg, subgroup_lane_count * 4));
-
-        // Force subgroup size when using subgroup kernels, matching vendor's
-        // `force_subgroup_size(16)` behavior.
-        const required_subgroup_size: u32 = if (use_subgroups_for_type)
-            subgroup_lane_count
-        else
-            0;
 
         return .{
             .wg_size = wg_size,
@@ -2610,7 +2620,9 @@ pub const PipelineRegistry = struct {
             dev.subgroup_require_full_support and
             dev.subgroup_shuffle and
             dev.subgroup_ballot and
-            nary_shared_memory <= max_shared_memory)
+            nary_shared_memory <= max_shared_memory and
+            (!dev.subgroup_size_control or dev.canRequireSubgroupSize(subgroup_size)) and
+            dev.fitsComputeWorkgroupX(block_size, subgroup_size))
         {
             var spec = shader.SpecializationConstants.init(self.allocator);
             defer spec.deinit();
@@ -2631,7 +2643,7 @@ pub const PipelineRegistry = struct {
                     .alignment = 1,
                     .disable_robustness = true,
                     .require_full_subgroups = true,
-                    .required_subgroup_size = subgroup_size,
+                    .required_subgroup_size = if (dev.canRequireSubgroupSize(subgroup_size)) subgroup_size else 0,
                 },
                 spec,
             );
@@ -2692,6 +2704,9 @@ pub const PipelineRegistry = struct {
         }
 
         const subgroup_size = dev.subgroup_size;
+        if (dev.subgroup_size_control and !dev.canRequireSubgroupSize(subgroup_size)) {
+            return null;
+        }
         const n_experts: u32 = @as(u32, 1) << @intCast(pipeline_log2);
         const with_norm: u32 = if (mode == .early_softmax_norm) 1 else 0;
         const late_softmax: u32 = if (mode == .late_softmax) 1 else 0;
@@ -2722,7 +2737,7 @@ pub const PipelineRegistry = struct {
                 .alignment = 1,
                 .disable_robustness = true,
                 .require_full_subgroups = true,
-                .required_subgroup_size = subgroup_size,
+                .required_subgroup_size = if (dev.canRequireSubgroupSize(subgroup_size)) subgroup_size else 0,
             },
             spec,
         );
@@ -3651,12 +3666,14 @@ test "mulMatVecTuning keeps Intel q8_1 multiplier parity" {
     dev.subgroup_arithmetic = true;
     dev.subgroup_size = 32;
     dev.subgroup_size_control = true;
+    dev.subgroup_required_size_stages_compute = true;
     dev.subgroup_min_size = 16;
     dev.subgroup_max_size = 32;
     dev.max_workgroup_size_log2 = 8;
 
     const q4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 2), q4_q8_1.rows_per_shader);
+    try std.testing.expectEqual(@as(u32, 16), q4_q8_1.required_subgroup_size);
 
     const q4_f16 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f16, 4096, 4096) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 4), q4_f16.rows_per_shader);

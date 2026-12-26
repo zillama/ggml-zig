@@ -16,6 +16,21 @@ fn validateDispatchDescriptorCount(parameter_count: u32, binding_count: usize) e
     }
 }
 
+fn validatePushConstantSize(max_push_constants_size: u32, push_constant_size: u32) error{PushConstantSizeExceeded}!void {
+    if (max_push_constants_size > 0 and push_constant_size > max_push_constants_size) {
+        return error.PushConstantSizeExceeded;
+    }
+}
+
+fn validateWorkgroupCount(max_work_group_count: [3]u32, wg: [3]usize) error{WorkgroupCountExceeded}!void {
+    for (0..3) |axis| {
+        if (wg[axis] > std.math.maxInt(u32)) return error.WorkgroupCountExceeded;
+        if (max_work_group_count[axis] > 0 and wg[axis] > max_work_group_count[axis]) {
+            return error.WorkgroupCountExceeded;
+        }
+    }
+}
+
 // =============================================================================
 // Descriptor Pool Management
 // =============================================================================
@@ -132,6 +147,7 @@ pub const VkPipeline = struct {
     push_constant_size: u32,
     parameter_count: u32,
     wg_denoms: [3]u32, // Work group denominator for [x, y, z] dimensions
+    max_work_group_count: [3]u32 = .{ 0, 0, 0 }, // Cached from VkDevice (0 = unknown/unset)
     alignment: u32, // Renamed from 'align' (reserved keyword in Zig)
     initialized: bool = false,
     needed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false), // Request compilation
@@ -263,6 +279,14 @@ pub fn create_pipeline(
     const vkd = dev.vkd orelse return error.NoDeviceWrapper;
     _ = allocator;
 
+    validatePushConstantSize(dev.max_push_constants_size, push_constant_size) catch |err| {
+        std.log.err(
+            "Pipeline '{s}' push constant size ({d}) exceeds device limit ({d})",
+            .{ p.name, push_constant_size, dev.max_push_constants_size },
+        );
+        return err;
+    };
+
     // 1. Create shader module from SPIR-V
     const shader_module_info = vk.ShaderModuleCreateInfo{
         .flags = .{},
@@ -335,14 +359,16 @@ pub fn create_pipeline(
 
     // 6. Build subgroup size create info if required (VK_EXT_subgroup_size_control)
     var subgroup_size_info: ?vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo = null;
-    if (required_subgroup_size > 0 and dev.subgroup_size_control) {
-        // Validate subgroup size is within device limits
-        if (required_subgroup_size >= dev.subgroup_min_size and
-            required_subgroup_size <= dev.subgroup_max_size)
-        {
+    if (required_subgroup_size > 0) {
+        if (dev.canRequireSubgroupSize(required_subgroup_size)) {
             subgroup_size_info = vk.PipelineShaderStageRequiredSubgroupSizeCreateInfo{
                 .required_subgroup_size = required_subgroup_size,
             };
+        } else {
+            std.log.warn(
+                "Pipeline '{s}' requested subgroup_size={d}, but driver cannot pin it (ctrl={} req_compute={} range=[{d},{d}])",
+                .{ p.name, required_subgroup_size, dev.subgroup_size_control, dev.subgroup_required_size_stages_compute, dev.subgroup_min_size, dev.subgroup_max_size },
+            );
         }
     }
 
@@ -400,6 +426,7 @@ pub fn create_pipeline(
     p.parameter_count = parameter_count;
     p.push_constant_size = push_constant_size;
     p.wg_denoms = wg_denoms;
+    p.max_work_group_count = dev.max_compute_work_group_count;
     p.initialized = true;
     p.compiled.store(true, .release);
 
@@ -526,6 +553,13 @@ pub fn dispatch_pipeline(
     const wg0 = utils.ceil_div(elements[0], p.wg_denoms[0]);
     const wg1 = utils.ceil_div(elements[1], p.wg_denoms[1]);
     const wg2 = utils.ceil_div(elements[2], p.wg_denoms[2]);
+    validateWorkgroupCount(p.max_work_group_count, .{ wg0, wg1, wg2 }) catch |err| {
+        std.log.err(
+            "Vulkan dispatch for pipeline '{s}' exceeds max_compute_work_group_count: wg=[{d},{d},{d}] max=[{d},{d},{d}]",
+            .{ p.name, wg0, wg1, wg2, p.max_work_group_count[0], p.max_work_group_count[1], p.max_work_group_count[2] },
+        );
+        return err;
+    };
 
     // Update descriptor set with buffer bindings
     // The Vulkan struct fields for non-buffer descriptor info pointers are not optional in
@@ -1264,5 +1298,22 @@ test "dispatch_pipeline validates descriptor count before Vulkan writes" {
             undefined,
             @fromBackingInt(@intCast(7)),
         ),
+    );
+}
+
+test "pipeline: validatePushConstantSize and validateWorkgroupCount enforce limits" {
+    try validatePushConstantSize(0, 256);
+    try validatePushConstantSize(128, 128);
+    try std.testing.expectError(error.PushConstantSizeExceeded, validatePushConstantSize(128, 132));
+
+    try validateWorkgroupCount(.{ 0, 0, 0 }, .{ 999999, 1, 1 });
+    try validateWorkgroupCount(.{ 65535, 65535, 65535 }, .{ 65535, 1, 1 });
+    try std.testing.expectError(
+        error.WorkgroupCountExceeded,
+        validateWorkgroupCount(.{ 65535, 65535, 65535 }, .{ 65536, 1, 1 }),
+    );
+    try std.testing.expectError(
+        error.WorkgroupCountExceeded,
+        validateWorkgroupCount(.{ 0, 0, 0 }, .{ @as(usize, std.math.maxInt(u32)) + 1, 1, 1 }),
     );
 }

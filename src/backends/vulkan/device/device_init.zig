@@ -83,6 +83,15 @@ fn floorLog2U32(v: u32) u32 {
     return 31 - @clz(v);
 }
 
+fn copyFixedCStr(dst: []u8, src: []const u8) usize {
+    const raw = std.mem.sliceTo(src, 0);
+    const len = @min(raw.len, dst.len);
+    if (len > 0) {
+        @memcpy(dst[0..len], raw[0..len]);
+    }
+    return len;
+}
+
 fn queryDeviceCaps(
     device: *device_mod.VkDevice,
     vki: vk_mod.InstanceWrapper,
@@ -155,8 +164,30 @@ fn queryDeviceCaps(
 
     var sg_size_ctrl_props: vk.PhysicalDeviceSubgroupSizeControlPropertiesEXT = std.mem.zeroes(vk.PhysicalDeviceSubgroupSizeControlPropertiesEXT);
     sg_size_ctrl_props.s_type = .physical_device_subgroup_size_control_properties_ext;
-    sg_size_ctrl_props.p_next = props2.p_next;
-    props2.p_next = &sg_size_ctrl_props;
+    if (device.subgroup_size_control) {
+        sg_size_ctrl_props.p_next = props2.p_next;
+        props2.p_next = &sg_size_ctrl_props;
+    }
+
+    const has_idp_props_core = @hasDecl(vk, "PhysicalDeviceShaderIntegerDotProductProperties");
+    const has_idp_props_khr = @hasDecl(vk, "PhysicalDeviceShaderIntegerDotProductPropertiesKHR");
+    const has_idp_props = has_idp_props_core or has_idp_props_khr;
+    const IdpPropsT = if (has_idp_props_core)
+        vk.PhysicalDeviceShaderIntegerDotProductProperties
+    else if (has_idp_props_khr)
+        vk.PhysicalDeviceShaderIntegerDotProductPropertiesKHR
+    else
+        void;
+    var idp_props: IdpPropsT = undefined;
+    if (has_idp_props and device.integer_dot_product) {
+        idp_props = std.mem.zeroes(IdpPropsT);
+        idp_props.s_type = if (has_idp_props_core)
+            .physical_device_shader_integer_dot_product_properties
+        else
+            .physical_device_shader_integer_dot_product_properties_khr;
+        idp_props.p_next = props2.p_next;
+        props2.p_next = &idp_props;
+    }
 
     var pr_props: vk.PhysicalDevicePipelineRobustnessPropertiesEXT = std.mem.zeroes(vk.PhysicalDevicePipelineRobustnessPropertiesEXT);
     pr_props.s_type = .physical_device_pipeline_robustness_properties_ext;
@@ -189,12 +220,27 @@ fn queryDeviceCaps(
         f(physical_device, &props2);
     }
 
-    // Record driver id when available.
+    // Record driver metadata when available.
     if (has_driver_props) {
         // If the binding exposes driver_id, this is the most stable discriminator.
         if (comptime @hasField(@TypeOf(driver_props), "driver_id")) {
             device.driver_id = driver_props.driver_id;
         }
+        if (comptime @hasField(@TypeOf(driver_props), "driver_name")) {
+            device.driver_name_len = copyFixedCStr(&device.driver_name, &driver_props.driver_name);
+        }
+        if (comptime @hasField(@TypeOf(driver_props), "driver_info")) {
+            device.driver_info_len = copyFixedCStr(&device.driver_info, &driver_props.driver_info);
+        }
+        if (comptime @hasField(@TypeOf(driver_props), "conformance_version")) {
+            device.driver_conformance_version = driver_props.conformance_version;
+        }
+    }
+
+    if (has_idp_props and device.integer_dot_product) {
+        device.integer_dot_product_4x8_signed_accelerated = vkBoolToBool(idp_props.integer_dot_product_4x8_bit_packed_signed_accelerated);
+        device.integer_dot_product_4x8_unsigned_accelerated = vkBoolToBool(idp_props.integer_dot_product_4x8_bit_packed_unsigned_accelerated);
+        device.integer_dot_product_4x8_mixed_accelerated = vkBoolToBool(idp_props.integer_dot_product_4x8_bit_packed_mixed_signedness_accelerated);
     }
 
     // CRITICAL FIX (Bug #13): Set float_controls_rte_fp16 from Vulkan 1.2 properties
@@ -273,10 +319,22 @@ fn queryDeviceCaps(
         device.max_memory_allocation_size,
     );
 
-    // Subgroup size control properties (min/max).
-    // NOTE: subgroup_require_full_support is set in buildEnabledFeaturesChain from feature query, not here
-    device.subgroup_min_size = sg_size_ctrl_props.min_subgroup_size;
-    device.subgroup_max_size = sg_size_ctrl_props.max_subgroup_size;
+    // Subgroup size control properties (only trust when extension was advertised and bounds are valid).
+    // NOTE: subgroup_require_full_support is set in buildEnabledFeaturesChain from feature query, not here.
+    if (device.subgroup_size_control and
+        sg_size_ctrl_props.min_subgroup_size > 0 and
+        sg_size_ctrl_props.max_subgroup_size >= sg_size_ctrl_props.min_subgroup_size)
+    {
+        device.subgroup_min_size = sg_size_ctrl_props.min_subgroup_size;
+        device.subgroup_max_size = sg_size_ctrl_props.max_subgroup_size;
+        device.max_compute_workgroup_subgroups = sg_size_ctrl_props.max_compute_workgroup_subgroups;
+        device.subgroup_required_size_stages_compute = sg_size_ctrl_props.required_subgroup_size_stages.compute;
+    } else {
+        device.subgroup_min_size = device.subgroup_size;
+        device.subgroup_max_size = device.subgroup_size;
+        device.max_compute_workgroup_subgroups = 0;
+        device.subgroup_required_size_stages_compute = false;
+    }
 }
 
 fn queryCooperativeMatrixCaps(
@@ -526,6 +584,10 @@ fn buildEnabledFeaturesChain(
     // NOTE: quant kernels use 8-bit/16-bit storage types even when arithmetic is F32.
     // So we enable the storage / shaderFloat16 features whenever supported; `device.fp16`
     // remains the gating signal for *fp16 arithmetic* paths.
+    device.storage_buffer_8bit_access = storage8_supported;
+    device.storage_buffer_16bit_access = storage16_supported;
+    device.shader_int8 = int8_supported;
+    device.shader_float16 = float16_supported;
     device.fp16 = device.fp16 and storage16_supported and float16_supported;
     device.subgroup_size_control = device.subgroup_size_control and sg_size_ctrl_supported;
     device.pipeline_robustness = device.pipeline_robustness and pr_supported;
@@ -1171,10 +1233,15 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     device.has_memory_properties = true;
     device.vendor_id = device.properties.vendor_id;
 
-    // CRITICAL FIX (Bug #12): Compute max_workgroup_size_log2 from device properties
-    // Vendor: device->max_workgroup_size_log2 = uint32_t(log2f(float(device->properties.limits.maxComputeWorkGroupInvocations)));
-    // See vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:4452
-    device.max_workgroup_size_log2 = floorLog2U32(device.properties.limits.max_compute_work_group_invocations);
+    // Cache core compute/dispatch limits directly on VkDevice so checks do not read uninitialized
+    // `properties` in unit tests.
+    device.max_compute_work_group_invocations = device.properties.limits.max_compute_work_group_invocations;
+    device.max_compute_work_group_size = device.properties.limits.max_compute_work_group_size;
+    device.max_compute_work_group_count = device.properties.limits.max_compute_work_group_count;
+    device.max_compute_shared_memory_size = device.properties.limits.max_compute_shared_memory_size;
+    device.max_push_constants_size = device.properties.limits.max_push_constants_size;
+    device.max_storage_buffer_range = device.properties.limits.max_storage_buffer_range;
+    device.max_workgroup_size_log2 = floorLog2U32(device.max_compute_work_group_invocations);
 
     // Enumerate device extensions
     var ext_count: u32 = 0;
@@ -1252,16 +1319,63 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     queryCooperativeMatrixCaps(device, vki, physical_device, gpa);
 
     if (env.getBool("GGML_VK_LOG_DEVICE_FEATURES")) {
+        const cv = device.driver_conformance_version;
         std.log.info(
-            "vk device {s}: driver_id={s} uma={} fp16={} subgroup_size={d} integer_dot_product={} pipeline_robustness={}",
+            "vk device {s}: driver_id={s} driver_name='{s}' driver_info='{s}' conformance={d}.{d}.{d}.{d} api=0x{x} driver_ver=0x{x} uma={} fp16={} bf16={} storage8={} storage16={} int8={} f16={} pipeline_robustness={}",
             .{
                 device.getName(),
                 driverIdName(device.driver_id),
+                device.getDriverName(),
+                device.getDriverInfo(),
+                cv.major,
+                cv.minor,
+                cv.subminor,
+                cv.patch,
+                device.properties.api_version,
+                device.properties.driver_version,
                 device.uma,
                 device.fp16,
-                device.subgroup_size,
-                device.integer_dot_product,
+                device.bf16,
+                device.storage_buffer_8bit_access,
+                device.storage_buffer_16bit_access,
+                device.shader_int8,
+                device.shader_float16,
                 device.pipeline_robustness,
+            },
+        );
+        std.log.info(
+            "vk device {s}: limits wg_inv={d} wg_size=[{d},{d},{d}] wg_count=[{d},{d},{d}] shmem={d} push_const={d} ssbo_range={d} ssbo_align={d} subgroup={d} range=[{d},{d}] max_wg_sg={d} sg_ctrl={} req_sg_compute={} full_sg={} sg_ops(arith={} shuf={} ballot={} clust={} vote={}) idp={} idp_4x8_acc(s={} u={} m={}) coopmat={} coopmat_bf16={}",
+            .{
+                device.getName(),
+                device.max_compute_work_group_invocations,
+                device.max_compute_work_group_size[0],
+                device.max_compute_work_group_size[1],
+                device.max_compute_work_group_size[2],
+                device.max_compute_work_group_count[0],
+                device.max_compute_work_group_count[1],
+                device.max_compute_work_group_count[2],
+                device.max_compute_shared_memory_size,
+                device.max_push_constants_size,
+                device.max_storage_buffer_range,
+                device.properties.limits.min_storage_buffer_offset_alignment,
+                device.subgroup_size,
+                device.subgroup_min_size,
+                device.subgroup_max_size,
+                device.max_compute_workgroup_subgroups,
+                device.subgroup_size_control,
+                device.subgroup_required_size_stages_compute,
+                device.subgroup_require_full_support,
+                device.subgroup_arithmetic,
+                device.subgroup_shuffle,
+                device.subgroup_ballot,
+                device.subgroup_clustered,
+                device.subgroup_vote,
+                device.integer_dot_product,
+                device.integer_dot_product_4x8_signed_accelerated,
+                device.integer_dot_product_4x8_unsigned_accelerated,
+                device.integer_dot_product_4x8_mixed_accelerated,
+                device.coopmat_support,
+                device.coopmat_bf16_support,
             },
         );
     }
@@ -1780,4 +1894,33 @@ test "device_init: helper conversions and driver naming" {
 test "device_init: integer dot probe preserves device loss" {
     try std.testing.expectError(error.DeviceLost, integerDotProbeFailure(error.DeviceLost));
     try std.testing.expect(try integerDotProbeFailure(error.OutOfDeviceMemory));
+}
+
+test "device_init: copyFixedCStr and subgroup/workgroup cap helpers" {
+    var dst: [8]u8 = undefined;
+    const len = copyFixedCStr(&dst, "Mesa\x00ignored");
+    try std.testing.expectEqualStrings("Mesa", dst[0..len]);
+
+    var dev = device_mod.VkDevice.init(std.testing.allocator, 0);
+    dev.subgroup_size = 32;
+    dev.subgroup_size_control = true;
+    dev.subgroup_required_size_stages_compute = false;
+    dev.subgroup_min_size = 16;
+    dev.subgroup_max_size = 32;
+    try std.testing.expect(!dev.canRequireSubgroupSize(16));
+
+    dev.subgroup_required_size_stages_compute = true;
+    try std.testing.expect(dev.canRequireSubgroupSize(16));
+    try std.testing.expect(dev.canRequireSubgroupSize(32));
+    try std.testing.expect(!dev.canRequireSubgroupSize(8));
+    try std.testing.expect(!dev.canRequireSubgroupSize(0));
+
+    dev.max_workgroup_size_log2 = 10;
+    dev.max_compute_work_group_invocations = 512;
+    dev.max_compute_work_group_size = .{ 256, 64, 64 };
+    dev.max_compute_workgroup_subgroups = 8;
+    try std.testing.expectEqual(@as(u32, 128), dev.maxComputeWorkgroupSizeX(16));
+    try std.testing.expect(dev.fitsComputeWorkgroupX(128, 16));
+    try std.testing.expect(!dev.fitsComputeWorkgroupX(129, 16));
+    try std.testing.expectEqual(@as(u32, 256), dev.maxComputeWorkgroupSizeX(32));
 }

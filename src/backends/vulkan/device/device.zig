@@ -28,6 +28,11 @@ pub const VkDevice = struct {
     vendor_id: u32 = 0, // VK_VENDOR_ID_*
     // Use 0 as "unknown/unset" since VK_DRIVER_ID values start at 1
     driver_id: vk.DriverId = @fromBackingInt(@intCast(0)), // vk::DriverId (default=unknown)
+    driver_name: [vk.MAX_DRIVER_NAME_SIZE]u8 = @as([vk.MAX_DRIVER_NAME_SIZE]u8, @splat(0)),
+    driver_name_len: usize = 0,
+    driver_info: [vk.MAX_DRIVER_INFO_SIZE]u8 = @as([vk.MAX_DRIVER_INFO_SIZE]u8, @splat(0)),
+    driver_info_len: usize = 0,
+    driver_conformance_version: vk.ConformanceVersion = std.mem.zeroes(vk.ConformanceVersion),
 
     // -- Stable identity (for comparisons across runs) --
     // (queried via vkGetPhysicalDeviceProperties2 pNext chain).
@@ -81,7 +86,15 @@ pub const VkDevice = struct {
     subgroup_size_control: bool = false, // VK_EXT_subgroup_size_control
     subgroup_min_size: u32 = 1,
     subgroup_max_size: u32 = 128,
+    max_compute_workgroup_subgroups: u32 = 0, // 0 = unknown/unset
+    subgroup_required_size_stages_compute: bool = false,
     subgroup_require_full_support: bool = false, // computeFullSubgroups
+
+    // -- Storage and scalar shader features --
+    storage_buffer_8bit_access: bool = false,
+    storage_buffer_16bit_access: bool = false,
+    shader_int8: bool = false,
+    shader_float16: bool = false,
 
     // -- Additional features --
     multi_add: bool = false, // RTE fp16 + push constants size check
@@ -110,12 +123,21 @@ pub const VkDevice = struct {
 
     // -- Integer dot product --
     integer_dot_product: bool = false, // VK_KHR_shader_integer_dot_product
+    integer_dot_product_4x8_signed_accelerated: bool = false,
+    integer_dot_product_4x8_unsigned_accelerated: bool = false,
+    integer_dot_product_4x8_mixed_accelerated: bool = false,
 
     // -- MMVQ mode: 0=default, 1=force, -1=disable --
     mmvq_mode: i32 = 0,
 
-    // -- Workgroup limits --
+    // -- Workgroup and dispatch limits (0 = unknown/unset for unit-test mocks) --
     max_workgroup_size_log2: u32 = 10, // floor(log2(maxComputeWorkGroupInvocations))
+    max_compute_work_group_invocations: u32 = 0,
+    max_compute_work_group_size: [3]u32 = .{ 0, 0, 0 },
+    max_compute_work_group_count: [3]u32 = .{ 0, 0, 0 },
+    max_compute_shared_memory_size: u32 = 0,
+    max_push_constants_size: u32 = 0,
+    max_storage_buffer_range: u32 = 0,
 
     // -- Cached memory properties (avoids querying driver on every buffer alloc) --
     memory_properties: vk.PhysicalDeviceMemoryProperties = std.mem.zeroes(vk.PhysicalDeviceMemoryProperties),
@@ -229,6 +251,46 @@ pub const VkDevice = struct {
     /// Get the device name as a slice
     pub fn getName(self: *const VkDevice) []const u8 {
         return self.name[0..self.name_len];
+    }
+
+    pub fn getDriverName(self: *const VkDevice) []const u8 {
+        return self.driver_name[0..self.driver_name_len];
+    }
+
+    pub fn getDriverInfo(self: *const VkDevice) []const u8 {
+        return self.driver_info[0..self.driver_info_len];
+    }
+
+    /// True when the driver explicitly allows pinning `required` subgroup size in compute shaders.
+    pub fn canRequireSubgroupSize(self: *const VkDevice, required: u32) bool {
+        return required > 0 and
+            self.subgroup_size_control and
+            self.subgroup_required_size_stages_compute and
+            self.subgroup_min_size > 0 and
+            required >= self.subgroup_min_size and
+            required <= self.subgroup_max_size;
+    }
+
+    /// Effective 1D compute workgroup limit considering invocation, X-axis, and subgroup-count caps.
+    pub fn maxComputeWorkgroupSizeX(self: *const VkDevice, subgroup_size: u32) u32 {
+        var limit: u32 = @as(u32, 1) << @intCast(@min(self.max_workgroup_size_log2, 30));
+        if (self.max_compute_work_group_invocations > 0) {
+            limit = @min(limit, self.max_compute_work_group_invocations);
+        }
+        if (self.max_compute_work_group_size[0] > 0) {
+            limit = @min(limit, self.max_compute_work_group_size[0]);
+        }
+        if (subgroup_size > 0 and self.max_compute_workgroup_subgroups > 0) {
+            const max_by_subgroups = std.math.mul(u32, self.max_compute_workgroup_subgroups, subgroup_size) catch std.math.maxInt(u32);
+            limit = @min(limit, max_by_subgroups);
+        }
+        return @max(1, limit);
+    }
+
+    /// Check whether a 1D compute workgroup of `wg_x` invocations fits device limits.
+    pub fn fitsComputeWorkgroupX(self: *const VkDevice, wg_x: u32, required_subgroup_size: u32) bool {
+        if (wg_x == 0) return false;
+        return wg_x <= self.maxComputeWorkgroupSizeX(required_subgroup_size);
     }
 
     /// Format a stable identity tag into `buf`.
