@@ -395,6 +395,7 @@ pub const VkBackendContext = struct {
     almost_ready_fence: vk.Fence = .null_handle,
     pending_exec_fence: vk.Fence = .null_handle,
     multi_device_fences: [instance.GGML_VK_MAX_DEVICES]vk.Fence = @splat(.null_handle),
+    multi_device_fences_pending: u16 = 0,
     multi_device_backends: [instance.GGML_VK_MAX_DEVICES]?*VkBackendContext = @splat(null),
     multi_device_backend_allocs: [instance.GGML_VK_MAX_DEVICES]?std.mem.Allocator = @splat(null),
     multi_device_sched_arena: ?std.heap.ArenaAllocator = null,
@@ -2124,11 +2125,71 @@ fn hasUnresolvedErrorWork(ctx: *const VkBackendContext, has_global_pending_work:
 
 /// Check local and global state before reusing or freeing a backend context.
 fn hasUnresolvedBackendWork(ctx: *const VkBackendContext, has_global_pending_work: bool) bool {
-    const local_work_pending = ctx.fence_pending or ctx.pending_exec_fence != .null_handle or blk: {
+    const local_work_pending = ctx.fence_pending or ctx.multi_device_fences_pending != 0 or ctx.pending_exec_fence != .null_handle or blk: {
         const compute_ctx = ctx.compute_ctx orelse break :blk false;
         break :blk compute_ctx.almost_ready_fence_pending;
     };
     return local_work_pending or has_global_pending_work;
+}
+
+fn shouldRunMultiDeviceAsync(
+    sync_per_submit: bool,
+    force_submit_with_fence: bool,
+    disable_async: bool,
+    trace_nan: bool,
+    trace_graph_output: bool,
+) bool {
+    return !sync_per_submit and
+        !force_submit_with_fence and
+        !disable_async and
+        !trace_nan and
+        !trace_graph_output;
+}
+
+fn drainMultiDeviceFences(root_ctx: *VkBackendContext, timeout_ns: u64) BackendError!void {
+    comptime {
+        if (instance.GGML_VK_MAX_DEVICES > @bitSizeOf(u16)) {
+            @compileError("multi_device_fences_pending requires u16 capacity");
+        }
+    }
+    var mask = root_ctx.multi_device_fences_pending;
+    while (mask != 0) {
+        const dev_idx: usize = @ctz(mask);
+        const bit = @as(u16, 1) << @intCast(dev_idx);
+        mask &= mask - 1;
+
+        const fence = root_ctx.multi_device_fences[dev_idx];
+        const bctx = root_ctx.multi_device_backends[dev_idx] orelse {
+            root_ctx.multi_device_fences_pending &= ~bit;
+            continue;
+        };
+        const dev = bctx.device orelse device_mod.getDevice(dev_idx) orelse return BackendError.NotInitialized;
+        const vkd = dev.vkd orelse return BackendError.NotInitialized;
+        if (fence == .null_handle) {
+            clearAsyncComputePending(bctx, dev);
+            root_ctx.multi_device_fences_pending &= ~bit;
+            continue;
+        }
+
+        const wait_res = vkd.waitForFences(dev.device, &.{fence}, vk.Bool32.true, timeout_ns) catch |err| {
+            if (err == error.DeviceLost) {
+                clearAsyncComputePending(bctx, dev);
+                root_ctx.multi_device_fences_pending &= ~bit;
+                std.log.err("vk multi-device: device lost waiting for async fence on device {}", .{dev_idx});
+                return BackendError.VulkanError;
+            }
+            std.log.err("vk multi-device: async fence wait failed on device {}: {s}", .{ dev_idx, @errorName(err) });
+            return BackendError.SyncFailed;
+        };
+        if (wait_res == .timeout) {
+            std.log.err("vk multi-device: async fence wait timed out on device {}", .{dev_idx});
+            return BackendError.SyncFailed;
+        }
+        clearAsyncComputePending(bctx, dev);
+        root_ctx.multi_device_fences_pending &= ~bit;
+        buffer_context.flushDeferredDestroys(dev.idx);
+        context_mod.queue_command_pools_cleanup(dev, vkd) catch |err| return logAndMapSyncError("multi_device.async_pool_cleanup", dev_idx, err);
+    }
 }
 
 fn markAsyncComputePending(ctx: *VkBackendContext, dev: *device_mod.VkDevice) void {
@@ -2205,6 +2266,16 @@ fn drainBackendBeforeFree(ctx: *VkBackendContext) bool {
         std.log.err("vk backend free: retaining device {} backend context because its Vulkan dispatch is unavailable", .{ctx.device_idx});
         return false;
     };
+
+    if (ctx.multi_device_fences_pending != 0) {
+        drainMultiDeviceFences(ctx, std.math.maxInt(u64)) catch |err| {
+            std.log.err(
+                "vk backend free: retaining device {} backend context after multi-device drain error={s}",
+                .{ ctx.device_idx, @errorName(err) },
+            );
+            return false;
+        };
+    }
 
     const pending_gen = buffer_context.pendingDeviceWorkGen(ctx.device_idx);
     queue_mod.deviceWaitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.device) catch |err| {
@@ -3425,7 +3496,7 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
         return BackendError.SyncFailed;
     }
     const dev = ctx.device orelse return BackendError.NotInitialized;
-    const prev_async_pending = ctx.fence_pending or blk: {
+    const prev_async_pending = ctx.fence_pending or ctx.multi_device_fences_pending != 0 or blk: {
         const c = ctx.compute_ctx orelse break :blk false;
         break :blk c.almost_ready_fence_pending;
     };
@@ -3965,11 +4036,10 @@ pub fn backendGraphCompute(ctx: *VkBackendContext, cgraph_ptr: *anyopaque) Backe
         }
     }
 
-    // Return asynchronously on single-device graphs when supported; bufferRead,
-    // bufferWriteWithSubmitInfo, the next backendGraphCompute, backendSynchronize,
-    // and backendVkFree drain pending work before touching buffers or pools.
-    // Note: multi-device graphs still drain at graph end because `backendSynchronize`
-    // only owns `ctx.fence`, not `multi_device_fences`.
+    // Return asynchronously on single-device and multi-device graphs when supported;
+    // bufferRead, bufferWriteWithSubmitInfo, the next backendGraphCompute,
+    // backendSynchronize, and backendVkFree drain pending work before touching
+    // buffers, fences, or command/descriptor pools.
     if (shouldRunGraphAsync(
         dev.support_async,
         sync_per_submit,
@@ -5537,17 +5607,36 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         }
     }
 
-    // Wait for all devices' last submissions to complete (no queue-idle when fenced).
+    // Either hand fenced multi-device submissions to `root_ctx.multi_device_fences_pending`
+    // for cross-graph async overlap, or drain synchronously when disabled / tracing outputs.
+    const md_run_async = shouldRunMultiDeviceAsync(
+        cfg.sync_per_submit,
+        cfg.submit_with_fence,
+        cfg.disable_async,
+        cfg.trace_nan,
+        env.trace().trace_graph_output,
+    );
+    var md_returned_async = false;
     {
         var it = exec_state.iterator();
         while (it.next()) |entry| {
             const dev_idx = entry.key_ptr.*;
             const st = entry.value_ptr;
             const bctx = per_device.get(dev_idx) orelse continue;
+            const dev = bctx.device orelse return BackendError.NotInitialized;
             if (st.fence_pending) {
-                try waitFenceIfPending(st, bctx, fence_wait_timeout_ns);
+                if (md_run_async and dev.support_async and dev_idx < @bitSizeOf(u16)) {
+                    root_ctx.multi_device_fences_pending |= @as(u16, 1) << @intCast(dev_idx);
+                    markAsyncComputePending(bctx, dev);
+                    st.fence_pending = false;
+                    st.unfenced_pending = false;
+                    st.pending_node_range = null;
+                    st.pending_last_tensor = null;
+                    md_returned_async = true;
+                } else {
+                    try waitFenceIfPending(st, bctx, fence_wait_timeout_ns);
+                }
             } else if (st.unfenced_pending) {
-                const dev = bctx.device orelse return BackendError.NotInitialized;
                 const vkd = dev.vkd orelse return BackendError.NotInitialized;
                 if (dev.compute_queue.queue == .null_handle) return BackendError.NotInitialized;
                 const wait_timer = startPerfTimer(st.track_wait_ns);
@@ -5562,10 +5651,14 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
     }
 
     // Command pools can accumulate command buffers across large graphs; reset after all
-    // in-flight work completes to avoid unbounded growth.
+    // in-flight work completes (pending async devices clean up in `drainMultiDeviceFences`).
     {
         var it = per_device.iterator();
         while (it.next()) |entry| {
+            const dev_idx = entry.key_ptr.*;
+            if (dev_idx < @bitSizeOf(u16) and (root_ctx.multi_device_fences_pending & (@as(u16, 1) << @intCast(dev_idx))) != 0) {
+                continue;
+            }
             const bctx = entry.value_ptr.*;
             const dev = bctx.device orelse continue;
             const vkd = dev.vkd orelse continue;
@@ -5579,11 +5672,12 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
     if (md_trace_perf) {
         const total_ns: u64 = if (md_total_timer) |*tt| tt.read() else 0;
-        std.log.info("vk multi-device perf: total_ms={d:.2} nodes_per_submit={} segments={} switches={}", .{
+        std.log.info("vk multi-device perf: total_ms={d:.2} nodes_per_submit={} segments={} switches={} async={}", .{
             @as(f64, @floatFromInt(total_ns)) / 1_000_000.0,
             nodes_per_submit,
             segment_count,
             switch_count,
+            md_returned_async,
         });
         for (0..instance.GGML_VK_MAX_DEVICES) |dev_idx| {
             const wait_ns: u64 = if (exec_state.get(dev_idx)) |st| st.wait_ns else 0;
@@ -5638,6 +5732,19 @@ pub fn backendSynchronize(ctx: *VkBackendContext) BackendError!void {
     };
     var waited_almost_ready_fence = false;
     var waited_main_fence = false;
+    var waited_multi_device_fences = false;
+
+    if (ctx.multi_device_fences_pending != 0) {
+        const md_fence_timeout_ns: u64 = (cfg_sync.fence_wait_timeout_ms orelse 10_000) * 1_000_000;
+        const wait_timer = startPerfTimer(ctx.trace_graph_perf);
+        try drainMultiDeviceFences(ctx, md_fence_timeout_ns);
+        waited_multi_device_fences = true;
+        if (ctx.trace_graph_perf) {
+            if (wait_timer) |t| {
+                ctx.graph_perf_stats.wait_fence_ns += t.read();
+            }
+        }
+    }
 
     if (ctx.compute_ctx) |compute_ctx| {
         if (ctx.almost_ready_fence != .null_handle and compute_ctx.almost_ready_fence_pending) {
@@ -5714,6 +5821,13 @@ pub fn backendSynchronize(ctx: *VkBackendContext) BackendError!void {
                 }
             }
         }
+        try finishSynchronizeCleanup(ctx, dev, vkd);
+        clearAsyncComputePending(ctx, dev);
+        synchronize_completed = true;
+        return;
+    }
+
+    if (waited_multi_device_fences and !waited_main_fence and !waited_almost_ready_fence and !(ctx.fence != .null_handle and ctx.fence_pending)) {
         try finishSynchronizeCleanup(ctx, dev, vkd);
         clearAsyncComputePending(ctx, dev);
         synchronize_completed = true;
@@ -5861,6 +5975,20 @@ test "backend: async_compute_in_flight refcount isolates contexts on one device"
 
     clearAsyncComputePending(&ctx_b, &dev);
     try std.testing.expectEqual(@as(u32, 0), dev.async_compute_in_flight.load(.acquire));
+}
+
+test "backend: shouldRunMultiDeviceAsync honors sync and trace guards" {
+    try std.testing.expect(shouldRunMultiDeviceAsync(false, false, false, false, false));
+    try std.testing.expect(!shouldRunMultiDeviceAsync(true, false, false, false, false));
+    try std.testing.expect(!shouldRunMultiDeviceAsync(false, true, false, false, false));
+    try std.testing.expect(!shouldRunMultiDeviceAsync(false, false, true, false, false));
+    try std.testing.expect(!shouldRunMultiDeviceAsync(false, false, false, true, false));
+    try std.testing.expect(!shouldRunMultiDeviceAsync(false, false, false, false, true));
+
+    var ctx: VkBackendContext = .{};
+    try std.testing.expect(!hasUnresolvedBackendWork(&ctx, false));
+    ctx.multi_device_fences_pending = 1 << 1;
+    try std.testing.expect(hasUnresolvedBackendWork(&ctx, false));
 }
 
 test "backend: shouldRunGraphAsync enables cross-graph async when safe" {
