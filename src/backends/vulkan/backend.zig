@@ -2834,6 +2834,12 @@ fn shouldScheduleGraphNode(node: *const ggml_root.ggml_tensor_struct, has_vulkan
     return !isEmptyGraphNode(node) and (node.buffer != null or has_vulkan_owner);
 }
 
+fn isSchedulableGraphNode(node: *ggml_root.ggml_tensor_struct) bool {
+    if (isEmptyGraphNode(node)) return false;
+    if (node.buffer != null) return true;
+    return buffer_context.getTensorDeviceIdx(node) != null;
+}
+
 fn nodeNeedsOwnerAwareScheduling(
     node: *const ggml_root.ggml_tensor_struct,
     owner_idx: ?usize,
@@ -4499,6 +4505,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
     const guessDeviceForNode = struct {
         fn call(
             allocator: std.mem.Allocator,
+            layer_cache: *std.AutoHashMap(u32, ?usize),
             node: *const ggml_mod.ggml_tensor_struct,
             current_dev: ?usize,
             root_dev: usize,
@@ -4516,24 +4523,24 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             // Use weight names when present to avoid being misled by residual tensors that
             // are still owned by the previous device.
             const pickLayerDeviceFromNames = struct {
-                fn call(inner_alloc: std.mem.Allocator, n: *const ggml_mod.ggml_tensor_struct) ?usize {
+                fn call(inner_alloc: std.mem.Allocator, inner_cache: *std.AutoHashMap(u32, ?usize), n: *const ggml_mod.ggml_tensor_struct) ?usize {
                     // 1) Prefer weights (best proxy for the layer boundary and placement).
                     for (n.src) |src_opt| {
                         const src_t = src_opt orelse continue;
                         const src_name = tensorNameSlice(src_t);
                         if (!std.mem.endsWith(u8, src_name, ".weight")) continue;
-                        if (buffer_context.predictDeviceForTensorByName(inner_alloc, src_t)) |idx| return idx;
+                        if (buffer_context.predictDeviceForTensorByNameCached(inner_alloc, inner_cache, src_t)) |idx| return idx;
                     }
 
                     // 2) Fall back to destination name.
-                    if (buffer_context.predictDeviceForTensorByName(inner_alloc, n)) |idx| return idx;
+                    if (buffer_context.predictDeviceForTensorByNameCached(inner_alloc, inner_cache, n)) |idx| return idx;
 
                     // 3) Finally, try any non-weight source name (`.weight` sources were checked in step 1).
                     for (n.src) |src_opt| {
                         const src_t = src_opt orelse continue;
                         const src_name = tensorNameSlice(src_t);
                         if (std.mem.endsWith(u8, src_name, ".weight")) continue;
-                        if (buffer_context.predictDeviceForTensorByName(inner_alloc, src_t)) |idx| return idx;
+                        if (buffer_context.predictDeviceForTensorByNameCached(inner_alloc, inner_cache, src_t)) |idx| return idx;
                     }
 
                     return null;
@@ -4543,12 +4550,12 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             // Weight-dominated ops: prefer executing where the largest operand (usually the weight)
             // already lives, unless layer hints say otherwise.
             if (node.op == .MUL_MAT or node.op == .GET_ROWS) {
-                if (pickLayerDeviceFromNames(allocator, node)) |idx| return idx;
+                if (pickLayerDeviceFromNames(allocator, layer_cache, node)) |idx| return idx;
                 if (pickLargestSourceDevice(node)) |idx| return idx;
                 return chosen;
             }
 
-            if (pickLayerDeviceFromNames(allocator, node)) |idx| return idx;
+            if (pickLayerDeviceFromNames(allocator, layer_cache, node)) |idx| return idx;
 
             // Without a layer hint, avoid switching devices once we have started a segment.
             // This keeps whole compute "islands" together and relies on migration to bring
@@ -4569,6 +4576,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
     var seg_prefetch = std.ArrayList(*Tensor).empty;
     var seg_seen = std.AutoHashMap(*Tensor, void).init(arena_alloc);
     var seg_produced = std.AutoHashMap(*Tensor, void).init(arena_alloc);
+    var layer_dev_cache = std.AutoHashMap(u32, ?usize).init(arena_alloc);
     var current_buf_ctx: ?*buffer_context.BufferContext = null;
     defer if (current_backend) |last_b| {
         if (last_b.compute_ctx) |last_c| last_c.active_buf_ctx = null;
@@ -4579,12 +4587,12 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
     var i: usize = 0;
     while (i < n_nodes) : (i += 1) {
         const t = cgraph.graph.nodes[i];
-        if (!shouldScheduleGraphNode(t, buffer_context.getTensorDeviceIdx(t) != null)) continue;
+        if (!isSchedulableGraphNode(t)) continue;
 
         const node_device_idx: usize = if (current_device != null and i < seg_end)
             current_device.?
         else
-            guessDeviceForNode(sched_alloc, t, current_device, root_ctx.device_idx);
+            guessDeviceForNode(sched_alloc, &layer_dev_cache, t, current_device, root_ctx.device_idx);
         const backend_ctx = try getBackend(&per_device, node_device_idx, root_ctx, sched_alloc);
 
         var need_prefetch = false;
@@ -4705,17 +4713,18 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             // so cross-device migrations execute in one submit per source device instead of
             // one synchronous round-trip per node.
             const prefetch_timer = startPerfTimer(md_trace_perf);
+            var seg_producer_wait_ns: u64 = 0;
+            var seg_producer_wait_mask: u16 = 0;
             seg_prefetch.clearRetainingCapacity();
             var seg_j: usize = i;
             while (seg_j < n_nodes) : (seg_j += 1) {
                 const seg_t = cgraph.graph.nodes[seg_j];
                 if (seg_j != i) {
-                    if (!shouldScheduleGraphNode(seg_t, buffer_context.getTensorDeviceIdx(seg_t) != null)) continue;
-                    const seg_dev_idx = guessDeviceForNode(sched_alloc, seg_t, node_device_idx, root_ctx.device_idx);
+                    if (!isSchedulableGraphNode(seg_t)) continue;
+                    const seg_dev_idx = guessDeviceForNode(sched_alloc, &layer_dev_cache, seg_t, node_device_idx, root_ctx.device_idx);
                     if (seg_dev_idx != node_device_idx) break;
                 }
 
-                var producer_wait_mask: u16 = 0;
                 if (buffer_context.beginOwnerRead()) |*reader_val| {
                     var reader = reader_val.*;
                     defer reader.end();
@@ -4724,6 +4733,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                         if (hasZeroExtent(src_t)) continue;
                         const src_base = if (src_t.view_src == null) src_t else buffer_context.tensorBaseGlobal(src_t);
                         if (seg_produced.contains(src_t) or (src_base != src_t and seg_produced.contains(src_base))) continue;
+                        if (seg_seen.contains(src_base)) continue;
                         const src_dev_idx = reader.getDeviceIdxBase(src_base);
                         if (!shouldPrepareGraphInput(src_t, src_dev_idx != null)) continue;
 
@@ -4737,26 +4747,28 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                                     continue;
                                 }
                             } else if (src_base.data == null and src_dev < @bitSizeOf(u16)) {
-                                producer_wait_mask |= @as(u16, 1) << @intCast(src_dev);
+                                seg_producer_wait_mask |= @as(u16, 1) << @intCast(src_dev);
                             }
                         }
-                        const gop = seg_seen.getOrPut(src_base) catch return BackendError.OutOfMemory;
-                        if (!gop.found_existing) {
-                            seg_prefetch.append(arena_alloc, src_base) catch return BackendError.OutOfMemory;
-                        }
-                    }
-                }
-                while (producer_wait_mask != 0) {
-                    const src_dev: usize = @ctz(producer_wait_mask);
-                    producer_wait_mask &= producer_wait_mask - 1;
-                    if (per_device.get(src_dev)) |producer_backend| {
-                        const producer_state = try ensureDeviceFence(&exec_state, root_ctx, producer_backend);
-                        try waitFenceIfPending(producer_state, producer_backend, fence_wait_timeout_ns);
+                        seg_seen.put(src_base, {}) catch return BackendError.OutOfMemory;
+                        seg_prefetch.append(arena_alloc, src_base) catch return BackendError.OutOfMemory;
                     }
                 }
                 seg_produced.put(seg_t, {}) catch return BackendError.OutOfMemory;
             }
             seg_end = seg_j;
+            if (seg_producer_wait_mask != 0) {
+                const producer_wait_timer = startPerfTimer(md_trace_perf);
+                while (seg_producer_wait_mask != 0) {
+                    const src_dev: usize = @ctz(seg_producer_wait_mask);
+                    seg_producer_wait_mask &= seg_producer_wait_mask - 1;
+                    if (per_device.get(src_dev)) |producer_backend| {
+                        const producer_state = try ensureDeviceFence(&exec_state, root_ctx, producer_backend);
+                        try waitFenceIfPending(producer_state, producer_backend, fence_wait_timeout_ns);
+                    }
+                }
+                if (producer_wait_timer) |*wt| seg_producer_wait_ns = wt.read();
+            }
             if (seg_prefetch.items.len != 0) {
                 const seg_did_transfer = buffer_context.ensureTensorsOnDeviceBatch(prefetch_compute.allocator, seg_prefetch.items, node_device_idx, &runtime_uploaded) catch |err| {
                     std.log.err(
@@ -4768,7 +4780,9 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                 if (seg_did_transfer) pending_transfer_barrier = true;
             }
             if (prefetch_timer) |*pt| {
-                if (node_device_idx < md_prefetch_ns.len) md_prefetch_ns[node_device_idx] +|= pt.read();
+                // Fence waits are already accounted under `wait_ns` on each producer device.
+                const prefetch_cpu_ns = pt.read() -| seg_producer_wait_ns;
+                if (node_device_idx < md_prefetch_ns.len) md_prefetch_ns[node_device_idx] +|= prefetch_cpu_ns;
             }
         }
 
@@ -4841,7 +4855,7 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             var fuse_node_idx: usize = 0;
             while (fuse_node_idx <= fused_extra and (i + fuse_node_idx) < n_nodes) : (fuse_node_idx += 1) {
                 const node_t = cgraph.graph.nodes[i + fuse_node_idx];
-                if (fuse_node_idx != 0 and !shouldScheduleGraphNode(node_t, buffer_context.getTensorDeviceIdx(node_t) != null)) continue;
+                if (fuse_node_idx != 0 and !isSchedulableGraphNode(node_t)) continue;
 
                 for (node_t.src) |src_opt| {
                     const src_t = src_opt orelse continue;

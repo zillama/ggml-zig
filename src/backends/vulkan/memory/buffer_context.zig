@@ -1554,11 +1554,12 @@ pub const BufferContext = struct {
     pub fn getTensorBufferAndOffset(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) ?TensorBufferAndOffset {
         if (tensor.view_src == null) {
             const buf = self.buffers.get(tensor) orelse return null;
-            return .{ .buf = buf, .offset = self.offsets.get(tensor) orelse 0 };
+            const offset: u64 = if (self.offsets.count() == 0) 0 else self.offsets.get(tensor) orelse 0;
+            return .{ .buf = buf, .offset = offset };
         }
         const resolved = resolveTensorBaseAndAncestorOffset(tensor) orelse return null;
         const buf = self.buffers.get(resolved.base) orelse return null;
-        const base_off = self.offsets.get(resolved.base) orelse 0;
+        const base_off: u64 = if (self.offsets.count() == 0) 0 else self.offsets.get(resolved.base) orelse 0;
         const offset = std.math.add(u64, base_off, resolved.ancestor_offs) catch {
             std.log.warn("BufferContext: tensor offset overflow (base_off={} ancestor_offs={})", .{ base_off, resolved.ancestor_offs });
             return null;
@@ -1581,7 +1582,7 @@ pub const BufferContext = struct {
         // `getTensorOffset(t) + t.view_offs` yields the correct absolute byte
         // offset within the underlying Vulkan buffer.
         const resolved = resolveTensorBaseAndAncestorOffset(tensor) orelse return 0;
-        const base_off = self.offsets.get(resolved.base) orelse 0;
+        const base_off: u64 = if (self.offsets.count() == 0) 0 else self.offsets.get(resolved.base) orelse 0;
         return std.math.add(u64, base_off, resolved.ancestor_offs) catch {
             std.log.warn("BufferContext: tensor offset overflow (base_off={} ancestor_offs={})", .{ base_off, resolved.ancestor_offs });
             return 0;
@@ -1671,13 +1672,8 @@ pub const BufferContext = struct {
         const zero_enabled = !snap_zero.config.disable_alloc_zero or force_zero;
         const should_zero = zero_enabled and (force_zero or (tensor.data == null));
 
-        // Register buffer
+        // Register buffer (offsets defaults to 0; skip map insert to avoid per-lookup hashing).
         self.buffers.put(base, buf) catch |err| {
-            buffer.destroyBuffer(self.allocator, buf);
-            return err;
-        };
-        self.offsets.put(base, 0) catch |err| {
-            _ = self.buffers.remove(base);
             buffer.destroyBuffer(self.allocator, buf);
             return err;
         };
@@ -1685,7 +1681,6 @@ pub const BufferContext = struct {
         if (should_zero) {
             // Batch fills and wait once per device by deferring.
             self.deferred_zero.append(self.allocator, base) catch {
-                _ = self.offsets.remove(base);
                 _ = self.buffers.remove(base);
                 buffer.destroyBuffer(self.allocator, buf);
                 return BufferContextError.OutOfMemory;
@@ -2219,7 +2214,7 @@ pub const BufferContext = struct {
             self.total_allocated -= buf.size;
             buffer.destroyBuffer(self.allocator, buf);
         }
-        _ = self.offsets.remove(base);
+        if (self.offsets.count() != 0) _ = self.offsets.remove(base);
         self.clearParamUploaded(base);
     }
 
@@ -2237,7 +2232,7 @@ pub const BufferContext = struct {
             self.total_allocated -= buf.size;
             self.deferDestroyBuffer(buf);
         }
-        _ = self.offsets.remove(base);
+        if (self.offsets.count() != 0) _ = self.offsets.remove(base);
         self.clearParamUploaded(base);
     }
 
@@ -2326,11 +2321,6 @@ pub const BufferContext = struct {
         };
 
         self.buffers.put(base, buf) catch |err| {
-            self.recycleOrDestroyBuffer(buf);
-            return err;
-        };
-        self.offsets.put(base, 0) catch |err| {
-            _ = self.buffers.remove(base);
             self.recycleOrDestroyBuffer(buf);
             return err;
         };
@@ -3427,7 +3417,7 @@ fn lookupBufferLocationInCtx(
     ancestor_offs: u64,
 ) ?TensorBufferLocation {
     const buf = ctx_ptr.buffers.get(base) orelse return null;
-    const base_off = ctx_ptr.offsets.get(base) orelse 0;
+    const base_off: u64 = if (ctx_ptr.offsets.count() == 0) 0 else ctx_ptr.offsets.get(base) orelse 0;
     const offset = std.math.add(u64, base_off, ancestor_offs) catch {
         std.log.warn("BufferContext: tensor offset overflow on device {} (base_off={} ancestor_offs={})", .{ dev_idx, base_off, ancestor_offs });
         return null;
@@ -4025,6 +4015,21 @@ pub fn predictDeviceForTensorByName(allocator: std.mem.Allocator, tensor: *const
     const name = tensorNameSliceGlobal(tensor);
     const layer_idx = layer_split.parseLayerIndexFromTensorName(name) orelse return null;
     return predictDeviceForLayer(allocator, layer_idx);
+}
+
+/// Per-graph cached wrapper around `predictDeviceForTensorByName` to avoid locking
+/// `global_mutex` and re-parsing split specs on every operand of every node.
+pub fn predictDeviceForTensorByNameCached(
+    allocator: std.mem.Allocator,
+    cache: *std.AutoHashMap(u32, ?usize),
+    tensor: *const ggml.ggml_tensor_struct,
+) ?usize {
+    const name = tensorNameSliceGlobal(tensor);
+    const layer_idx = layer_split.parseLayerIndexFromTensorName(name) orelse return null;
+    if (cache.get(layer_idx)) |cached| return cached;
+    const predicted = predictDeviceForLayer(allocator, layer_idx);
+    cache.put(layer_idx, predicted) catch {};
+    return predicted;
 }
 
 fn getContextByDeviceIdx(device_idx: usize) ?*BufferContext {
@@ -4786,6 +4791,9 @@ test "BufferContext: getTensorBufferAndOffset walks chained views once" {
 
     var dummy_buf: buffer.VkBuffer = undefined;
     try ctx.buffers.put(&base, &dummy_buf);
+    const zero_got = ctx.getTensorBufferAndOffset(&base) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 0), zero_got.offset);
+    try std.testing.expectEqual(@as(usize, 0), ctx.offsets.count());
     try ctx.offsets.put(&base, 128);
 
     const got = ctx.getTensorBufferAndOffset(&leaf) orelse return error.TestUnexpectedResult;
