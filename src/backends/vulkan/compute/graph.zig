@@ -1051,7 +1051,7 @@ pub fn buildGraph(
     }
 
     // Reuse validated buffer infos resolved during hazard tracking inside op dispatch.
-    op_helpers.beginBufferInfoCache(dispatch_dev);
+    op_helpers.beginBufferInfoCache(dispatch_dev, ctx.active_buf_ctx);
     defer op_helpers.resetBufferInfoCache();
     if (!dispatch_dev.trace_buffers) {
         var gi: usize = 0;

@@ -4875,6 +4875,9 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
     var to_ensure = std.ArrayList(*Tensor).empty;
     var seg_prefetch = std.ArrayList(*Tensor).empty;
+    var deferred_migrations: buffer_context.DeferredMigrationBatch = .{};
+    defer deferred_migrations.deinit(arena_alloc);
+    var deferred_producer_wait_mask: u16 = 0;
     var seg_seen = std.AutoHashMap(*Tensor, void).init(arena_alloc);
     var seg_produced = std.AutoHashMap(*Tensor, void).init(arena_alloc);
     var layer_dev_cache = std.AutoHashMap(u32, ?usize).init(arena_alloc);
@@ -4884,6 +4887,75 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
     };
     var seg_end: usize = 0;
     var pending_transfer_barrier = false;
+
+    const pollProducerMaskReady = struct {
+        fn call(
+            states: *std.AutoHashMap(usize, DeviceExecState),
+            devs: *const std.AutoHashMap(usize, *VkBackendContext),
+            mask: *u16,
+        ) bool {
+            var remaining = mask.*;
+            while (remaining != 0) {
+                const src_dev: usize = @ctz(remaining);
+                const bit = @as(u16, 1) << @intCast(src_dev);
+                remaining &= remaining - 1;
+                const st = states.getPtr(src_dev) orelse {
+                    mask.* &= ~bit;
+                    continue;
+                };
+                if (!st.fence_pending) {
+                    mask.* &= ~bit;
+                    continue;
+                }
+                const producer_backend = devs.get(src_dev) orelse continue;
+                const producer_dev = producer_backend.device orelse continue;
+                const producer_vkd = producer_dev.vkd orelse continue;
+                const status = producer_vkd.getFenceStatus(producer_dev.device, st.fence) catch return true;
+                if (status == .success) {
+                    st.fence_pending = false;
+                    st.unfenced_pending = false;
+                    st.pending_node_range = null;
+                    st.pending_last_tensor = null;
+                    buffer_context.flushDeferredDestroys(producer_dev.idx);
+                    mask.* &= ~bit;
+                } else if (status == .not_ready) {
+                    return false;
+                } else {
+                    return true;
+                }
+            }
+            return mask.* == 0;
+        }
+    }.call;
+
+    const flushDeferredProducers = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            states: *std.AutoHashMap(usize, DeviceExecState),
+            devs: *const std.AutoHashMap(usize, *VkBackendContext),
+            root: *VkBackendContext,
+            timeout_ns: u64,
+            mask: *u16,
+            batch: *buffer_context.DeferredMigrationBatch,
+        ) BackendError!void {
+            var m = mask.*;
+            while (m != 0) {
+                const src_dev: usize = @ctz(m);
+                m &= m - 1;
+                if (devs.get(src_dev)) |producer_backend| {
+                    const producer_state = try ensureDeviceFence(states, root, producer_backend);
+                    try waitFenceIfPending(producer_state, producer_backend, timeout_ns);
+                }
+            }
+            mask.* = 0;
+            if (!batch.isEmpty()) {
+                _ = buffer_context.executeDeferredMigrations(alloc, batch) catch |err| {
+                    std.log.err("vk multi-device: deferred migration failed error={s}", .{@errorName(err)});
+                    return mapMultiDeviceFailure(err);
+                };
+            }
+        }
+    }.call;
 
     var i: usize = 0;
     while (i < n_nodes) : (i += 1) {
@@ -4923,6 +4995,9 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
             // Flush previous device submission (without queue idle).
             if (current_backend) |prev_backend| {
+                if (deferred_producer_wait_mask != 0 or !deferred_migrations.isEmpty()) {
+                    try flushDeferredProducers(arena_alloc, &exec_state, &per_device, root_ctx, fence_wait_timeout_ns, &deferred_producer_wait_mask, &deferred_migrations);
+                }
                 if (prev_backend.compute_ctx) |prev_compute| {
                     if (md_trace_perf) {
                         addBuildPhaseStats(&md_perf_summary.build_phases, prev_compute.build_phase_stats);
@@ -5069,27 +5144,47 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
                 seg_reader = null;
             }
             seg_end = seg_j;
+            const active_for_policy = active_for_prefetch.device orelse return BackendError.NotInitialized;
+            const allow_record_ahead = active_for_policy.support_async and !cfg.sync_per_submit and !cfg.submit_with_fence;
             if (seg_producer_wait_mask != 0) {
-                const producer_wait_timer = startPerfTimer(md_trace_perf);
-                while (seg_producer_wait_mask != 0) {
-                    const src_dev: usize = @ctz(seg_producer_wait_mask);
-                    seg_producer_wait_mask &= seg_producer_wait_mask - 1;
-                    if (per_device.get(src_dev)) |producer_backend| {
-                        const producer_state = try ensureDeviceFence(&exec_state, root_ctx, producer_backend);
-                        try waitFenceIfPending(producer_state, producer_backend, fence_wait_timeout_ns);
+                if (allow_record_ahead) {
+                    deferred_producer_wait_mask |= seg_producer_wait_mask;
+                } else {
+                    const producer_wait_timer = startPerfTimer(md_trace_perf);
+                    while (seg_producer_wait_mask != 0) {
+                        const src_dev: usize = @ctz(seg_producer_wait_mask);
+                        seg_producer_wait_mask &= seg_producer_wait_mask - 1;
+                        if (per_device.get(src_dev)) |producer_backend| {
+                            const producer_state = try ensureDeviceFence(&exec_state, root_ctx, producer_backend);
+                            try waitFenceIfPending(producer_state, producer_backend, fence_wait_timeout_ns);
+                        }
                     }
+                    if (producer_wait_timer) |*wt| seg_producer_wait_ns = wt.read();
                 }
-                if (producer_wait_timer) |*wt| seg_producer_wait_ns = wt.read();
             }
             if (seg_prefetch.items.len != 0) {
-                const seg_did_transfer = buffer_context.ensureTensorsOnDeviceBatch(prefetch_compute.allocator, seg_prefetch.items, node_device_idx, &runtime_uploaded) catch |err| {
-                    std.log.err(
-                        "vk multi-device: segment input prefetch failed at node={} device={} inputs={} error={s}",
-                        .{ i, node_device_idx, seg_prefetch.items.len, @errorName(err) },
-                    );
-                    return mapMultiDeviceFailure(err);
-                };
-                if (seg_did_transfer) pending_transfer_barrier = true;
+                if (allow_record_ahead and deferred_producer_wait_mask != 0) {
+                    const deferred_before = deferred_migrations.entries.items.len;
+                    const seg_did_transfer = buffer_context.ensureTensorsOnDeviceBatchDeferred(prefetch_compute.allocator, arena_alloc, seg_prefetch.items, node_device_idx, &runtime_uploaded, &deferred_migrations) catch |err| {
+                        std.log.err(
+                            "vk multi-device: segment input prefetch failed at node={} device={} inputs={} error={s}",
+                            .{ i, node_device_idx, seg_prefetch.items.len, @errorName(err) },
+                        );
+                        return mapMultiDeviceFailure(err);
+                    };
+                    if (seg_did_transfer or deferred_migrations.entries.items.len > deferred_before) {
+                        pending_transfer_barrier = true;
+                    }
+                } else {
+                    const seg_did_transfer = buffer_context.ensureTensorsOnDeviceBatch(prefetch_compute.allocator, seg_prefetch.items, node_device_idx, &runtime_uploaded) catch |err| {
+                        std.log.err(
+                            "vk multi-device: segment input prefetch failed at node={} device={} inputs={} error={s}",
+                            .{ i, node_device_idx, seg_prefetch.items.len, @errorName(err) },
+                        );
+                        return mapMultiDeviceFailure(err);
+                    };
+                    if (seg_did_transfer) pending_transfer_barrier = true;
+                }
             }
             if (prefetch_timer) |*pt| {
                 // Fence waits are already accounted under `wait_ns` on each producer device.
@@ -5118,6 +5213,25 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
             @as(usize, @intCast(compute_ctx.num_additional_fused_ops));
 
         const prep_timer = startPerfTimer(md_trace_perf);
+        // If a node writes in-place to a tensor whose cross-device migration is
+        // still deferred, drain producers and copy first so owner tracking stays exact.
+        if (!deferred_migrations.isEmpty()) {
+            var needs_flush = deferred_migrations.containsBase(buffer_context.tensorBaseGlobal(t));
+            if (!needs_flush and fused_extra > 0) {
+                var extra_chk: usize = 0;
+                while (extra_chk < fused_extra and (i + 1 + extra_chk) < n_nodes) : (extra_chk += 1) {
+                    const extra_t = cgraph.graph.nodes[i + 1 + extra_chk];
+                    if (hasZeroExtent(extra_t)) continue;
+                    if (deferred_migrations.containsBase(buffer_context.tensorBaseGlobal(extra_t))) {
+                        needs_flush = true;
+                        break;
+                    }
+                }
+            }
+            if (needs_flush) {
+                try flushDeferredProducers(arena_alloc, &exec_state, &per_device, root_ctx, fence_wait_timeout_ns, &deferred_producer_wait_mask, &deferred_migrations);
+            }
+        }
         // Ensure destination buffers exist on the active device for this fused group.
         // Without this, `getBufferInfo()` can return `.null_handle` and the graph
         // builder/dispatch path can fail with InvalidTensor.
@@ -5325,6 +5439,24 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
         }
 
         if ((reached_batch or is_end) and has_work) {
+            if (!is_end and (deferred_producer_wait_mask != 0 or !deferred_migrations.isEmpty())) {
+                if (!pollProducerMaskReady(&exec_state, &per_device, &deferred_producer_wait_mask)) {
+                    // Producer device is still executing: keep recording the next chunk
+                    // into the same VkContext so all recorded command buffers submit
+                    // back-to-back once the producer signals.
+                    context_mod.ctx_begin(vkctx, dev.device, vkd) catch |err| return logAndMapVulkanError("multi_device.batch.ctx_begin_deferred", active_backend.device_idx, err);
+                    submitted_nodes = 0;
+                    i += @intCast(compute_ctx.num_additional_fused_ops);
+                    compute_ctx.num_additional_fused_ops = 0;
+                    compute_ctx.fused_ops_write_mask = 0;
+                    continue;
+                }
+                if (!deferred_migrations.isEmpty()) {
+                    try flushDeferredProducers(arena_alloc, &exec_state, &per_device, root_ctx, fence_wait_timeout_ns, &deferred_producer_wait_mask, &deferred_migrations);
+                }
+            } else if (deferred_producer_wait_mask != 0 or !deferred_migrations.isEmpty()) {
+                try flushDeferredProducers(arena_alloc, &exec_state, &per_device, root_ctx, fence_wait_timeout_ns, &deferred_producer_wait_mask, &deferred_migrations);
+            }
             context_mod.ctx_end(vkctx, vkd) catch |err| return logAndMapVulkanError("multi_device.batch.ctx_end", active_backend.device_idx, err);
             const st = try ensureDeviceFence(&exec_state, root_ctx, active_backend);
             const node_range = SubmittedNodeRange{
@@ -5364,6 +5496,9 @@ fn backendGraphComputeMultiDevice(root_ctx: *VkBackendContext, cgraph: *const @i
 
     // Flush any remaining recorded or unfenced work on the final segment (e.g. when the
     // trailing graph nodes are non-schedulable views or empty ops).
+    if (deferred_producer_wait_mask != 0 or !deferred_migrations.isEmpty()) {
+        try flushDeferredProducers(arena_alloc, &exec_state, &per_device, root_ctx, fence_wait_timeout_ns, &deferred_producer_wait_mask, &deferred_migrations);
+    }
     if (current_backend) |last_backend| {
         const last_has_unfenced = if (exec_state.getPtr(last_backend.device_idx)) |st| st.unfenced_pending else false;
         if (has_work or last_has_unfenced) {

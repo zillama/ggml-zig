@@ -900,18 +900,23 @@ const CachedDescriptorEntry = struct {
 
 const max_cached_descriptors = 64;
 threadlocal var tls_desc_cache_dev: ?*device_mod.VkDevice = null;
+threadlocal var tls_desc_buf_ctx: ?*buffer_context.BufferContext = null;
 threadlocal var tls_desc_cache_len: usize = 0;
 threadlocal var tls_desc_cache: [max_cached_descriptors]CachedDescriptorEntry = undefined;
 
 /// Starts a dispatch-scoped descriptor-info cache for `dev` (disabled when `trace_buffers` is on).
-pub fn beginBufferInfoCache(dev: *device_mod.VkDevice) void {
+/// `buf_ctx` is retained even with `trace_buffers` so deferred cross-device migrations can
+/// resolve destination buffers allocated on `dev` before ownership switches.
+pub fn beginBufferInfoCache(dev: *device_mod.VkDevice, buf_ctx: ?*buffer_context.BufferContext) void {
     tls_desc_cache_dev = if (dev.trace_buffers) null else dev;
+    tls_desc_buf_ctx = buf_ctx;
     tls_desc_cache_len = 0;
 }
 
 /// Clears the dispatch-scoped descriptor-info cache (must be paired via `defer`).
 pub fn resetBufferInfoCache() void {
     tls_desc_cache_dev = null;
+    tls_desc_buf_ctx = null;
     tls_desc_cache_len = 0;
 }
 
@@ -952,7 +957,16 @@ pub fn getBufferInfo(t: *const graph.GgmlTensor, dev: *device_mod.VkDevice) vk.D
         }
     };
     const mutable_t: *graph.GgmlTensor = @constCast(t);
-    const loc = buffer_context.getTensorBufferLocation(mutable_t) orelse {
+    const active_loc: ?buffer_context.TensorBufferLocation = if (tls_desc_buf_ctx) |bctx| blk: {
+        if (bctx.device.idx != dev.idx) break :blk null;
+        const resolved = bctx.getTensorBufferAndOffset(mutable_t) orelse break :blk null;
+        break :blk .{
+            .device_idx = dev.idx,
+            .buf = resolved.buf,
+            .base_offset = resolved.offset,
+        };
+    } else null;
+    const loc = active_loc orelse buffer_context.getTensorBufferLocation(mutable_t) orelse {
         std.log.err("Vulkan descriptor lookup: tensor='{s}' has no Vulkan owner; dispatch device={}", .{ NameHelper.slice(t), dev.idx });
         return invalidBufferInfo();
     };
