@@ -61,6 +61,10 @@ fn pipelineHasFullOutputTiles(p: ?*pipeline.VkPipeline, m: u32, n: u32) bool {
     return tile_m > 0 and tile_n > 0 and m % tile_m == 0 and n % tile_n == 0;
 }
 
+fn mulMatAllowsF16Acc(dst: *const graph.GgmlTensor) bool {
+    return dst.op_params[0] != @backingInt(@import("../../../../types.zig").ggml_prec.F32);
+}
+
 // Limit verbose p021 tracing to keep logs readable.
 var g_p021_trace_counter = std.atomic.Value(u32).init(0);
 // Limit p021 selection tracing (can otherwise spam heavily during decode).
@@ -956,6 +960,7 @@ fn canDispatchMulMatIdSingleSlot(
         ) != null;
     }
 
+    const allow_f16acc = mulMatAllowsF16Acc(dst);
     const direct_pipeline = getPipelineForMulMatId(
         ctx,
         src0_type,
@@ -963,40 +968,36 @@ fn canDispatchMulMatIdSingleSlot(
         @intCast(src0.dims[1]),
         @intCast(slot_ids.dims[1]),
         @intCast(slot_src1.dims[0]),
-    );
-    const quantized_pipeline = getPipelineForMulMatId(
-        ctx,
-        src0_type,
-        .q8_1,
-        @intCast(src0.dims[1]),
-        @intCast(slot_ids.dims[1]),
-        @intCast(slot_src1.dims[0]),
+        allow_f16acc,
     );
     const global_buf_ctx = buffer_context.getGlobalContext();
-
-    if (global_buf_ctx != null and
+    const wants_quantize_y = global_buf_ctx != null and
         shouldUseMulMatIdQuantizeY(dev, src0_type, @intCast(src0.dims[1]), &slot_src1, src1_type, dst_type) and
+        getPipelineForQuantizeQ8_1(ctx) != null;
+    const quantized_pipeline = if (wants_quantize_y)
+        getPipelineForMulMatId(
+            ctx,
+            src0_type,
+            .q8_1,
+            @intCast(src0.dims[1]),
+            @intCast(slot_ids.dims[1]),
+            @intCast(slot_src1.dims[0]),
+            false,
+        )
+    else
+        null;
+
+    if (wants_quantize_y and
         quantized_pipeline != null and
-        pipelineHasFullOutputTiles(quantized_pipeline, @intCast(src0.dims[1]), @intCast(slot_ids.dims[1])) and
-        getPipelineForQuantizeQ8_1(ctx) != null)
+        pipelineHasFullOutputTiles(quantized_pipeline, @intCast(src0.dims[1]), @intCast(slot_ids.dims[1])))
     {
         return true;
     }
 
-    const can_copy_to_f16 = getPipelineForCopy(ctx, src1_type, .f16) != null;
-    const staged_f16_pipeline = if (can_copy_to_f16)
-        getPipelineForMulMatId(
-            ctx,
-            src0_type,
-            .f16,
-            @intCast(src0.dims[1]),
-            @intCast(slot_ids.dims[1]),
-            @intCast(slot_src1.dims[0]),
-        )
-    else
-        null;
-    const can_copy_to_bf16 = getPipelineForCopy(ctx, src1_type, .bf16) != null;
-    const staged_bf16_pipeline = if (can_copy_to_bf16)
+    const wants_bf16_stage = global_buf_ctx != null and
+        shouldStageMulMatIdSrc1ToBf16(src0_type, &slot_src1, src1_type, true) and
+        getPipelineForCopy(ctx, src1_type, .bf16) != null;
+    const staged_bf16_pipeline = if (wants_bf16_stage)
         getPipelineForMulMatId(
             ctx,
             src0_type,
@@ -1004,26 +1005,30 @@ fn canDispatchMulMatIdSingleSlot(
             @intCast(src0.dims[1]),
             @intCast(slot_ids.dims[1]),
             @intCast(slot_src1.dims[0]),
+            false,
         )
     else
         null;
-
-    if (global_buf_ctx != null and shouldStageMulMatIdSrc1ToBf16(
-        src0_type,
-        &slot_src1,
-        src1_type,
-        staged_bf16_pipeline != null,
-    )) {
+    if (wants_bf16_stage and staged_bf16_pipeline != null) {
         return true;
     }
 
-    if (global_buf_ctx != null and shouldStageMulMatIdSrc1ToF16(
-        src0_type,
-        &slot_src1,
-        src1_type,
-        direct_pipeline != null,
-        staged_f16_pipeline != null,
-    )) {
+    const wants_f16_stage = global_buf_ctx != null and
+        shouldStageMulMatIdSrc1ToF16(src0_type, &slot_src1, src1_type, direct_pipeline != null, true) and
+        getPipelineForCopy(ctx, src1_type, .f16) != null;
+    const staged_f16_pipeline = if (wants_f16_stage)
+        getPipelineForMulMatId(
+            ctx,
+            src0_type,
+            .f16,
+            @intCast(src0.dims[1]),
+            @intCast(slot_ids.dims[1]),
+            @intCast(slot_src1.dims[0]),
+            allow_f16acc,
+        )
+    else
+        null;
+    if (wants_f16_stage and staged_f16_pipeline != null) {
         return true;
     }
 
@@ -2715,6 +2720,8 @@ fn dispatchMulMatNoMSplit(
     var scratch_s0: graph.GgmlTensor = undefined;
     var scratch_s1: graph.GgmlTensor = undefined;
 
+    const allow_f16acc = mulMatAllowsF16Acc(dst);
+
     // Vendor parity: BF16 matmul kernels are BF16 x BF16 with F32 accumulate.
     // BF16 weights in Qwen4 (indexer/head projections) multiply F32 activations,
     // so convert the RHS to a contiguous BF16 scratch buffer first. Passing the
@@ -2722,7 +2729,7 @@ fn dispatchMulMatNoMSplit(
     if (src0_type == .bf16 and dst_type == .f32) {
         effective_src0_type = .bf16;
         if (src1_type != .bf16 or !mat_s1_contig) {
-            if (getPipelineForMulMat(ctx, .bf16, .bf16, @intCast(ne01), @intCast(ne11), @intCast(ne00)) == null) {
+            if (getPipelineForMulMat(ctx, .bf16, .bf16, @intCast(ne01), @intCast(ne11), @intCast(ne00), false) == null) {
                 return dispatchMulMatFallbackChunks(ctx, s0, s1, dst);
             }
             _ = global_buf_ctx orelse return OpError.NoDevice;
@@ -2772,7 +2779,7 @@ fn dispatchMulMatNoMSplit(
 
     const stage_quant_f16_rhs = (src1_type == .f32 and ne11 > 1) or (src1_type == .f16 and !mat_s1_contig);
     if (dev.coopmat2 and dev.fp16 and src0_type.isQuantized() and stage_quant_f16_rhs and dst_type == .f32 and global_buf_ctx != null) {
-        if (getPipelineForMulMat(ctx, src0_type, .f16, @intCast(ne01), @intCast(ne11), @intCast(ne00))) |f16_pip| {
+        if (getPipelineForMulMat(ctx, src0_type, .f16, @intCast(ne01), @intCast(ne11), @intCast(ne00), allow_f16acc)) |f16_pip| {
             if (f16_pip.is_cm2) {
                 if (getPipelineForCopy(ctx, src1_type, .f16) != null) {
                     const vkd = dev.vkd orelse return OpError.NoDevice;
@@ -2866,7 +2873,7 @@ fn dispatchMulMatNoMSplit(
         }
     }
 
-    const p_mat = getPipelineForMulMat(ctx, effective_src0_type, effective_src1_type, @intCast(ne01), @intCast(ne11), @intCast(ne00));
+    const p_mat = getPipelineForMulMat(ctx, effective_src0_type, effective_src1_type, @intCast(ne01), @intCast(ne11), @intCast(ne00), allow_f16acc);
     if (p_mat == null) {
         dispatchMulMatFallbackChunks(ctx, s0, s1, dst) catch |err| {
             if (err == OpError.NoPipeline) {
@@ -3139,23 +3146,35 @@ pub fn dispatchMulMatId(
     }
 
     const global_buf_ctx = buffer_context.getGlobalContext();
-    const direct_pipeline = getPipelineForMulMatId(ctx, src0_type, src1_type, @intCast(ne01), @intCast(nei1), @intCast(ne10));
-    const quantized_pipeline = getPipelineForMulMatId(ctx, src0_type, .q8_1, @intCast(ne01), @intCast(nei1), @intCast(ne10));
-    const can_copy_to_f16 = getPipelineForCopy(ctx, src1_type, .f16) != null;
-    const staged_f16_pipeline = if (can_copy_to_f16)
-        getPipelineForMulMatId(ctx, src0_type, .f16, @intCast(ne01), @intCast(nei1), @intCast(ne10))
-    else
-        null;
-    const can_copy_to_bf16 = getPipelineForCopy(ctx, src1_type, .bf16) != null;
-    const staged_bf16_pipeline = if (can_copy_to_bf16)
-        getPipelineForMulMatId(ctx, src0_type, .bf16, @intCast(ne01), @intCast(nei1), @intCast(ne10))
-    else
-        null;
-    const quantize_y_available = global_buf_ctx != null and
+    const allow_f16acc = mulMatAllowsF16Acc(dst);
+    const direct_pipeline = getPipelineForMulMatId(ctx, src0_type, src1_type, @intCast(ne01), @intCast(nei1), @intCast(ne10), allow_f16acc);
+    const wants_quantize_y = global_buf_ctx != null and
         shouldUseMulMatIdQuantizeY(dev, src0_type, @intCast(ne01), s1, src1_type, dst_type) and
-        quantized_pipeline != null and
-        pipelineHasFullOutputTiles(quantized_pipeline, @intCast(ne01), @intCast(nei1)) and
         getPipelineForQuantizeQ8_1(ctx) != null;
+    const quantized_pipeline = if (wants_quantize_y)
+        getPipelineForMulMatId(ctx, src0_type, .q8_1, @intCast(ne01), @intCast(nei1), @intCast(ne10), false)
+    else
+        null;
+    const quantize_y_available = wants_quantize_y and
+        quantized_pipeline != null and
+        pipelineHasFullOutputTiles(quantized_pipeline, @intCast(ne01), @intCast(nei1));
+    const wants_bf16_stage = !quantize_y_available and
+        global_buf_ctx != null and
+        shouldStageMulMatIdSrc1ToBf16(src0_type, s1, src1_type, true) and
+        getPipelineForCopy(ctx, src1_type, .bf16) != null;
+    const staged_bf16_pipeline = if (wants_bf16_stage)
+        getPipelineForMulMatId(ctx, src0_type, .bf16, @intCast(ne01), @intCast(nei1), @intCast(ne10), false)
+    else
+        null;
+    const wants_f16_stage = !quantize_y_available and
+        !wants_bf16_stage and
+        global_buf_ctx != null and
+        shouldStageMulMatIdSrc1ToF16(src0_type, s1, src1_type, direct_pipeline != null, true) and
+        getPipelineForCopy(ctx, src1_type, .f16) != null;
+    const staged_f16_pipeline = if (wants_f16_stage)
+        getPipelineForMulMatId(ctx, src0_type, .f16, @intCast(ne01), @intCast(nei1), @intCast(ne10), allow_f16acc)
+    else
+        null;
 
     const dispatch_per_expert_slot = shouldDispatchMulMatIdPerExpertSlot(
         s1,
@@ -4670,6 +4689,8 @@ test "dispatchMulMat mat-mat q6_kxf32" {
     const w = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .Q6_K, @intCast(K), @intCast(M));
     const x = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .F32, @intCast(K), @intCast(N));
     const y = ggml.ggml_mul_mat(ctx.ggml_ctx, w, x);
+    // All-positive inputs reach ~700 across K=256; pin F32 accumulation for strict 0.2 abs check.
+    y.mul_mat_set_prec(.F32);
 
     const row_bytes: usize = ggml.ggml_type.row_size(.Q6_K, @intCast(K));
     try testing.expectEqual(@as(usize, 210), row_bytes);
@@ -4943,4 +4964,98 @@ test "chooseMulMatSplitK enforces alignment, contiguity, and limits" {
     dev.max_storage_buffer_range = 64 * 32 * 4 * 2;
     const capped = chooseMulMatSplitK(&dev, 64, 32, 4096, 1, 64, 64, .f32, 64, 64 * 32, true, 1024);
     try testing.expectEqual(@as(u32, 2), capped.split_k);
+}
+
+test "dispatchMulMat q4_0 f16acc matches f32acc and CPU reference" {
+    const allocator = testing.allocator;
+    var ctx = TestContext.init(allocator) catch |err| {
+        if (err == error.VulkanUnavailable or err == error.GgmlInitFailed) return;
+        return err;
+    };
+    defer ctx.deinit();
+
+    const dev = ctx.vk_backend.device orelse return error.SkipZigTest;
+    const gctx = ctx.vk_backend.compute_ctx orelse return error.SkipZigTest;
+    const expects_f16acc = @import("../../pipeline/pipeline_registry.zig").PipelineRegistry.shouldUseMatmulF16Acc(dev, .q4_0, .f32, true);
+
+    const K: i64 = 256;
+    const M: i64 = 64;
+    const N: i64 = 32;
+    const blocks_per_row: usize = @intCast(@divExact(K, 32));
+    const total_blocks: usize = blocks_per_row * @as(usize, @intCast(M));
+
+    const host_a = try allocator.alloc(ggml.BlockQ4_0, total_blocks);
+    defer allocator.free(host_a);
+    const host_a_f32 = try allocator.alloc(f32, @intCast(K * M));
+    defer allocator.free(host_a_f32);
+    const host_x = try allocator.alloc(f32, @intCast(K * N));
+    defer allocator.free(host_x);
+
+    for (0..@intCast(M)) |m| {
+        for (0..blocks_per_row) |b| {
+            const bi = m * blocks_per_row + b;
+            const scale: f32 = 0.0625 * @as(f32, @floatFromInt(((m + b) % 3) + 1));
+            host_a[bi].d = @floatCast(scale);
+            for (0..16) |j| {
+                const lo: u8 = @intCast((m + b + j) % 16);
+                const hi: u8 = @intCast((m * 3 + b + j + 5) % 16);
+                host_a[bi].qs[j] = lo | (hi << 4);
+                const base_k = b * 32;
+                host_a_f32[m * @as(usize, @intCast(K)) + base_k + j] = scale * (@as(f32, @floatFromInt(lo)) - 8.0);
+                host_a_f32[m * @as(usize, @intCast(K)) + base_k + j + 16] = scale * (@as(f32, @floatFromInt(hi)) - 8.0);
+            }
+        }
+    }
+    for (0..@intCast(N)) |n| {
+        for (0..@intCast(K)) |k| {
+            const v: i32 = @as(i32, @intCast((n * 7 + k * 3) % 11)) - 5;
+            host_x[n * @as(usize, @intCast(K)) + k] = @as(f32, @floatFromInt(v)) * 0.05;
+        }
+    }
+
+    const p_default = getPipelineForMulMat(gctx, .q4_0, .f32, @intCast(M), @intCast(N), @intCast(K), true) orelse return error.NoPipeline;
+    const p_f32acc = getPipelineForMulMat(gctx, .q4_0, .f32, @intCast(M), @intCast(N), @intCast(K), false) orelse return error.NoPipeline;
+    if (expects_f16acc) {
+        try testing.expect(std.mem.endsWith(u8, p_default.name, "_f16acc"));
+    } else {
+        try testing.expect(!std.mem.endsWith(u8, p_default.name, "_f16acc"));
+    }
+    try testing.expect(!std.mem.endsWith(u8, p_f32acc.name, "_f16acc"));
+
+    const a = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .Q4_0, K, M);
+    const x = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .F32, K, N);
+    a.data = @ptrCast(host_a.ptr);
+    x.data = @ptrCast(host_x.ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(a);
+    _ = try ctx.buf_ctx.allocateAndUpload(x);
+
+    const y_default = ggml.ggml_mul_mat(ctx.ggml_ctx, a, x);
+    _ = try ctx.buf_ctx.allocateForTensor(y_default);
+    const y_f32acc = ggml.ggml_mul_mat(ctx.ggml_ctx, a, x);
+    y_f32acc.mul_mat_set_prec(.F32);
+    _ = try ctx.buf_ctx.allocateForTensor(y_f32acc);
+
+    try ctx.executeGraph(y_default);
+    try ctx.executeGraph(y_f32acc);
+
+    const out_default = try ctx.readF32(y_default);
+    defer allocator.free(out_default);
+    const out_f32acc = try ctx.readF32(y_f32acc);
+    defer allocator.free(out_f32acc);
+
+    var max_diff_ref: f32 = 0.0;
+    var max_diff_f32: f32 = 0.0;
+    for (0..@intCast(N)) |n| {
+        for (0..@intCast(M)) |m| {
+            var expected: f32 = 0.0;
+            for (0..@intCast(K)) |k| {
+                expected += host_a_f32[m * @as(usize, @intCast(K)) + k] * host_x[n * @as(usize, @intCast(K)) + k];
+            }
+            const idx = n * @as(usize, @intCast(M)) + m;
+            max_diff_ref = @max(max_diff_ref, @abs(out_default[idx] - expected));
+            max_diff_f32 = @max(max_diff_f32, @abs(out_default[idx] - out_f32acc[idx]));
+        }
+    }
+    try testing.expect(max_diff_ref < 0.05);
+    try testing.expect(max_diff_f32 < 0.05);
 }

@@ -445,16 +445,22 @@ pub const PipelineRegistry = struct {
     matmul_pipelines: MatmulPipelines = .{},
     matmul_pipelines_f16: MatmulPipelines = .{},
     matmul_pipelines_q8_1: MatmulPipelines = .{},
+    matmul_pipelines_f16acc: MatmulPipelines = .{},
+    matmul_pipelines_f16_f16acc: MatmulPipelines = .{},
 
     // Dedicated mul_mat_id families use four descriptors and separate shader families.
     matmul_id_pipelines: MatmulPipelines = .{},
     matmul_id_pipelines_f16: MatmulPipelines = .{},
     matmul_id_pipelines_q8_1: MatmulPipelines = .{},
     matmul_id_pipelines_bf16: MatmulPipelines = .{},
+    matmul_id_pipelines_f16acc: MatmulPipelines = .{},
+    matmul_id_pipelines_f16_f16acc: MatmulPipelines = .{},
 
-    // Track per-family lazy load attempts so `_cm2` variants compile only on first use.
+    // Track per-family lazy load attempts so `_cm2` and `_f16acc` variants compile only on first use.
     matmul_f16_input_attempted: [matmul_type_count]bool = std.mem.zeroes([matmul_type_count]bool),
+    matmul_f16acc_attempted: [2][matmul_type_count]bool = std.mem.zeroes([2][matmul_type_count]bool),
     matmul_id_attempted: [4][matmul_type_count]bool = std.mem.zeroes([4][matmul_type_count]bool),
+    matmul_id_f16acc_attempted: [2][matmul_type_count]bool = std.mem.zeroes([2][matmul_type_count]bool),
 
     // Mul-mat variant selection thresholds.
     // FIXED: Match vendor ggml-vulkan.cpp:6369-6375 (non-coopmat2 path)
@@ -704,12 +710,18 @@ pub const PipelineRegistry = struct {
         self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_pipelines");
         self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_pipelines_f16");
         self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_pipelines_q8_1");
+        self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_pipelines_f16acc");
+        self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_pipelines_f16_f16acc");
         self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_id_pipelines");
         self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_id_pipelines_f16");
         self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_id_pipelines_q8_1");
         self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_id_pipelines_bf16");
+        self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_id_pipelines_f16acc");
+        self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_id_pipelines_f16_f16acc");
         self.matmul_f16_input_attempted = std.mem.zeroes([matmul_type_count]bool);
+        self.matmul_f16acc_attempted = std.mem.zeroes([2][matmul_type_count]bool);
         self.matmul_id_attempted = std.mem.zeroes([4][matmul_type_count]bool);
+        self.matmul_id_f16acc_attempted = std.mem.zeroes([2][matmul_type_count]bool);
         self.destroyDynamicPipelineMapFieldSpecs(dev, dynamic_pipeline_map_field_specs);
     }
 
@@ -870,29 +882,34 @@ pub const PipelineRegistry = struct {
         }, n_cols);
     }
 
-    /// Get pipeline for matrix multiplication
-    pub fn getPipelineForMulMat(
-        self: *PipelineRegistry,
+    /// Matches vendor `ggml_vk_get_mul_mat_mat_f16acc`: allow FP16 accumulation
+    /// when caller precision permits it and the active path supports f16acc.
+    pub fn shouldUseMatmulF16Acc(
+        dev: *const device_mod.VkDevice,
         src_type: ops.GgmlType,
         src1_type: ops.GgmlType,
+        allow_f16acc: bool,
+    ) bool {
+        if (!allow_f16acc) return false;
+        if (src_type == .f32 or src_type == .bf16) return false;
+        if (src1_type != .f32 and src1_type != .f16) return false;
+        if (src_type == .f16) {
+            return dev.fp16 and !(dev.coopmat_support and !dev.coopmat_acc_f16_support);
+        }
+        if (dev.coopmat2) return true;
+        if (dev.coopmat_support) {
+            return dev.fp16 and dev.coopmat_acc_f16_support;
+        }
+        return dev.fp16;
+    }
+
+    fn selectMulMatFromGroup(
+        self: *const PipelineRegistry,
+        mp: *const pipeline.VkMatmulPipeline,
         m: u32,
         n: u32,
         k: u32,
     ) ?*pipeline.VkPipeline {
-        const mp = switch (src1_type) {
-            .f16 => blk: {
-                if (self.device) |dev| {
-                    self.ensureMatmulF16InputFamily(dev, src_type);
-                }
-                if (getMatmulPipelineGroup(&self.matmul_pipelines_f16, src_type)) |f16_mp| {
-                    if (f16_mp.s != null or f16_mp.m != null or f16_mp.l != null) break :blk f16_mp;
-                }
-                break :blk getMatmulPipelineGroup(&self.matmul_pipelines, src_type) orelse return null;
-            },
-            .q8_1 => getMatmulPipelineGroup(&self.matmul_pipelines_q8_1, src_type) orelse return null,
-            else => getMatmulPipelineGroup(&self.matmul_pipelines, src_type) orelse return null,
-        };
-
         // ggml_vk_guess_matmul_pipeline() + aligned selection in ggml_vk_mul_mat().
         // Vendor picks the size family from M/N and only uses the aligned variant when
         // K is already padded for that family and the problem is not tiny.
@@ -911,6 +928,110 @@ pub const PipelineRegistry = struct {
         return selectMatmulPipelineOrder(mp, .large, .medium, .small, m, n, k);
     }
 
+    fn selectMulMatIdFromGroup(
+        self: *const PipelineRegistry,
+        mp: *const pipeline.VkMatmulPipeline,
+        src_type: ops.GgmlType,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) ?*pipeline.VkPipeline {
+        const dev = self.device orelse {
+            if (m <= 32 or n <= 32) {
+                return selectMatmulPipelineOrder(mp, .small, .medium, .large, m, n, k);
+            }
+            if (m <= 64 or n <= 64) {
+                return selectMatmulPipelineOrder(mp, .medium, .small, .large, m, n, k);
+            }
+            return selectMatmulPipelineOrder(mp, .large, .medium, .small, m, n, k);
+        };
+        const src_type_index: usize = @backingInt(src_type);
+        if (src_type_index < dev.mul_mat_id_l.len) {
+            const supports_large = dev.mul_mat_id_l[src_type_index];
+            const supports_medium = dev.mul_mat_id_m[src_type_index];
+            const supports_small = dev.mul_mat_id_s[src_type_index];
+
+            const is_cm2_family = if (mp.l orelse mp.m orelse mp.s) |p| p.is_cm2 else false;
+            if (is_cm2_family) {
+                const crossover_large: u32 = if (mp.m) |medium| medium.wg_denoms[1] else 64;
+                if ((supports_large and n > crossover_large) or (!supports_medium and !supports_small)) {
+                    return selectMatmulPipelineOrder(mp, .large, .medium, .small, m, n, k);
+                }
+
+                const crossover_medium: u32 = if (mp.s) |small| small.wg_denoms[1] else 32;
+                if ((supports_medium and n > crossover_medium) or !supports_small) {
+                    return selectMatmulPipelineOrder(mp, .medium, .small, .large, m, n, k);
+                }
+
+                return selectMatmulPipelineOrder(mp, .small, .medium, .large, m, n, k);
+            }
+
+            if ((supports_small and (m <= 32 or n <= 32)) or (!supports_medium and !supports_large)) {
+                return selectMatmulPipelineOrder(mp, .small, .medium, .large, m, n, k);
+            }
+
+            if ((supports_medium and (m <= 64 or n <= 64)) or !supports_large) {
+                return selectMatmulPipelineOrder(mp, .medium, .small, .large, m, n, k);
+            }
+
+            return selectMatmulPipelineOrder(mp, .large, .medium, .small, m, n, k);
+        }
+
+        if (m <= 32 or n <= 32) {
+            return selectMatmulPipelineOrder(mp, .small, .medium, .large, m, n, k);
+        }
+        if (m <= 64 or n <= 64) {
+            return selectMatmulPipelineOrder(mp, .medium, .small, .large, m, n, k);
+        }
+
+        return selectMatmulPipelineOrder(mp, .large, .medium, .small, m, n, k);
+    }
+
+    /// Get pipeline for matrix multiplication
+    pub fn getPipelineForMulMat(
+        self: *PipelineRegistry,
+        src_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+        m: u32,
+        n: u32,
+        k: u32,
+        allow_f16acc: bool,
+    ) ?*pipeline.VkPipeline {
+        if (self.device) |dev| {
+            if (shouldUseMatmulF16Acc(dev, src_type, src1_type, allow_f16acc)) {
+                self.ensureMatmulF16AccFamily(dev, src_type, src1_type);
+                const f16acc_groups: ?*const MatmulPipelines = switch (src1_type) {
+                    .f16 => &self.matmul_pipelines_f16_f16acc,
+                    .f32 => &self.matmul_pipelines_f16acc,
+                    else => null,
+                };
+                if (f16acc_groups) |groups| {
+                    if (getMatmulPipelineGroup(groups, src_type)) |mp| {
+                        if (!mp.is_empty()) {
+                            return self.selectMulMatFromGroup(mp, m, n, k);
+                        }
+                    }
+                }
+            }
+        }
+
+        const mp = switch (src1_type) {
+            .f16 => blk: {
+                if (self.device) |dev| {
+                    self.ensureMatmulF16InputFamily(dev, src_type);
+                }
+                if (getMatmulPipelineGroup(&self.matmul_pipelines_f16, src_type)) |f16_mp| {
+                    if (f16_mp.s != null or f16_mp.m != null or f16_mp.l != null) break :blk f16_mp;
+                }
+                break :blk getMatmulPipelineGroup(&self.matmul_pipelines, src_type) orelse return null;
+            },
+            .q8_1 => getMatmulPipelineGroup(&self.matmul_pipelines_q8_1, src_type) orelse return null,
+            else => getMatmulPipelineGroup(&self.matmul_pipelines, src_type) orelse return null,
+        };
+
+        return self.selectMulMatFromGroup(mp, m, n, k);
+    }
+
     pub fn getPipelineForMulMatId(
         self: *PipelineRegistry,
         src_type: ops.GgmlType,
@@ -918,8 +1039,24 @@ pub const PipelineRegistry = struct {
         m: u32,
         n: u32,
         k: u32,
+        allow_f16acc: bool,
     ) ?*pipeline.VkPipeline {
         if (self.device) |dev| {
+            if (shouldUseMatmulF16Acc(dev, src_type, src1_type, allow_f16acc)) {
+                self.ensureMatmulIdF16AccFamily(dev, src_type, src1_type);
+                const f16acc_groups: ?*const MatmulPipelines = switch (src1_type) {
+                    .f16 => &self.matmul_id_pipelines_f16_f16acc,
+                    .f32 => &self.matmul_id_pipelines_f16acc,
+                    else => null,
+                };
+                if (f16acc_groups) |groups| {
+                    if (getMatmulPipelineGroup(groups, src_type)) |mp| {
+                        if (!mp.is_empty()) {
+                            return self.selectMulMatIdFromGroup(mp, src_type, m, n, k);
+                        }
+                    }
+                }
+            }
             self.ensureMatmulIdFamily(dev, src_type, src1_type);
         }
 
@@ -932,49 +1069,7 @@ pub const PipelineRegistry = struct {
         };
 
         const mp = getMatmulPipelineGroup(groups, src_type) orelse return null;
-
-        if (self.device) |dev| {
-            const src_type_index: usize = @backingInt(src_type);
-            if (src_type_index < dev.mul_mat_id_l.len) {
-                const supports_large = dev.mul_mat_id_l[src_type_index];
-                const supports_medium = dev.mul_mat_id_m[src_type_index];
-                const supports_small = dev.mul_mat_id_s[src_type_index];
-
-                const is_cm2_family = if (mp.l orelse mp.m orelse mp.s) |p| p.is_cm2 else false;
-                if (is_cm2_family) {
-                    const crossover_large: u32 = if (mp.m) |medium| medium.wg_denoms[1] else 64;
-                    if ((supports_large and n > crossover_large) or (!supports_medium and !supports_small)) {
-                        return selectMatmulPipelineOrder(mp, .large, .medium, .small, m, n, k);
-                    }
-
-                    const crossover_medium: u32 = if (mp.s) |small| small.wg_denoms[1] else 32;
-                    if ((supports_medium and n > crossover_medium) or !supports_small) {
-                        return selectMatmulPipelineOrder(mp, .medium, .small, .large, m, n, k);
-                    }
-
-                    return selectMatmulPipelineOrder(mp, .small, .medium, .large, m, n, k);
-                }
-
-                if ((supports_small and (m <= 32 or n <= 32)) or (!supports_medium and !supports_large)) {
-                    return selectMatmulPipelineOrder(mp, .small, .medium, .large, m, n, k);
-                }
-
-                if ((supports_medium and (m <= 64 or n <= 64)) or !supports_large) {
-                    return selectMatmulPipelineOrder(mp, .medium, .small, .large, m, n, k);
-                }
-
-                return selectMatmulPipelineOrder(mp, .large, .medium, .small, m, n, k);
-            }
-        }
-
-        if (m <= 32 or n <= 32) {
-            return selectMatmulPipelineOrder(mp, .small, .medium, .large, m, n, k);
-        }
-        if (m <= 64 or n <= 64) {
-            return selectMatmulPipelineOrder(mp, .medium, .small, .large, m, n, k);
-        }
-
-        return selectMatmulPipelineOrder(mp, .large, .medium, .small, m, n, k);
+        return self.selectMulMatIdFromGroup(mp, src_type, m, n, k);
     }
 
     const MatmulSizeFamily = enum {
@@ -1369,6 +1464,14 @@ pub const PipelineRegistry = struct {
         };
     }
 
+    fn applyQuantizedMatmulBk(spec: *shader.SpecializationConstants, is_cm2: bool, is_quant: bool) void {
+        // Vendor parity (`warptile_mmq`): quantized mul_mm/mul_mm_cm1 shaders require BK = 32
+        // so dequantized pairs (e.g. q4_0 k_pair + 8) stay within the BK tile window.
+        if (!is_cm2 and is_quant and spec.values.items.len > 3) {
+            spec.values.items[3] = 32;
+        }
+    }
+
     fn createVendorMatmulPipelineSlot(
         self: *PipelineRegistry,
         dev: *device_mod.VkDevice,
@@ -1413,6 +1516,7 @@ pub const PipelineRegistry = struct {
             return false;
         };
         defer spec.deinit();
+        applyQuantizedMatmulBk(&spec, family_kind == .cm2, src_type.isQuantized());
 
         const require_full_subgroups = family_kind == .cm1;
         const disable_robustness = family_kind == .cm2;
@@ -1551,6 +1655,7 @@ pub const PipelineRegistry = struct {
             return false;
         };
         defer spec.deinit();
+        applyQuantizedMatmulBk(&spec, is_cm2, is_quant);
 
         const eff_wg_denoms = if (is_cm2) coopmat2WgDenoms(variant, cm2_tile_kind) else matmulVariantWgDenoms(variant);
         const eff_alignment = if (is_cm2) coopmat2Alignment(variant) else matmulVariantAlignment(variant);
@@ -1660,10 +1765,32 @@ pub const PipelineRegistry = struct {
         self.matmul_id_attempted[bucket][type_idx] = true;
 
         _ = switch (src1_type) {
-            .f32 => self.loadTypedMatmulIdFamily(dev, src_type, matmul_id_f32_input_load_specs[0..], "matmul_id_pipelines"),
-            .f16 => self.loadTypedMatmulIdFamily(dev, src_type, matmul_id_f16_input_load_specs[0..], "matmul_id_pipelines_f16"),
-            .q8_1 => self.loadTypedMatmulIdFamily(dev, src_type, matmul_id_q8_1_input_load_specs[0..], "matmul_id_pipelines_q8_1"),
-            .bf16 => self.loadTypedMatmulIdFamily(dev, src_type, matmul_id_bf16_input_load_specs[0..], "matmul_id_pipelines_bf16"),
+            .f32 => self.loadTypedMatmulIdFamily(dev, src_type, matmul_id_f32_input_load_specs[0..], "matmul_id_pipelines", false),
+            .f16 => self.loadTypedMatmulIdFamily(dev, src_type, matmul_id_f16_input_load_specs[0..], "matmul_id_pipelines_f16", false),
+            .q8_1 => self.loadTypedMatmulIdFamily(dev, src_type, matmul_id_q8_1_input_load_specs[0..], "matmul_id_pipelines_q8_1", false),
+            .bf16 => self.loadTypedMatmulIdFamily(dev, src_type, matmul_id_bf16_input_load_specs[0..], "matmul_id_pipelines_bf16", false),
+            else => 0,
+        };
+    }
+
+    fn ensureMatmulIdF16AccFamily(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        src_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+    ) void {
+        const bucket: usize = switch (src1_type) {
+            .f32 => 0,
+            .f16 => 1,
+            else => return,
+        };
+        const type_idx: usize = @backingInt(src_type);
+        if (type_idx >= self.matmul_id_f16acc_attempted[bucket].len or self.matmul_id_f16acc_attempted[bucket][type_idx]) return;
+        self.matmul_id_f16acc_attempted[bucket][type_idx] = true;
+
+        _ = switch (src1_type) {
+            .f32 => self.loadTypedMatmulIdFamily(dev, src_type, matmul_id_f32_input_load_specs[0..], "matmul_id_pipelines_f16acc", true),
+            .f16 => self.loadTypedMatmulIdFamily(dev, src_type, matmul_id_f16_input_load_specs[0..], "matmul_id_pipelines_f16_f16acc", true),
             else => 0,
         };
     }
@@ -1674,26 +1801,30 @@ pub const PipelineRegistry = struct {
         src_type: ops.GgmlType,
         comptime specs: []const TypedMatmulLoadSpec,
         comptime group_field: []const u8,
+        f16acc: bool,
     ) usize {
         var loaded_count: usize = 0;
 
         inline for (specs) |spec| {
             const family_type: ops.GgmlType = @field(ops.GgmlType, spec.family_field);
             if (family_type == src_type) {
+                const base_shader_name = if (f16acc) spec.shader_name ++ "_f16acc" else spec.shader_name;
+                const pipeline_name = if (f16acc) spec.pipeline_name ++ "_f16acc" else spec.pipeline_name;
+
                 var cm2_name_buf: [160]u8 = undefined;
                 var cm1_name_buf: [160]u8 = undefined;
                 var fp32_name_buf: [160]u8 = undefined;
                 var subgroup_base_buf: [160]u8 = undefined;
-                const use_subgroup = shouldUseSubgroupMatmulIdShader(dev, spec.shader_name);
+                const use_subgroup = shouldUseSubgroupMatmulIdShader(dev, base_shader_name);
                 const resolved_opt = blk: {
                     if (use_subgroup) {
-                        if (resolveSubgroupMatmulIdShaderName(spec.shader_name, &subgroup_base_buf)) |subgroup_base| {
+                        if (resolveSubgroupMatmulIdShaderName(base_shader_name, &subgroup_base_buf)) |subgroup_base| {
                             if (resolveVendorMatmulShaderNameFull(dev, subgroup_base, &cm2_name_buf, &cm1_name_buf, &fp32_name_buf, true, false, deviceHasShader)) |r| {
                                 if (r.kind == .cm2) break :blk r;
                             }
                         }
                     }
-                    break :blk resolveVendorMatmulShaderNameFull(dev, spec.shader_name, &cm2_name_buf, &cm1_name_buf, &fp32_name_buf, false, true, deviceHasShader);
+                    break :blk resolveVendorMatmulShaderNameFull(dev, base_shader_name, &cm2_name_buf, &cm1_name_buf, &fp32_name_buf, false, true, deviceHasShader);
                 };
                 if (resolved_opt) |resolved| {
                     var subgroup_name_buf: [160]u8 = undefined;
@@ -1718,7 +1849,7 @@ pub const PipelineRegistry = struct {
                     if (self.createMatmulPipelineSlotByNameEx(
                         dev,
                         &@field(group.*, spec.slot_field),
-                        spec.pipeline_name,
+                        pipeline_name,
                         shader_name,
                         spec.variant,
                         spec.push_constant_size,
@@ -1801,6 +1932,92 @@ pub const PipelineRegistry = struct {
         if (type_idx >= self.matmul_f16_input_attempted.len or self.matmul_f16_input_attempted[type_idx]) return;
         self.matmul_f16_input_attempted[type_idx] = true;
         _ = self.loadTypedMatmulF16InputFamily(dev, src_type);
+    }
+
+    fn ensureMatmulF16AccFamily(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        src_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+    ) void {
+        const bucket: usize = switch (src1_type) {
+            .f32 => 0,
+            .f16 => 1,
+            else => return,
+        };
+        const type_idx: usize = @backingInt(src_type);
+        if (type_idx >= self.matmul_f16acc_attempted[bucket].len or self.matmul_f16acc_attempted[bucket][type_idx]) return;
+        self.matmul_f16acc_attempted[bucket][type_idx] = true;
+
+        switch (src1_type) {
+            .f32 => {
+                _ = self.loadTypedMatmulF16AccFamily(dev, src_type, matmul_f32_input_load_specs[0..], "matmul_pipelines_f16acc", false, true);
+            },
+            .f16 => {
+                if (src_type == .f16) {
+                    var cm2_buf: [128]u8 = undefined;
+                    var cm1_buf: [128]u8 = undefined;
+                    var fp32_buf: [128]u8 = undefined;
+                    // Match loadMatmulF16Pipelines: prefer cm2, else scalar (keep allow_cm1 = false).
+                    const resolved = resolveVendorMatmulShaderNameFull(dev, "matmul_f16_f16acc", &cm2_buf, &cm1_buf, &fp32_buf, true, false, deviceHasShader) orelse return;
+                    inline for (matmul_f16_load_specs) |spec| {
+                        _ = self.createMatmulPipelineSlotByName(
+                            dev,
+                            &@field(self.matmul_pipelines_f16_f16acc.f16, spec.slot_field),
+                            spec.pipeline_name ++ "_f16acc",
+                            resolved.name,
+                            spec.variant,
+                        );
+                    }
+                } else if (dev.coopmat2 and dev.fp16) {
+                    _ = self.loadTypedMatmulF16AccFamily(dev, src_type, matmul_f16_input_load_specs[0..], "matmul_pipelines_f16_f16acc", true, false);
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn loadTypedMatmulF16AccFamily(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        src_type: ops.GgmlType,
+        comptime specs: []const TypedMatmulLoadSpec,
+        comptime group_field: []const u8,
+        allow_cm2: bool,
+        allow_cm1: bool,
+    ) usize {
+        var loaded_count: usize = 0;
+        inline for (specs) |spec| {
+            const family_type: ops.GgmlType = @field(ops.GgmlType, spec.family_field);
+            if (family_type == src_type) {
+                var cm2_name_buf: [160]u8 = undefined;
+                var cm1_name_buf: [160]u8 = undefined;
+                var fp32_name_buf: [160]u8 = undefined;
+                const base_name = spec.shader_name ++ "_f16acc";
+                const pipeline_name = spec.pipeline_name ++ "_f16acc";
+                if (resolveVendorMatmulShaderNameFull(dev, base_name, &cm2_name_buf, &cm1_name_buf, &fp32_name_buf, allow_cm2, allow_cm1, deviceHasShader)) |resolved| {
+                    if (!allow_cm2 or resolved.kind == .cm2) {
+                        const groups = &@field(self, group_field);
+                        const group = &@field(groups.*, spec.family_field);
+                        if (self.createVendorMatmulPipelineSlot(
+                            dev,
+                            &@field(group.*, spec.slot_field),
+                            family_type,
+                            resolved.kind,
+                            pipeline_name,
+                            resolved.name,
+                            spec.variant,
+                            matmulVariantWgDenoms(spec.variant),
+                            matmulVariantAlignment(spec.variant),
+                            spec.aligned,
+                        )) {
+                            loaded_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        return loaded_count;
     }
 
     fn loadTypedMatmulF16InputFamily(
@@ -4334,12 +4551,12 @@ test "PipelineRegistry matmul lookup prefers aligned variant and family fallback
     reg.matmul_pipelines_q8_1.q4_0.s = try allocTestPipeline(allocator, "q8_1_small", 32);
     reg.matmul_pipelines.bf16.s = try allocTestPipeline(allocator, "bf16_small", 32);
 
-    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 16, 16, 64) == reg.matmul_pipelines.f32.a_s.?);
-    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 16, 16, 63) == reg.matmul_pipelines.f32.s.?);
-    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 48, 80, 64) == reg.matmul_pipelines.f32.a_m.?);
-    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 80, 80, 128) == reg.matmul_pipelines.f32.a_l.?);
-    try std.testing.expect(reg.getPipelineForMulMat(.q4_0, .q8_1, 16, 16, 63) == reg.matmul_pipelines_q8_1.q4_0.s.?);
-    try std.testing.expect(reg.getPipelineForMulMat(.bf16, .bf16, 16, 16, 63) == reg.matmul_pipelines.bf16.s.?);
+    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 16, 16, 64, false) == reg.matmul_pipelines.f32.a_s.?);
+    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 16, 16, 63, false) == reg.matmul_pipelines.f32.s.?);
+    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 48, 80, 64, false) == reg.matmul_pipelines.f32.a_m.?);
+    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 80, 80, 128, false) == reg.matmul_pipelines.f32.a_l.?);
+    try std.testing.expect(reg.getPipelineForMulMat(.q4_0, .q8_1, 16, 16, 63, false) == reg.matmul_pipelines_q8_1.q4_0.s.?);
+    try std.testing.expect(reg.getPipelineForMulMat(.bf16, .bf16, 16, 16, 63, false) == reg.matmul_pipelines.bf16.s.?);
 
     const small = reg.matmul_pipelines.f32.s.?;
     reg.matmul_pipelines.f32.s = null;
@@ -4348,7 +4565,7 @@ test "PipelineRegistry matmul lookup prefers aligned variant and family fallback
     reg.matmul_pipelines.f32.a_s = null;
     small_aligned.deinit(null, allocator);
 
-    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 16, 16, 63) == reg.matmul_pipelines.f32.m.?);
+    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 16, 16, 63, false) == reg.matmul_pipelines.f32.m.?);
 }
 
 test "PipelineRegistry matmul_id lookup uses dedicated four-descriptor family" {
@@ -4372,13 +4589,13 @@ test "PipelineRegistry matmul_id lookup uses dedicated four-descriptor family" {
     reg.matmul_id_pipelines_q8_1.q4_0.s.?.parameter_count = 4;
     reg.matmul_id_pipelines_bf16.bf16.s.?.parameter_count = 4;
 
-    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 16, 16, 63) == reg.matmul_pipelines.f32.s.?);
-    try std.testing.expect(reg.getPipelineForMulMatId(.f32, .f32, 16, 16, 64) == reg.matmul_id_pipelines.f32.a_s.?);
-    try std.testing.expect(reg.getPipelineForMulMatId(.f32, .f32, 16, 16, 63) == reg.matmul_id_pipelines.f32.s.?);
-    try std.testing.expect(reg.getPipelineForMulMatId(.f16, .f16, 16, 16, 63) == reg.matmul_id_pipelines_f16.f16.s.?);
-    try std.testing.expect(reg.getPipelineForMulMatId(.q4_0, .q8_1, 16, 16, 63) == reg.matmul_id_pipelines_q8_1.q4_0.s.?);
-    try std.testing.expect(reg.getPipelineForMulMatId(.bf16, .bf16, 16, 16, 63) == reg.matmul_id_pipelines_bf16.bf16.s.?);
-    try std.testing.expectEqual(@as(u32, 4), reg.getPipelineForMulMatId(.f32, .f32, 16, 16, 63).?.parameter_count);
+    try std.testing.expect(reg.getPipelineForMulMat(.f32, .f32, 16, 16, 63, false) == reg.matmul_pipelines.f32.s.?);
+    try std.testing.expect(reg.getPipelineForMulMatId(.f32, .f32, 16, 16, 64, false) == reg.matmul_id_pipelines.f32.a_s.?);
+    try std.testing.expect(reg.getPipelineForMulMatId(.f32, .f32, 16, 16, 63, false) == reg.matmul_id_pipelines.f32.s.?);
+    try std.testing.expect(reg.getPipelineForMulMatId(.f16, .f16, 16, 16, 63, false) == reg.matmul_id_pipelines_f16.f16.s.?);
+    try std.testing.expect(reg.getPipelineForMulMatId(.q4_0, .q8_1, 16, 16, 63, false) == reg.matmul_id_pipelines_q8_1.q4_0.s.?);
+    try std.testing.expect(reg.getPipelineForMulMatId(.bf16, .bf16, 16, 16, 63, false) == reg.matmul_id_pipelines_bf16.bf16.s.?);
+    try std.testing.expectEqual(@as(u32, 4), reg.getPipelineForMulMatId(.f32, .f32, 16, 16, 63, false).?.parameter_count);
 }
 
 test "PipelineRegistry copy lookup supports f32_bf16 and bitwise i32 copy" {
@@ -4684,4 +4901,81 @@ test "pipeline_registry: resolveFlashAttnShader selects cm1, f16acc, and scalar 
     try std.testing.expect(resolveFlashAttnShader(&dev, .q4_0, 64, 64, 16, false, hasAll) == null);
     try std.testing.expect(resolveFlashAttnShader(&dev, .f16, 48, 48, 16, false, hasAll) != null);
     try std.testing.expect(resolveFlashAttnShader(&dev, .f16, 40, 40, 16, false, hasAll) == null);
+}
+
+test "PipelineRegistry shouldUseMatmulF16Acc matches vendor rules" {
+    var dev = device_mod.VkDevice.init(std.testing.allocator, 0);
+    dev.fp16 = true;
+
+    try std.testing.expect(!PipelineRegistry.shouldUseMatmulF16Acc(&dev, .q4_k, .f32, false));
+    try std.testing.expect(!PipelineRegistry.shouldUseMatmulF16Acc(&dev, .f32, .f32, true));
+    try std.testing.expect(!PipelineRegistry.shouldUseMatmulF16Acc(&dev, .bf16, .bf16, true));
+    try std.testing.expect(!PipelineRegistry.shouldUseMatmulF16Acc(&dev, .q4_k, .q8_1, true));
+    try std.testing.expect(!PipelineRegistry.shouldUseMatmulF16Acc(&dev, .q4_k, .bf16, true));
+
+    // Scalar device with fp16 enables f16acc for f16 and quant.
+    try std.testing.expect(PipelineRegistry.shouldUseMatmulF16Acc(&dev, .f16, .f16, true));
+    try std.testing.expect(PipelineRegistry.shouldUseMatmulF16Acc(&dev, .q4_k, .f32, true));
+    dev.fp16 = false;
+    try std.testing.expect(!PipelineRegistry.shouldUseMatmulF16Acc(&dev, .f16, .f16, true));
+    try std.testing.expect(!PipelineRegistry.shouldUseMatmulF16Acc(&dev, .q4_k, .f32, true));
+
+    // Coopmat1 without f16acc disables f16acc; with f16acc enables it.
+    dev.fp16 = true;
+    dev.coopmat_support = true;
+    dev.coopmat_acc_f16_support = false;
+    try std.testing.expect(!PipelineRegistry.shouldUseMatmulF16Acc(&dev, .f16, .f16, true));
+    try std.testing.expect(!PipelineRegistry.shouldUseMatmulF16Acc(&dev, .q4_k, .f32, true));
+    dev.coopmat_acc_f16_support = true;
+    try std.testing.expect(PipelineRegistry.shouldUseMatmulF16Acc(&dev, .f16, .f16, true));
+    try std.testing.expect(PipelineRegistry.shouldUseMatmulF16Acc(&dev, .q4_k, .f32, true));
+
+    // Coopmat2 enables quant f16acc even without fp16 / coopmat1 f16acc flag.
+    dev.fp16 = false;
+    dev.coopmat2 = true;
+    dev.coopmat_acc_f16_support = false;
+    try std.testing.expect(PipelineRegistry.shouldUseMatmulF16Acc(&dev, .q4_k, .f16, true));
+    try std.testing.expect(!PipelineRegistry.shouldUseMatmulF16Acc(&dev, .f16, .f16, true));
+}
+
+test "PipelineRegistry f16acc lookup prefers f16acc slot and falls back cleanly" {
+    const allocator = std.testing.allocator;
+    var dev = device_mod.VkDevice.init(allocator, 0);
+    dev.fp16 = true;
+    dev.coopmat_support = true;
+    dev.coopmat_acc_f16_support = true;
+
+    var reg = PipelineRegistry.init(allocator, &dev);
+    defer reg.deinit();
+
+    // Mark attempted so lookup exercises slot selection + fallback without Vulkan calls.
+    const q4_0_idx: usize = @backingInt(ops.GgmlType.q4_0);
+    reg.matmul_f16acc_attempted[0][q4_0_idx] = true;
+    reg.matmul_id_f16acc_attempted[0][q4_0_idx] = true;
+    reg.matmul_id_attempted[0][q4_0_idx] = true;
+
+    reg.matmul_pipelines.q4_0.s = try allocTestPipeline(allocator, "q4_0_f32acc", 32);
+    reg.matmul_pipelines_f16acc.q4_0.s = try allocTestPipeline(allocator, "q4_0_f16acc", 32);
+    reg.matmul_id_pipelines.q4_0.s = try allocTestPipeline(allocator, "id_q4_0_f32acc", 32);
+
+    try std.testing.expect(reg.getPipelineForMulMat(.q4_0, .f32, 32, 32, 64, true) == reg.matmul_pipelines_f16acc.q4_0.s.?);
+    try std.testing.expect(reg.getPipelineForMulMat(.q4_0, .f32, 32, 32, 64, false) == reg.matmul_pipelines.q4_0.s.?);
+    // Missing f16acc matmul_id falls back to f32acc matmul_id.
+    try std.testing.expect(reg.getPipelineForMulMatId(.q4_0, .f32, 32, 32, 64, true) == reg.matmul_id_pipelines.q4_0.s.?);
+}
+
+test "PipelineRegistry applyQuantizedMatmulBk sets BK=32 only for non-cm2 quantized" {
+    const allocator = std.testing.allocator;
+    var quant_spec = try shader.SpecializationConstants.warptileSmallStandard(allocator, 32, 8, 8, 16);
+    defer quant_spec.deinit();
+    try std.testing.expectEqual(@as(u32, 16), quant_spec.values.items[3]);
+
+    PipelineRegistry.applyQuantizedMatmulBk(&quant_spec, false, false);
+    try std.testing.expectEqual(@as(u32, 16), quant_spec.values.items[3]);
+
+    PipelineRegistry.applyQuantizedMatmulBk(&quant_spec, true, true);
+    try std.testing.expectEqual(@as(u32, 16), quant_spec.values.items[3]);
+
+    PipelineRegistry.applyQuantizedMatmulBk(&quant_spec, false, true);
+    try std.testing.expectEqual(@as(u32, 32), quant_spec.values.items[3]);
 }

@@ -671,9 +671,10 @@ pub fn getPipelineForMulMat(
     m: u32,
     n: u32,
     k: u32,
+    allow_f16acc: bool,
 ) ?*pipeline.VkPipeline {
     const registry = pipeline_registry.getRegistryFromContext(ctx) orelse return null;
-    return registry.getPipelineForMulMat(src_type, src1_type, m, n, k);
+    return registry.getPipelineForMulMat(src_type, src1_type, m, n, k, allow_f16acc);
 }
 
 pub fn getPipelineForMulMatSplitKReduce(ctx: *graph.GraphComputeContext) ?*pipeline.VkPipeline {
@@ -688,9 +689,10 @@ pub fn getPipelineForMulMatId(
     m: u32,
     n: u32,
     k: u32,
+    allow_f16acc: bool,
 ) ?*pipeline.VkPipeline {
     const registry = pipeline_registry.getRegistryFromContext(ctx) orelse return null;
-    return registry.getPipelineForMulMatId(src_type, src1_type, m, n, k);
+    return registry.getPipelineForMulMatId(src_type, src1_type, m, n, k, allow_f16acc);
 }
 
 /// Get pipeline for matrix-vector multiplication
