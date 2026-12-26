@@ -90,7 +90,7 @@ pub const dynamic_pipeline_map_field_specs = [_]DynamicPipelineMapFieldSpec{
     .{ .field_name = "get_rows", .key_type = u64 },
     .{ .field_name = "mul_mat_vec", .key_type = u64 },
     .{ .field_name = "mul_mat_vec_id", .key_type = u64 },
-    .{ .field_name = "quantize_q8_1", .key_type = u32 },
+    .{ .field_name = "quantize_q8_1", .key_type = u64 },
     .{ .field_name = "mul_mat_vec_p021", .key_type = u32 },
     .{ .field_name = "mul_mat_vec_nc", .key_type = u64 },
     .{ .field_name = "set_rows", .key_type = u64 },
@@ -264,7 +264,7 @@ test "pipeline_registry_fields: metadata keeps fusion and dynamic cache entries"
         }
         if (std.mem.eql(u8, spec.field_name, "quantize_q8_1")) {
             saw_quantize_q8_1 = true;
-            try std.testing.expect(spec.key_type == u32);
+            try std.testing.expect(spec.key_type == u64);
         }
         if (std.mem.eql(u8, spec.field_name, "mul_mat_vec_p021")) {
             saw_mul_mat_vec_p021 = true;

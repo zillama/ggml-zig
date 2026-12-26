@@ -993,6 +993,9 @@ pub const VkBuffer = struct {
     /// Intrusive link used only while BufferContext retains this buffer for deferred destruction.
     deferred_destroy_next: ?*VkBuffer = null,
 
+    /// Set once the buffer has been zero-cleared for sparse `set_rows` writes.
+    set_rows_cleared: bool = false,
+
     // Check if buffer is host visible
     pub fn isHostVisible(self: *const VkBuffer) bool {
         return memory.isHostVisible(self.memory_property_flags);
@@ -1250,10 +1253,13 @@ pub fn createBuffer(
     // Get memory requirements for this buffer
     const mem_req = vkd.getBufferMemoryRequirements(dev.device, buffer_handle);
 
-    // Get physical device memory properties
-    // Note: This should come from the device, but for now we query it
-    const vki = dev.vki orelse return BufferError.VulkanError;
-    const mem_props = vki.getPhysicalDeviceMemoryProperties(dev.physical_device);
+    // Reuse cached physical device memory properties when available.
+    const mem_props = if (dev.has_memory_properties)
+        dev.memory_properties
+    else blk: {
+        const vki = dev.vki orelse return BufferError.VulkanError;
+        break :blk vki.getPhysicalDeviceMemoryProperties(dev.physical_device);
+    };
 
     // CRITICAL FIX (Bug #25): Add memory priority support (vendor parity)
     // Vendor: if (device->memory_priority) mem_flags_info.setPNext(&mem_priority_info);
@@ -2884,6 +2890,25 @@ pub fn bufferCopyHostStagedManySync(
 }
 
 // Fills a GPU buffer with a 32-bit value synchronously.
+fn fillHostPatternU32(dst_ptr: [*]u8, offset: u64, size: u64, value: u32) void {
+    const byte_val: u8 = @truncate(value);
+    const len: usize = @intCast(size);
+    const dst = (dst_ptr + @as(usize, @intCast(offset)))[0..len];
+    if (value == @as(u32, byte_val) *% 0x01010101) {
+        @memset(dst, byte_val);
+        return;
+    }
+    var pattern: [4]u8 = undefined;
+    std.mem.writeInt(u32, &pattern, value, .little);
+    var i: usize = 0;
+    while (i + 4 <= len) : (i += 4) {
+        @memcpy(dst[i .. i + 4], &pattern);
+    }
+    if (i < len) {
+        @memcpy(dst[i..len], pattern[0 .. len - i]);
+    }
+}
+
 pub fn bufferMemset(
     buf: *VkBuffer,
     offset: u64,
@@ -2896,9 +2921,7 @@ pub fn bufferMemset(
     // If UMA device with host-visible memory, use direct memset
     if (buf.isHostVisible() and dev.uma) {
         const dst_ptr = try mappedPtrOrError(buf);
-        // Expand u32 value to byte pattern
-        const byte_val: u8 = @truncate(value);
-        @memset((dst_ptr + offset)[0..@intCast(size)], byte_val);
+        fillHostPatternU32(dst_ptr, offset, size, value);
         return;
     }
 
@@ -2976,8 +2999,7 @@ pub fn bufferMemsetMany(
         // If UMA device with host-visible memory, use direct memset (matches bufferMemset).
         if (buf.isHostVisible() and dev.uma) {
             const dst_ptr = try mappedPtrOrError(buf);
-            const byte_val: u8 = @truncate(value);
-            @memset(dst_ptr[0..@intCast(buf.size)], byte_val);
+            fillHostPatternU32(dst_ptr, 0, buf.size, value);
             continue;
         }
 
@@ -3075,6 +3097,20 @@ test "VkBuffer methods" {
     try std.testing.expect(buf.isHostVisible());
     try std.testing.expect(buf.isDeviceLocal());
     try std.testing.expect(buf.isHostCoherent());
+}
+
+test "buffer: fillHostPatternU32 handles uniform, non-uniform, offset, and tail bytes" {
+    var uniform: [12]u8 = @splat(0);
+    fillHostPatternU32(&uniform, 2, 8, 0xABABABAB);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0, 0 }, &uniform);
+
+    var patterned: [12]u8 = @splat(0xFF);
+    fillHostPatternU32(&patterned, 3, 7, 0x11223344);
+    try std.testing.expectEqualSlices(
+        u8,
+        &[_]u8{ 0xFF, 0xFF, 0xFF, 0x44, 0x33, 0x22, 0x11, 0x44, 0x33, 0x22, 0xFF, 0xFF },
+        &patterned,
+    );
 }
 
 test "buffer: host-visible memset rejects an unmapped buffer" {

@@ -384,8 +384,46 @@ fn ensureMulMatYScratchBuffer(ctx: *graph.GraphComputeContext, size: u64) OpErro
     }
 
     ctx.prealloc_size_y = size;
+    ctx.clearPreallocYCache();
     ctx.prealloc_y = try waitAndRecreateReusableScratch(ctx, ctx.prealloc_y, size);
     return ctx.prealloc_y.?;
+}
+
+fn canReusePreallocYQ8_1(
+    ctx: *const graph.GraphComputeContext,
+    src: *const graph.GgmlTensor,
+    src_info: vk.DescriptorBufferInfo,
+    src_size: u64,
+    scratch_size: u64,
+    q8_pip: *pipeline.VkPipeline,
+) bool {
+    return ctx.prealloc_y != null and
+        ctx.prealloc_y.?.size >= scratch_size and
+        src_info.buffer != .null_handle and
+        ctx.prealloc_y_last_was_q8_1 and
+        ctx.prealloc_y_last_tensor == src and
+        ctx.prealloc_y_last_vk_buffer == src_info.buffer and
+        ctx.prealloc_y_last_offset == src_info.offset and
+        ctx.prealloc_y_last_src_size == src_size and
+        ctx.prealloc_y_last_size == scratch_size and
+        ctx.prealloc_y_last_pipeline == q8_pip;
+}
+
+fn recordPreallocYQ8_1(
+    ctx: *graph.GraphComputeContext,
+    src: *graph.GgmlTensor,
+    src_info: vk.DescriptorBufferInfo,
+    src_size: u64,
+    scratch_size: u64,
+    q8_pip: *pipeline.VkPipeline,
+) void {
+    ctx.prealloc_y_last_tensor = src;
+    ctx.prealloc_y_last_vk_buffer = src_info.buffer;
+    ctx.prealloc_y_last_offset = src_info.offset;
+    ctx.prealloc_y_last_src_size = src_size;
+    ctx.prealloc_y_last_size = scratch_size;
+    ctx.prealloc_y_last_pipeline = q8_pip;
+    ctx.prealloc_y_last_was_q8_1 = true;
 }
 
 fn ensureMulMatZScratchBuffer(ctx: *graph.GraphComputeContext, size: u64) OpError!*buffer.VkBuffer {
@@ -1920,6 +1958,7 @@ fn dispatchMulMatNoMSplit(
                     regular_y_reuse_pending = true;
                 }
 
+                ctx.clearPreallocYCache();
                 try dispatchCopyToScratchBuffer(ctx, s1, &s1_temp, scratch_buf, scratch_size);
                 s1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
                 staged_any = true;
@@ -1951,23 +1990,30 @@ fn dispatchMulMatNoMSplit(
 
             s1_temp = makeContigScratchAsType(s1, .Q8_1);
             const scratch_size: u64 = @intCast(s1_temp.nbytes());
+            const q8_pip = getPipelineForQuantizeQ8_1(ctx) orelse return OpError.NoPipeline;
+            const s1_src_info = getBufferInfo(s1, dev);
+            const s1_src_size: u64 = @intCast(s1.nbytes());
+            const reuse_q8_1 = canReusePreallocYQ8_1(ctx, s1, s1_src_info, s1_src_size, scratch_size, q8_pip);
             const reuse_existing_y = ctx.prealloc_y != null and ctx.prealloc_y.?.size >= scratch_size;
             const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
-            if (reuse_existing_y and ctx.prealloc_y_need_sync) {
-                regular_y_reuse_pending = true;
-            }
+            if (!reuse_q8_1) {
+                if (reuse_existing_y and ctx.prealloc_y_need_sync) {
+                    regular_y_reuse_pending = true;
+                }
 
-            if (need_regular_pre_dispatch_sync) {
-                recordMatVecRegularPreDispatchSyncCollapsed();
-            }
+                if (need_regular_pre_dispatch_sync) {
+                    recordMatVecRegularPreDispatchSyncCollapsed();
+                }
 
-            const quantize_timer = startMatVecScratchStatsTimer();
-            try dispatchQuantizeQ8_1ToScratchBuffer(ctx, s1, scratch_buf, scratch_size);
-            recordMatVecRegularQ8_1QuantizeTime(quantize_timer);
+                const quantize_timer = startMatVecScratchStatsTimer();
+                try dispatchQuantizeQ8_1ToScratchBuffer(ctx, s1, scratch_buf, scratch_size);
+                recordMatVecRegularQ8_1QuantizeTime(quantize_timer);
+                recordPreallocYQ8_1(ctx, s1, s1_src_info, s1_src_size, scratch_size, q8_pip);
+                need_regular_pre_dispatch_sync = true;
+                used_regular_y_scratch = true;
+            }
             s1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
             use_scratch = true;
-            need_regular_pre_dispatch_sync = true;
-            used_regular_y_scratch = true;
         }
 
         if (!use_nc_path and need_regular_pre_dispatch_sync) {
@@ -2596,6 +2642,7 @@ fn dispatchMulMatNoMSplit(
                 context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
                 ctx.prealloc_y_need_sync = false;
             }
+            ctx.clearPreallocYCache();
             try dispatchCopyToScratchBuffer(ctx, s1, &scratch_s1, scratch_buf, scratch_size);
             effective_s1 = &scratch_s1;
             effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
@@ -2660,6 +2707,7 @@ fn dispatchMulMatNoMSplit(
                 ctx.prealloc_y_need_sync = false;
             }
 
+            ctx.clearPreallocYCache();
             try dispatchCopyToScratchBuffer(ctx, s1, &scratch_s1, scratch_buf, scratch_size);
             effective_s1 = &scratch_s1;
             effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
@@ -2976,13 +3024,20 @@ pub fn dispatchMulMatId(
         // Q8_1-backed matrix-id family.
         scratch_s1 = makeContigScratchAsType(s1, .Q8_1);
         const scratch_size: u64 = @intCast(scratch_s1.nbytes());
+        const q8_pip = getPipelineForQuantizeQ8_1(ctx) orelse return OpError.NoPipeline;
+        const s1_src_info = getBufferInfo(s1, dev);
+        const s1_src_size: u64 = @intCast(s1.nbytes());
+        const reuse_q8_1 = canReusePreallocYQ8_1(ctx, s1, s1_src_info, s1_src_size, scratch_size, q8_pip);
         const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
-        if (ctx.prealloc_y_need_sync) {
+        if (!reuse_q8_1) {
+            if (ctx.prealloc_y_need_sync) {
+                context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+                ctx.prealloc_y_need_sync = false;
+            }
+            try dispatchQuantizeQ8_1ToScratchBuffer(ctx, s1, scratch_buf, scratch_size);
             context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
-            ctx.prealloc_y_need_sync = false;
+            recordPreallocYQ8_1(ctx, s1, s1_src_info, s1_src_size, scratch_size, q8_pip);
         }
-        try dispatchQuantizeQ8_1ToScratchBuffer(ctx, s1, scratch_buf, scratch_size);
-        context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
         effective_s1 = &scratch_s1;
         effective_src1_type = .q8_1;
         effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
@@ -3005,6 +3060,7 @@ pub fn dispatchMulMatId(
             context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
             ctx.prealloc_y_need_sync = false;
         }
+        ctx.clearPreallocYCache();
         try dispatchCopyToScratchBuffer(ctx, s1, &scratch_s1, scratch_buf, scratch_size);
         context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
         effective_s1 = &scratch_s1;
@@ -3030,6 +3086,7 @@ pub fn dispatchMulMatId(
             context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
             ctx.prealloc_y_need_sync = false;
         }
+        ctx.clearPreallocYCache();
         try dispatchCopyToScratchBuffer(ctx, s1, &scratch_s1, scratch_buf, scratch_size);
         context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
         effective_s1 = &scratch_s1;
@@ -3283,15 +3340,22 @@ fn dispatchMulMatVecId(
     if (quantize_y) {
         var scratch_s1 = makeContigScratchAsType(s1, .Q8_1);
         const scratch_size: u64 = @intCast(scratch_s1.nbytes());
+        const q8_pip = getPipelineForQuantizeQ8_1(ctx) orelse return OpError.NoPipeline;
+        const s1_src_info = getBufferInfo(s1, dev);
+        const s1_src_size: u64 = @intCast(s1.nbytes());
+        const reuse_q8_1 = canReusePreallocYQ8_1(ctx, s1, s1_src_info, s1_src_size, scratch_size, q8_pip);
         const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
 
-        if (ctx.prealloc_y_need_sync) {
-            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
-            ctx.prealloc_y_need_sync = false;
-        }
+        if (!reuse_q8_1) {
+            if (ctx.prealloc_y_need_sync) {
+                context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+                ctx.prealloc_y_need_sync = false;
+            }
 
-        try dispatchQuantizeQ8_1ToScratchBuffer(ctx, s1, scratch_buf, scratch_size);
-        context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+            try dispatchQuantizeQ8_1ToScratchBuffer(ctx, s1, scratch_buf, scratch_size);
+            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_buffers", err);
+            recordPreallocYQ8_1(ctx, s1, s1_src_info, s1_src_size, scratch_size, q8_pip);
+        }
         effective_s1 = &scratch_s1;
         effective_src1_type = .q8_1;
         effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
@@ -4575,4 +4639,54 @@ test "dispatchMulMatId builder shape matches backend contract" {
     try testing.expect(out.src[0] == weights);
     try testing.expect(out.src[1] == input);
     try testing.expect(out.src[2] == ids);
+}
+
+test "prealloc_y Q8_1 cache validates tensor, buffer, sizes, pipeline, and clear" {
+    const allocator = testing.allocator;
+    const ggml_ctx = try ggml.ggml_init(allocator, .{ .mem_size = 1024 * 1024, .no_alloc = false, .pool_allocator = null });
+    defer ggml.ggml_free(ggml_ctx);
+
+    var ctx = graph.GraphComputeContext.init(allocator);
+    defer ctx.deinit();
+
+    var scratch = buffer.VkBuffer{ .size = 128 };
+    ctx.prealloc_y = &scratch;
+    defer ctx.prealloc_y = null;
+
+    const src_a = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, 32);
+    const src_b = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, 32);
+    var pip_a = pipeline.VkPipeline{
+        .name = "quantize_q8_1_x4",
+        .push_constant_size = 4,
+        .parameter_count = 2,
+        .wg_denoms = .{ 32, 1, 1 },
+        .alignment = 1,
+    };
+    var pip_b = pipeline.VkPipeline{
+        .name = "quantize_q8_1_x4_subgroup",
+        .push_constant_size = 4,
+        .parameter_count = 2,
+        .wg_denoms = .{ 32, 1, 1 },
+        .alignment = 1,
+    };
+
+    const buf_a: vk.Buffer = @fromBackingInt(@intCast(101));
+    const buf_b: vk.Buffer = @fromBackingInt(@intCast(102));
+    const info_a = vk.DescriptorBufferInfo{ .buffer = buf_a, .offset = 64, .range = vk.WHOLE_SIZE };
+
+    recordPreallocYQ8_1(&ctx, src_a, info_a, 128, 36, &pip_a);
+    try testing.expect(canReusePreallocYQ8_1(&ctx, src_a, info_a, 128, 36, &pip_a));
+
+    // Reject mismatches across every cache key dimension.
+    try testing.expect(!canReusePreallocYQ8_1(&ctx, src_b, info_a, 128, 36, &pip_a));
+    try testing.expect(!canReusePreallocYQ8_1(&ctx, src_a, .{ .buffer = buf_b, .offset = 64, .range = vk.WHOLE_SIZE }, 128, 36, &pip_a));
+    try testing.expect(!canReusePreallocYQ8_1(&ctx, src_a, .{ .buffer = buf_a, .offset = 128, .range = vk.WHOLE_SIZE }, 128, 36, &pip_a));
+    try testing.expect(!canReusePreallocYQ8_1(&ctx, src_a, .{ .buffer = .null_handle, .offset = 64, .range = vk.WHOLE_SIZE }, 128, 36, &pip_a));
+    try testing.expect(!canReusePreallocYQ8_1(&ctx, src_a, info_a, 256, 36, &pip_a));
+    try testing.expect(!canReusePreallocYQ8_1(&ctx, src_a, info_a, 128, 72, &pip_a));
+    try testing.expect(!canReusePreallocYQ8_1(&ctx, src_a, info_a, 128, 36, &pip_b));
+    try testing.expect(!canReusePreallocYQ8_1(&ctx, src_a, info_a, 128, 256, &pip_a));
+
+    ctx.clearPreallocYCache();
+    try testing.expect(!canReusePreallocYQ8_1(&ctx, src_a, info_a, 128, 36, &pip_a));
 }

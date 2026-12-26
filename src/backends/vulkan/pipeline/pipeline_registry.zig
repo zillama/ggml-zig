@@ -1583,6 +1583,7 @@ pub const PipelineRegistry = struct {
                 .parameter_count = 5,
                 .wg_denoms = .{ tuning.rows_per_shader, 1, 1 },
                 .alignment = 1,
+                .disable_robustness = true,
                 .require_full_subgroups = tuning.require_full_subgroups,
                 .required_subgroup_size = tuning.required_subgroup_size,
             },
@@ -1641,8 +1642,6 @@ pub const PipelineRegistry = struct {
                 tuning.wg_size,
                 tuning.rows_per_shader,
                 tuning.required_subgroup_size,
-                m,
-                k,
                 (@as(u32, @intFromBool(tuning.require_full_subgroups)) << 1) | @as(u32, @intFromBool(tuning.use_subgroup_shader)),
             },
             shader_name,
@@ -1686,6 +1685,7 @@ pub const PipelineRegistry = struct {
                 .parameter_count = 6,
                 .wg_denoms = .{ tuning.rows_per_shader, 1, 1 },
                 .alignment = 1,
+                .disable_robustness = true,
                 .require_full_subgroups = tuning.require_full_subgroups,
                 .required_subgroup_size = tuning.required_subgroup_size,
             },
@@ -1723,7 +1723,13 @@ pub const PipelineRegistry = struct {
             dev.subgroup_size;
         if (subgroup_size == 0) return null;
 
-        if (self.dynamic_pipelines.quantize_q8_1.get(subgroup_size)) |pipeline_ptr| {
+        const use_subgroup = dev.subgroup_clustered and
+            dev.subgroup_require_full_support and
+            dev.getShader("quantize_q8_1_x4_subgroup") != null;
+        const shader_name: []const u8 = if (use_subgroup) "quantize_q8_1_x4_subgroup" else "quantize_q8_1_x4";
+        const key: u64 = (@as(u64, @intFromBool(use_subgroup)) << 32) | subgroup_size;
+
+        if (self.dynamic_pipelines.quantize_q8_1.get(key)) |pipeline_ptr| {
             return pipeline_ptr;
         }
 
@@ -1734,14 +1740,18 @@ pub const PipelineRegistry = struct {
         return try self.ensureCachedDynamicPipeline(
             dev,
             &self.dynamic_pipelines.quantize_q8_1,
-            subgroup_size,
+            key,
             .{
                 .pipeline_name = "quantize_q8_1_x4",
-                .shader_name = "quantize_q8_1_x4",
+                .shader_name = shader_name,
                 .push_constant_size = @sizeOf(push_constants.QuantizeQ8_1PushConstants),
                 .parameter_count = 2,
                 .wg_denoms = .{ 4 * subgroup_size, 1, 1 },
                 .alignment = 1,
+                .disable_robustness = use_subgroup,
+                .require_full_subgroups = use_subgroup,
+                // Pin subgroup size to match SpecId 0 (`GROUP_SIZE`) when supported so drivers cannot pick SIMD8/32.
+                .required_subgroup_size = if (use_subgroup and dev.subgroup_size_control) subgroup_size else 0,
             },
             spec,
         );
@@ -2141,7 +2151,11 @@ pub const PipelineRegistry = struct {
                 .shader_name = shader_name,
                 .push_constant_size = @sizeOf(push_constants.OpBinaryPushConstants),
                 .parameter_count = 3,
-                .wg_denoms = .{ if (src_type == .i32) 512 else 256, 1, 1 },
+                .wg_denoms = .{
+                    if (src_type == .f32 or src_type == .f16 or src_type == .bf16 or src_type == .i32) 512 else 1024,
+                    1,
+                    1,
+                },
                 .alignment = 1,
             },
             spec,
@@ -2265,7 +2279,7 @@ pub const PipelineRegistry = struct {
                 .shader_name = chosen_name,
                 .push_constant_size = @sizeOf(push_constants.OpUnaryPushConstants),
                 .parameter_count = 2,
-                .wg_denoms = .{ 256, 1, 1 },
+                .wg_denoms = .{ 512, 1, 1 },
                 .alignment = 1,
             },
             spec,

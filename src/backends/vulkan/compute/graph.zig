@@ -186,6 +186,14 @@ pub const GraphComputeContext = struct {
     prealloc_size_y: u64 = 0,
     prealloc_y: ?*buffer.VkBuffer = null,
     prealloc_y_need_sync: bool = false,
+    // Last Q8_1-quantized RHS cached in `prealloc_y` to skip redundant quantize + barriers.
+    prealloc_y_last_tensor: ?*GgmlTensor = null,
+    prealloc_y_last_vk_buffer: vk.Buffer = .null_handle,
+    prealloc_y_last_offset: u64 = 0,
+    prealloc_y_last_src_size: u64 = 0,
+    prealloc_y_last_size: u64 = 0,
+    prealloc_y_last_pipeline: ?*pipeline.VkPipeline = null,
+    prealloc_y_last_was_q8_1: bool = false,
     // Scratch buffer reserved for temporary non-contiguous output staging/copy-back.
     prealloc_size_z: u64 = 0,
     prealloc_z: ?*buffer.VkBuffer = null,
@@ -275,8 +283,19 @@ pub const GraphComputeContext = struct {
         self.almost_ready_fence_pending = false;
         self.prealloc_x_need_sync = false;
         self.prealloc_y_need_sync = false;
+        self.clearPreallocYCache();
         self.prealloc_z_need_sync = false;
         self.build_phase_stats = .{};
+    }
+
+    pub fn clearPreallocYCache(self: *GraphComputeContext) void {
+        self.prealloc_y_last_tensor = null;
+        self.prealloc_y_last_vk_buffer = .null_handle;
+        self.prealloc_y_last_offset = 0;
+        self.prealloc_y_last_src_size = 0;
+        self.prealloc_y_last_size = 0;
+        self.prealloc_y_last_pipeline = null;
+        self.prealloc_y_last_was_q8_1 = false;
     }
 };
 
@@ -808,6 +827,13 @@ pub fn buildGraph(
             const writes_to_memory = (ctx.fused_ops_write_mask & bit) != 0;
             if (writes_to_memory) {
                 const dst_tr = getTensorRangeTracked(ctx, buf_ctx, cur_node) catch |err| return logAndMapHazardError("record.dst_range", err);
+                if (ctx.prealloc_y_last_was_q8_1 and dst_tr.buf.buffer == ctx.prealloc_y_last_vk_buffer) {
+                    const cached_end = ctx.prealloc_y_last_offset +| ctx.prealloc_y_last_src_size;
+                    const dst_end = dst_tr.range.base +| dst_tr.range.size;
+                    if (dst_tr.range.base < cached_end and ctx.prealloc_y_last_offset < dst_end) {
+                        ctx.clearPreallocYCache();
+                    }
+                }
                 recordTensorRangeTracked(
                     ctx,
                     &ctx.unsynced_nodes_written,

@@ -107,6 +107,7 @@ fn ensureRepeatDstScratchBuffer(ctx: *graph.GraphComputeContext, size: u64) OpEr
     }
 
     ctx.prealloc_size_y = size;
+    ctx.clearPreallocYCache();
     ctx.prealloc_y = try waitAndRecreateReusableScratch(ctx, ctx.prealloc_y, size);
     return ctx.prealloc_y.?;
 }
@@ -627,6 +628,7 @@ pub fn dispatchRepeat(
     pc_f32.ne = @intCast(dst_ne);
     pc_f32.misalign_offsets = 0;
 
+    ctx.clearPreallocYCache();
     const pip_repeat = getPipelineForOp(ctx, .repeat, .f32, .f32) orelse return OpError.NoPipeline;
     const repeat_desc_infos = [_]vk.DescriptorBufferInfo{
         descriptorInfoFromSubbuffer(tmp_src_buf, 0, tmp_src_bytes),

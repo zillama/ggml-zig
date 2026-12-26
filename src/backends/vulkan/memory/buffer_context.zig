@@ -268,14 +268,11 @@ fn sortDeviceOrderByFreeBytes(order: []usize, free_bytes: []const u64, skip_mask
 fn pickDeviceOrderByAvailableMemory(allocator: std.mem.Allocator, tensor: *ggml.ggml_tensor_struct) ?[]usize {
     if (!instance.isInitialized()) return null;
     const n_devices = instance.getDeviceCount();
-    if (n_devices == 0) return null;
+    if (n_devices == 0 or n_devices > instance.GGML_VK_MAX_DEVICES) return null;
 
     const order = allocator.alloc(usize, n_devices) catch return null;
-    const free_bytes = allocator.alloc(u64, n_devices) catch {
-        allocator.free(order);
-        return null;
-    };
-    defer allocator.free(free_bytes);
+    var free_bytes_buf: [instance.GGML_VK_MAX_DEVICES]u64 = undefined;
+    const free_bytes = free_bytes_buf[0..n_devices];
     const skip_mask = snapshotDeviceSkipMask();
 
     for (0..n_devices) |dev_idx| {
@@ -2740,9 +2737,9 @@ fn getOrComputeAutoSplitPlan(
         }
     }
 
-    const weights = allocator.alloc(f64, n_devices) catch return null;
-    defer allocator.free(weights);
-    @memset(weights, 0);
+    if (n_devices > instance.GGML_VK_MAX_DEVICES) return null;
+    var weights_buf: [instance.GGML_VK_MAX_DEVICES]f64 = @splat(0);
+    const weights = weights_buf[0..n_devices];
 
     const avoid_mask = snapshotDeviceSkipMask();
 

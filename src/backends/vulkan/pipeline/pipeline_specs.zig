@@ -228,6 +228,7 @@ pub const embedded_basic_pipeline_specs = [_]StaticPipelineSpec{
         .source = .embedded,
         .push_constant_size = @sizeOf(push_constants.OpUnaryPushConstants),
         .parameter_count = 2,
+        // Embedded `scale_f32.comp` uses `local_size_x = 256` (1 element/thread), not `scale.comp`'s 128*4=512.
         .wg_denoms = .{ 256, 1, 1 },
     },
     .{

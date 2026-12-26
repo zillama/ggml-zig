@@ -6151,3 +6151,197 @@ test "e2e: backendGraphCompute executes rms_norm+mul graph" {
         try std.testing.expectApproxEqAbs(expected, val, 0.01);
     }
 }
+
+test "E2E: scale_f32 covers elements beyond 256 and 512" {
+    const allocator = std.testing.allocator;
+    instance.instanceInit(allocator) catch return error.SkipZigTest;
+    defer instance.instanceDeinit();
+
+    _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
+    defer backend_mod.deinitRegistry();
+
+    if (buffer_context.getGlobalContext() == null) {
+        const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
+    }
+    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+
+    const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 4 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
+    defer ggml.ggml_free(ggml_ctx);
+
+    const n: usize = 1024;
+    const x = ggml.ggml_new_tensor_1d(ggml_ctx, .F32, @intCast(n));
+    const out = ggml.ggml_scale(ggml_ctx, x, 0.5);
+
+    const host_x = try allocator.alloc(f32, n);
+    defer allocator.free(host_x);
+    for (host_x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i + 1));
+    x.data = @ptrCast(host_x.ptr);
+
+    _ = try buf_ctx.allocateAndUpload(x);
+    _ = try buf_ctx.allocateForTensor(out);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 16);
+    defer cgraph.deinit(allocator);
+    try cgraph.build_forward_expand(out);
+
+    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    defer backend_mod.backendVkFree(allocator, vk_backend);
+
+    try backend_mod.backendGraphCompute(vk_backend, @ptrCast(&cgraph));
+
+    const result = try readTensorF32(out, buf_ctx);
+    defer allocator.free(result);
+    for (result, 0..) |val, i| {
+        try std.testing.expectApproxEqAbs(host_x[i] * 0.5, val, 1e-5);
+    }
+}
+
+test "E2E: relu_f32 and get_rows_f32 cover full rows beyond 512" {
+    const allocator = std.testing.allocator;
+    instance.instanceInit(allocator) catch return error.SkipZigTest;
+    defer instance.instanceDeinit();
+
+    _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
+    defer backend_mod.deinitRegistry();
+
+    if (buffer_context.getGlobalContext() == null) {
+        const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
+    }
+    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+
+    const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 4 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
+    defer ggml.ggml_free(ggml_ctx);
+
+    const cols: usize = 2048;
+    const rows: usize = 2;
+    const table = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(cols), @intCast(rows));
+    const idx = ggml.ggml_new_tensor_1d(ggml_ctx, .I32, 1);
+    const row = ggml.ggml_get_rows(ggml_ctx, table, idx);
+    const out = ggml.ggml_relu(ggml_ctx, row);
+
+    const host_table = try allocator.alloc(f32, cols * rows);
+    defer allocator.free(host_table);
+    for (0..rows) |r| {
+        for (0..cols) |c| {
+            const signed: f32 = @as(f32, @floatFromInt(c)) - 1024.0;
+            host_table[r * cols + c] = if (r == 1) signed else -signed;
+        }
+    }
+    const host_idx = [_]i32{1};
+    table.data = @ptrCast(host_table.ptr);
+    idx.data = @ptrCast(@constCast(&host_idx));
+
+    _ = try buf_ctx.allocateAndUpload(table);
+    _ = try buf_ctx.allocateAndUpload(idx);
+    _ = try buf_ctx.allocateForTensor(row);
+    _ = try buf_ctx.allocateForTensor(out);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 16);
+    defer cgraph.deinit(allocator);
+    try cgraph.build_forward_expand(out);
+
+    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    defer backend_mod.backendVkFree(allocator, vk_backend);
+
+    try backend_mod.backendGraphCompute(vk_backend, @ptrCast(&cgraph));
+
+    const result = try readTensorF32(out, buf_ctx);
+    defer allocator.free(result);
+    for (result, 0..) |val, c| {
+        const expected = @max(host_table[cols + c], 0.0);
+        try std.testing.expectApproxEqAbs(expected, val, 1e-5);
+    }
+}
+
+test "E2E: Q4_0 matvec K=1024 matches CPU across shared Q8_1 input" {
+    const allocator = std.testing.allocator;
+    instance.instanceInit(allocator) catch return error.SkipZigTest;
+    defer instance.instanceDeinit();
+
+    _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
+    defer backend_mod.deinitRegistry();
+
+    if (buffer_context.getGlobalContext() == null) {
+        const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
+    }
+    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+
+    const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
+    defer ggml.ggml_free(ggml_ctx);
+
+    const K: usize = 1024;
+    const M: usize = 8;
+    const w0 = ggml.ggml_new_tensor_2d(ggml_ctx, .Q4_0, @intCast(K), @intCast(M));
+    const w1 = ggml.ggml_new_tensor_2d(ggml_ctx, .Q4_0, @intCast(K), @intCast(M));
+    const x = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(K), 1);
+    const y0 = ggml.ggml_mul_mat(ggml_ctx, w0, x);
+    const y1 = ggml.ggml_mul_mat(ggml_ctx, w1, x);
+    const out = ggml.ggml_add(ggml_ctx, y0, y1);
+
+    const row_bytes: usize = ggml.ggml_type.row_size(.Q4_0, @intCast(K));
+    const host_w0 = try allocator.alloc(u8, row_bytes * M);
+    defer allocator.free(host_w0);
+    const host_w1 = try allocator.alloc(u8, row_bytes * M);
+    defer allocator.free(host_w1);
+    const host_x = try allocator.alloc(f32, K);
+    defer allocator.free(host_x);
+
+    for (0..K) |k| {
+        host_x[k] = @as(f32, @floatFromInt(@as(i32, @intCast(k % 29)) - 14)) * 0.05;
+    }
+
+    const BlockQ40 = ggml.BlockQ4_0;
+    const blocks_per_row: usize = K / 32;
+    for (0..M) |m| {
+        for ([_][]u8{ host_w0, host_w1 }, [_]usize{ 0, 5 }) |hw, shift| {
+            const row = hw[m * row_bytes ..][0..row_bytes];
+            for (0..blocks_per_row) |b| {
+                const blk_bytes = row[b * @sizeOf(BlockQ40) ..][0..@sizeOf(BlockQ40)];
+                var blk: *BlockQ40 = @ptrCast(@alignCast(blk_bytes.ptr));
+                blk.d = 0.5;
+                for (0..16) |j| {
+                    const k0 = b * 32 + j;
+                    const k1 = b * 32 + j + 16;
+                    const n0: u8 = @intCast((k0 + m + shift) & 0xF);
+                    const n1: u8 = @intCast((k1 + m + shift) & 0xF);
+                    blk.qs[j] = n0 | (n1 << 4);
+                }
+            }
+        }
+    }
+
+    w0.data = @ptrCast(host_w0.ptr);
+    w1.data = @ptrCast(host_w1.ptr);
+    x.data = @ptrCast(host_x.ptr);
+
+    _ = try buf_ctx.allocateAndUpload(w0);
+    _ = try buf_ctx.allocateAndUpload(w1);
+    _ = try buf_ctx.allocateAndUpload(x);
+    _ = try buf_ctx.allocateForTensor(y0);
+    _ = try buf_ctx.allocateForTensor(y1);
+    _ = try buf_ctx.allocateForTensor(out);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 32);
+    defer cgraph.deinit(allocator);
+    try cgraph.build_forward_expand(out);
+
+    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    defer backend_mod.backendVkFree(allocator, vk_backend);
+
+    try backend_mod.backendGraphCompute(vk_backend, @ptrCast(&cgraph));
+
+    const result = try readTensorF32(out, buf_ctx);
+    defer allocator.free(result);
+    for (0..M) |m| {
+        var expected: f32 = 0.0;
+        for (0..K) |k| {
+            const v0: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((k + m) & 0xF)) - 8)) * 0.5;
+            const v1: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((k + m + 5) & 0xF)) - 8)) * 0.5;
+            expected += (v0 + v1) * host_x[k];
+        }
+        try std.testing.expectApproxEqAbs(expected, result[m], 0.5);
+    }
+}

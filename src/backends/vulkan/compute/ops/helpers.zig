@@ -27,11 +27,8 @@ const op_error = @import("../op_error.zig");
 pub const OpError = op_error.OpError;
 
 // ============================================================================
-// Global State (for sparse buffer clearing)
+// Sparse Buffer Clearing
 // ============================================================================
-
-var g_set_rows_cleared_mu: std.Io.Mutex = .init;
-var g_set_rows_cleared: ?std.AutoHashMap(*buffer.VkBuffer, void) = null;
 
 pub fn ensureSparseDstClearedOnce(ctx: *graph.GraphComputeContext, dst: *graph.GgmlTensor) OpError!void {
     if (env.getString("GGML_VK_CLEAR_SPARSE_DST") == null) return;
@@ -42,14 +39,7 @@ pub fn ensureSparseDstClearedOnce(ctx: *graph.GraphComputeContext, dst: *graph.G
     // subsequent compute dispatch, then insert a transfer->compute barrier.
     if (buffer_context.getGlobalContext()) |buf_ctx| {
         if (buf_ctx.getTensorBuffer(dst)) |dst_buf| {
-            std.Io.Threaded.mutexLockUncancelable(&g_set_rows_cleared_mu);
-            defer std.Io.Threaded.mutexUnlock(&g_set_rows_cleared_mu);
-
-            if (g_set_rows_cleared == null) {
-                g_set_rows_cleared = std.AutoHashMap(*buffer.VkBuffer, void).init(std.heap.page_allocator);
-            }
-            var cleared = g_set_rows_cleared.?;
-            if (!cleared.contains(dst_buf)) {
+            if (!dst_buf.set_rows_cleared) {
                 const dev = ctx.device orelse return OpError.NoDevice;
                 const vkd = dev.vkd orelse return OpError.NoDevice;
                 const compute_ctx = ctx.compute_ctx orelse return OpError.NoDevice;
@@ -62,8 +52,7 @@ pub fn ensureSparseDstClearedOnce(ctx: *graph.GraphComputeContext, dst: *graph.G
                     std.log.err("vk set_rows clear sync_buffers failed: {s}", .{@errorName(err)});
                     return OpError.SyncFailed;
                 };
-                cleared.put(dst_buf, {}) catch return OpError.OutOfMemory;
-                g_set_rows_cleared = cleared;
+                dst_buf.set_rows_cleared = true;
             }
         }
     }

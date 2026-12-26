@@ -118,6 +118,10 @@ pub const VkDevice = struct {
     // -- Workgroup limits --
     max_workgroup_size_log2: u32 = 10, // floor(log2(maxComputeWorkGroupInvocations))
 
+    // -- Cached memory properties (avoids querying driver on every buffer alloc) --
+    memory_properties: vk.PhysicalDeviceMemoryProperties = std.mem.zeroes(vk.PhysicalDeviceMemoryProperties),
+    has_memory_properties: bool = false,
+
     // -- Cooperative matrix support --
     coopmat_support: bool = false, // VK_KHR_cooperative_matrix
     coopmat_acc_f32_support: bool = false,

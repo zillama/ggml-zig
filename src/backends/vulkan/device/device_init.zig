@@ -1107,6 +1107,8 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
 
     // Get device properties
     device.properties = vki.getPhysicalDeviceProperties(physical_device);
+    device.memory_properties = vki.getPhysicalDeviceMemoryProperties(physical_device);
+    device.has_memory_properties = true;
     device.vendor_id = device.properties.vendor_id;
 
     // CRITICAL FIX (Bug #12): Compute max_workgroup_size_log2 from device properties
