@@ -785,6 +785,15 @@ pub fn getPipelineForCopyContig(
     return registry.getPipelineForCopyContig(src_type, dst_type);
 }
 
+/// Get 32x32 tiled transpose copy pipeline for same-type 2- or 4-byte tensors.
+pub fn getPipelineForCopyTranspose(
+    ctx: *graph.GraphComputeContext,
+    elem_bytes: u32,
+) ?*pipeline.VkPipeline {
+    const registry = pipeline_registry.getRegistryFromContext(ctx) orelse return null;
+    return registry.getPipelineForCopyTranspose(elem_bytes);
+}
+
 /// Get the preferred pipeline for a copy between two tensors, using the flat
 /// 1D `contig_cpy` shader when both are non-quantized and contiguous.
 pub fn getPipelineForCopyTensors(

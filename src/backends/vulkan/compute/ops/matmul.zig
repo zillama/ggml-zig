@@ -5232,3 +5232,111 @@ test "dispatchCpy contig_cpy_f32_f32 handles unrolled and tail elements" {
         try testing.expectEqual(exp, got);
     }
 }
+
+test "dispatchCpy cpy_transpose_32 handles unaligned batched transpose" {
+    const allocator = testing.allocator;
+    var ctx = TestContext.init(allocator) catch |err| {
+        if (err == error.VulkanUnavailable or err == error.GgmlInitFailed) return;
+        return err;
+    };
+    defer ctx.deinit();
+
+    const dev = ctx.vk_backend.device orelse return error.SkipZigTest;
+    const ne0: usize = 41;
+    const ne1: usize = 37;
+    const ne2: usize = 2;
+    const total = ne0 * ne1 * ne2;
+    const host_src = try allocator.alloc(f32, total);
+    defer allocator.free(host_src);
+    for (host_src, 0..) |*v, idx| {
+        v.* = @as(f32, @floatFromInt(idx)) * 0.25 - 3.0;
+    }
+
+    const src = ggml.ggml_new_tensor_3d(ctx.ggml_ctx, .F32, @intCast(ne0), @intCast(ne1), @intCast(ne2));
+    src.data = @ptrCast(host_src.ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(src);
+
+    const transposed = ggml.ggml_transpose(ctx.ggml_ctx, src);
+    const dst = ggml.ggml_cont(ctx.ggml_ctx, transposed);
+    _ = try ctx.buf_ctx.allocateForTensor(dst);
+
+    const pre_exec_dev_idx = buffer_context.getTensorDeviceIdx(dst) orelse dev.idx;
+    const pre_exec_dev = try device_init.getDevice(allocator, pre_exec_dev_idx);
+    const had_strided_cpy = pre_exec_dev.pipeline_registry.pipelines.pipeline_cpy_f32_f32 != null;
+
+    try ctx.executeGraph(dst);
+    const exec_dev_idx = buffer_context.getTensorDeviceIdx(dst) orelse dev.idx;
+    const exec_dev = try device_init.getDevice(allocator, exec_dev_idx);
+    try testing.expect(exec_dev.pipeline_registry.pipelines.pipeline_cpy_transpose_32 != null);
+    if (exec_dev_idx == pre_exec_dev_idx and !had_strided_cpy) {
+        try testing.expect(exec_dev.pipeline_registry.pipelines.pipeline_cpy_f32_f32 == null);
+    }
+
+    const out = try ctx.readF32(dst);
+    defer allocator.free(out);
+    for (0..ne2) |batch| {
+        for (0..ne0) |row| {
+            for (0..ne1) |col| {
+                const exp = host_src[batch * ne0 * ne1 + col * ne0 + row];
+                const got = out[batch * ne0 * ne1 + row * ne1 + col];
+                try testing.expectEqual(exp, got);
+            }
+        }
+    }
+}
+
+test "dispatchCpy cpy_transpose_16 handles unaligned batched f16 transpose" {
+    const allocator = testing.allocator;
+    var ctx = TestContext.init(allocator) catch |err| {
+        if (err == error.VulkanUnavailable or err == error.GgmlInitFailed) return;
+        return err;
+    };
+    defer ctx.deinit();
+
+    const dev = ctx.vk_backend.device orelse return error.SkipZigTest;
+    const ne0: usize = 35;
+    const ne1: usize = 33;
+    const ne2: usize = 2;
+    const total = ne0 * ne1 * ne2;
+    const host_src = try allocator.alloc(u16, total);
+    defer allocator.free(host_src);
+    for (host_src, 0..) |*v, idx| {
+        v.* = @intCast((idx * 17 + 5) & 0x7bff);
+    }
+
+    const src = ggml.ggml_new_tensor_3d(ctx.ggml_ctx, .F16, @intCast(ne0), @intCast(ne1), @intCast(ne2));
+    src.data = @ptrCast(host_src.ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(src);
+
+    const transposed = ggml.ggml_transpose(ctx.ggml_ctx, src);
+    const dst = ggml.ggml_cont(ctx.ggml_ctx, transposed);
+    _ = try ctx.buf_ctx.allocateForTensor(dst);
+
+    const pre_exec_dev_idx = buffer_context.getTensorDeviceIdx(dst) orelse dev.idx;
+    const pre_exec_dev = try device_init.getDevice(allocator, pre_exec_dev_idx);
+    const had_strided_cpy = pre_exec_dev.pipeline_registry.pipelines.pipeline_cpy_f16_f16 != null;
+
+    try ctx.executeGraph(dst);
+    const exec_dev_idx = buffer_context.getTensorDeviceIdx(dst) orelse dev.idx;
+    const exec_dev = try device_init.getDevice(allocator, exec_dev_idx);
+    try testing.expect(exec_dev.pipeline_registry.pipelines.pipeline_cpy_transpose_16 != null);
+    if (exec_dev_idx == pre_exec_dev_idx and !had_strided_cpy) {
+        try testing.expect(exec_dev.pipeline_registry.pipelines.pipeline_cpy_f16_f16 == null);
+    }
+
+    const buf = ctx.buf_ctx.getTensorBuffer(dst) orelse return error.BufferNotFound;
+    const base_off: u64 = ctx.buf_ctx.getTensorOffset(dst) + @as(u64, @intCast(dst.view_offs));
+    const out = try allocator.alloc(u16, total);
+    defer allocator.free(out);
+    try buffer.bufferRead(buf, base_off, @ptrCast(out.ptr), total * @sizeOf(u16));
+
+    for (0..ne2) |batch| {
+        for (0..ne0) |row| {
+            for (0..ne1) |col| {
+                const exp = host_src[batch * ne0 * ne1 + col * ne0 + row];
+                const got = out[batch * ne0 * ne1 + row * ne1 + col];
+                try testing.expectEqual(exp, got);
+            }
+        }
+    }
+}

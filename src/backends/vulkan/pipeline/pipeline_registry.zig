@@ -2806,6 +2806,49 @@ pub const PipelineRegistry = struct {
         );
     }
 
+    /// Get 32x32 tiled transpose copy pipeline for same-type 2- or 4-byte tensors.
+    pub fn getPipelineForCopyTranspose(
+        self: *PipelineRegistry,
+        elem_bytes: u32,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureCopyTransposePipeline,
+            .{elem_bytes},
+            "Failed to ensure copy transpose pipeline for {}B elements: {}",
+            .{elem_bytes},
+        );
+    }
+
+    fn ensureCopyTransposePipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        elem_bytes: u32,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        const slot, const shader_name = switch (elem_bytes) {
+            4 => .{ &self.pipelines.pipeline_cpy_transpose_32, "cpy_transpose_32" },
+            2 => .{ &self.pipelines.pipeline_cpy_transpose_16, "cpy_transpose_16" },
+            else => return null,
+        };
+        if (slot.*) |pipeline_ptr| return pipeline_ptr;
+
+        var spec = shader.SpecializationConstants.init(self.allocator);
+        defer spec.deinit();
+
+        return try self.ensureRuntimeSlotPipeline(
+            dev,
+            slot,
+            .{
+                .pipeline_name = shader_name,
+                .shader_name = shader_name,
+                .push_constant_size = @sizeOf(push_constants.OpUnaryPushConstants),
+                .parameter_count = 2,
+                .wg_denoms = .{ 1, 1, 1 },
+                .alignment = 1,
+            },
+            spec,
+        );
+    }
+
     fn ensureCopyPipelineFromSpecs(
         self: *PipelineRegistry,
         dev: *device_mod.VkDevice,

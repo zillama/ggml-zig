@@ -27,6 +27,9 @@ const getTypeSize = h.getTypeSize;
 const strideInElements = h.strideInElements;
 const calcStandardElements = h.calcStandardElements;
 const getPipelineForOp = h.getPipelineForOp;
+const getPipelineForCopy = h.getPipelineForCopy;
+const getPipelineForCopyContig = h.getPipelineForCopyContig;
+const getPipelineForCopyTranspose = h.getPipelineForCopyTranspose;
 const getPipelineForCopyTensors = h.getPipelineForCopyTensors;
 const dispatchPipeline = h.dispatchPipeline;
 const opDispatchUnaryPc = h.opDispatchUnaryPc;
@@ -938,9 +941,50 @@ pub fn dispatchCpy(
     // Calculate dispatch elements (spread across x/y/z to avoid exceeding per-dimension limits)
     const elements: [3]u32 = calcStandardElements(ne);
 
-    // Get cpy pipeline based on src/dst types; prefer flat 1D contig_cpy when
-    // both tensors are contiguous and non-quantized.
-    const pip = getPipelineForCopyTensors(ctx, s0, dst) orelse {
+    // Prefer flat 1D contig_cpy when both tensors are contiguous and non-quantized;
+    // otherwise use the 32x32 tiled cpy_transpose shader when dim1 is innermost
+    // in src and both tensors share the same 2- or 4-byte non-quantized type.
+    const src_vk_type = toVkType(s0.type_);
+    const dst_vk_type = toVkType(dst.type_);
+    const type_size = getTypeSize(dst_vk_type);
+    const is_contig = !src_vk_type.isQuantized() and !dst_vk_type.isQuantized() and
+        @constCast(s0).is_contiguous() and @constCast(dst).is_contiguous();
+    const is_transpose = !is_contig and
+        !src_vk_type.isQuantized() and
+        src_vk_type == dst_vk_type and
+        (type_size == 4 or type_size == 2) and
+        s0.strides[1] == type_size and
+        std.mem.eql(i64, s0.dims[0..], dst.dims[0..]) and
+        dst.dims[0] > 0 and dst.dims[1] > 0 and dst.dims[2] > 0 and dst.dims[3] > 0;
+
+    if (is_contig) {
+        if (getPipelineForCopyContig(ctx, src_vk_type, dst_vk_type)) |pip| {
+            try opDispatchUnaryPc(ctx, pip, s0, dst, &pc, elements);
+            return;
+        }
+    } else if (is_transpose) {
+        if (getPipelineForCopyTranspose(ctx, type_size)) |pip| {
+            const dev = ctx.device orelse return OpError.NoDevice;
+            const limits = dev.properties.limits.max_compute_work_group_count;
+            const wg_x: u32 = @min(
+                @as(u32, @intCast(std.math.divCeil(u64, @intCast(dst.dims[0]), 32) catch 1)),
+                limits[0],
+            );
+            const wg_y: u32 = @min(
+                @as(u32, @intCast(std.math.divCeil(u64, @intCast(dst.dims[1]), 32) catch 1)),
+                limits[1],
+            );
+            const wg_z_raw: u64 = @as(u64, @intCast(dst.dims[2])) * @as(u64, @intCast(dst.dims[3]));
+            const wg_z: u32 = @min(
+                @as(u32, @intCast(@min(wg_z_raw, std.math.maxInt(u32)))),
+                limits[2],
+            );
+            try opDispatchUnaryPc(ctx, pip, s0, dst, &pc, .{ wg_x, wg_y, wg_z });
+            return;
+        }
+    }
+
+    const pip = getPipelineForCopy(ctx, src_vk_type, dst_vk_type) orelse {
         return OpError.NoPipeline;
     };
 
