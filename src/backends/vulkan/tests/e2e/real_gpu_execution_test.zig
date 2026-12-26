@@ -6668,3 +6668,83 @@ test "E2E: suballocator packs small buffers into shared slab and frees cleanly" 
     created = 0;
     try std.testing.expectEqual(@as(usize, 0), dev.suballocator.slabs.items.len);
 }
+
+test "E2E: F32 matmul split_k K=4096 matches CPU" {
+    const allocator = std.testing.allocator;
+    instance.instanceInit(allocator) catch return error.SkipZigTest;
+    defer instance.instanceDeinit();
+
+    _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
+    defer backend_mod.deinitRegistry();
+
+    if (buffer_context.getGlobalContext() == null) {
+        const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
+    }
+    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+
+    const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
+    defer ggml.ggml_free(ggml_ctx);
+
+    // Exercise both vec4 (M=64, N=32) and scalar-tail (M=65, N=17, ne%4==1) split_k reduce paths.
+    const shapes = [_]struct { m: usize, n: usize }{
+        .{ .m = 64, .n = 32 },
+        .{ .m = 65, .n = 17 },
+    };
+    const K: usize = 4096;
+
+    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    defer backend_mod.backendVkFree(allocator, vk_backend);
+    try std.testing.expect(buf_ctx.device.pipeline_registry_initialized);
+    try std.testing.expect(buf_ctx.device.pipeline_registry.getPipelineForMulMatSplitKReduce() != null);
+
+    for (shapes) |shape| {
+        const M = shape.m;
+        const N = shape.n;
+        const w = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(K), @intCast(M));
+        const x = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(K), @intCast(N));
+        const y = ggml.ggml_mul_mat(ggml_ctx, w, x);
+        defer buf_ctx.freeTensorBuffer(y);
+        defer buf_ctx.freeTensorBuffer(x);
+        defer buf_ctx.freeTensorBuffer(w);
+
+        const host_w = try allocator.alloc(f32, K * M);
+        defer allocator.free(host_w);
+        const host_x = try allocator.alloc(f32, K * N);
+        defer allocator.free(host_x);
+        for (0..M) |m| {
+            for (0..K) |k| {
+                host_w[m * K + k] = @as(f32, @floatFromInt(@as(i32, @intCast((k + m * 3) % 13)) - 6)) * 0.02;
+            }
+        }
+        for (0..N) |n| {
+            for (0..K) |k| {
+                host_x[n * K + k] = @as(f32, @floatFromInt(@as(i32, @intCast((k + n * 5) % 11)) - 5)) * 0.02;
+            }
+        }
+
+        w.data = @ptrCast(host_w.ptr);
+        x.data = @ptrCast(host_x.ptr);
+        _ = try buf_ctx.allocateAndUpload(w);
+        _ = try buf_ctx.allocateAndUpload(x);
+        _ = try buf_ctx.allocateForTensor(y);
+
+        var cgraph = try ggml.ggml_cgraph.init(allocator, 16);
+        defer cgraph.deinit(allocator);
+        try cgraph.build_forward_expand(y);
+
+        try backend_mod.backendGraphCompute(vk_backend, @ptrCast(&cgraph));
+
+        const result = try readTensorF32(y, buf_ctx);
+        defer allocator.free(result);
+        for (0..N) |n| {
+            for (0..M) |m| {
+                var expected: f32 = 0.0;
+                for (0..K) |k| {
+                    expected += host_w[m * K + k] * host_x[n * K + k];
+                }
+                try std.testing.expectApproxEqAbs(expected, result[n * M + m], 1e-2);
+            }
+        }
+    }
+}

@@ -2394,6 +2394,13 @@ pub const PipelineRegistry = struct {
         return self.lookupTypedPipeline(kv_type, flash_attn_pipeline_lookup_specs[0..]);
     }
 
+    /// Get pipeline for matmul split-K reduction (`split_k_reduce.spv`).
+    pub fn getPipelineForMulMatSplitKReduce(
+        self: *const PipelineRegistry,
+    ) ?*pipeline.VkPipeline {
+        return self.pipelines.pipeline_matmul_split_k_reduce;
+    }
+
     /// Get pipeline for general operation (fallback)
     pub fn getPipelineForOp(
         self: *const PipelineRegistry,

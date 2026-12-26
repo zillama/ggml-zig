@@ -79,6 +79,12 @@ pub const MatMatPushConstants = extern struct {
     padded_N: u32 = 0,
 };
 
+// struct vk_matmul_reduce_push_constants (split_k_reduce.spv)
+pub const MatMulSplitKReducePushConstants = extern struct {
+    ne: u32 = 0,
+    k_num: u32 = 0,
+};
+
 // struct vk_mat_vec_push_constants
 pub const MatVecPushConstants = extern struct {
     ncols: u32 = 0,
@@ -462,6 +468,10 @@ comptime {
 
     expectLayoutSize(MatMatIdPushConstants, 56, "vk_mat_mat_id_push_constants");
     expectFieldOffset(MatMatIdPushConstants, "padded_N", 52, "vk_mat_mat_id_push_constants.padded_N");
+
+    expectLayoutSize(MatMulSplitKReducePushConstants, 8, "vk_matmul_reduce_push_constants");
+    expectFieldOffset(MatMulSplitKReducePushConstants, "ne", 0, "vk_matmul_reduce_push_constants.ne");
+    expectFieldOffset(MatMulSplitKReducePushConstants, "k_num", 4, "vk_matmul_reduce_push_constants.k_num");
 
     expectLayoutSize(MatVecIdPushConstants, 40, "vk_mat_vec_id_push_constants");
     expectFieldOffset(MatVecIdPushConstants, "fusion_flags", 28, "vk_mat_vec_id_push_constants.fusion_flags");

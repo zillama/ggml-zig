@@ -73,6 +73,7 @@ pub const fixed_pipeline_slot_names = &.{
     "pipeline_tri_f16",
     "pipeline_flash_attn_f16",
     "pipeline_flash_attn_f32",
+    "pipeline_matmul_split_k_reduce",
     "pipeline_multi_add_2",
     "pipeline_multi_add_3",
     "pipeline_multi_add_4",
@@ -214,6 +215,7 @@ pub const runtime_destroy_pipeline_specs = [_]PipelineSlotFieldSpec{
     .{ .slot_field = "pipeline_pool_2d_f32" },
     .{ .slot_field = "pipeline_flash_attn_f16" },
     .{ .slot_field = "pipeline_flash_attn_f32" },
+    .{ .slot_field = "pipeline_matmul_split_k_reduce" },
 };
 
 fn containsName(names: []const []const u8, needle: []const u8) bool {

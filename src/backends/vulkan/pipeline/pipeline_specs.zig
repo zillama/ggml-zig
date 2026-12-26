@@ -653,6 +653,15 @@ pub const vendored_special_pipeline_specs = [_]StaticPipelineSpec{
         .parameter_count = 2,
         .wg_denoms = .{ 512, 1, 1 },
     },
+    .{
+        .slot_field = "pipeline_matmul_split_k_reduce",
+        .pipeline_name = "split_k_reduce",
+        .source = .device,
+        .push_constant_size = @sizeOf(push_constants.MatMulSplitKReducePushConstants),
+        .parameter_count = 2,
+        .wg_denoms = .{ 256 * 4, 1, 1 },
+        .disable_robustness = true,
+    },
 };
 
 pub const vendored_cumsum_pipeline_specs = [_]StaticPipelineSpec{

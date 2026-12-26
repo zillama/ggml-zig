@@ -429,6 +429,105 @@ fn ensureMulMatZScratchBuffer(ctx: *graph.GraphComputeContext, size: u64) OpErro
     return ctx.prealloc_z.?;
 }
 
+fn ensureMulMatSplitKScratchBuffer(ctx: *graph.GraphComputeContext, size: u64) OpError!*buffer.VkBuffer {
+    if (ctx.prealloc_split_k) |scratch| {
+        if (scratch.size >= size) {
+            ctx.prealloc_size_split_k = size;
+            return scratch;
+        }
+    }
+
+    ctx.prealloc_size_split_k = size;
+    ctx.prealloc_split_k = try waitAndRecreateReusableScratch(ctx, ctx.prealloc_split_k, size);
+    return ctx.prealloc_split_k.?;
+}
+
+const MulMatSplitKPlan = struct {
+    split_k: u32,
+    k_split: u32,
+};
+
+fn chooseMulMatSplitK(
+    dev: *const device_mod.VkDevice,
+    m: u32,
+    n: u32,
+    k: u32,
+    batch: u32,
+    tile_m: u32,
+    tile_n: u32,
+    dst_type: ops.GgmlType,
+    stride_d: u32,
+    batch_stride_d: u32,
+    dst_contiguous: bool,
+    reduce_wg_x: u32,
+) MulMatSplitKPlan {
+    if (dev.disable_split_k or reduce_wg_x == 0 or dst_type != .f32 or !dst_contiguous) {
+        return .{ .split_k = 1, .k_split = k };
+    }
+    if (m == 0 or n == 0 or k < 512 or batch == 0 or tile_m == 0 or tile_n == 0) {
+        return .{ .split_k = 1, .k_split = k };
+    }
+    const mn_u64 = std.math.mul(u64, m, n) catch return .{ .split_k = 1, .k_split = k };
+    const total_elems = std.math.mul(u64, mn_u64, batch) catch return .{ .split_k = 1, .k_split = k };
+    if (total_elems == 0 or total_elems > std.math.maxInt(u32)) return .{ .split_k = 1, .k_split = k };
+    if (stride_d != m or @as(u64, batch_stride_d) != mn_u64) return .{ .split_k = 1, .k_split = k };
+    if (dev.max_compute_work_group_count[2] > 0 and batch > dev.max_compute_work_group_count[2]) {
+        return .{ .split_k = 1, .k_split = k };
+    }
+
+    const m_tiles: u64 = @intCast(utils.ceil_div(m, tile_m));
+    const n_tiles: u64 = @intCast(utils.ceil_div(n, tile_n));
+    const tiles: u64 = m_tiles * n_tiles * @as(u64, batch);
+
+    var split_k: u32 = 1;
+    if (dev.force_split_k == 1) {
+        return .{ .split_k = 1, .k_split = k };
+    } else if (dev.force_split_k > 1) {
+        split_k = @min(dev.force_split_k, 8);
+    } else if (k >= 2048) {
+        if (dev.shader_core_count > 0) {
+            const cores: u64 = dev.shader_core_count;
+            if (tiles <= cores / 2 and tiles > 0) {
+                split_k = @intCast(@min(@as(u64, 8), cores / tiles));
+            } else if (tiles <= (cores * 2) / 3) {
+                split_k = 3;
+            }
+        } else if (tiles <= 16 and k >= 4096) {
+            split_k = 4;
+        } else if (tiles <= 32) {
+            split_k = 2;
+        }
+    }
+
+    const reduce_wg = utils.ceil_div(@as(usize, @intCast(total_elems)), reduce_wg_x);
+    if (dev.max_compute_work_group_count[0] > 0 and reduce_wg > dev.max_compute_work_group_count[0]) {
+        return .{ .split_k = 1, .k_split = k };
+    }
+
+    while (split_k > 1) {
+        const split_u64: u64 = split_k;
+        const k_chunk = utils.ceil_div(@as(usize, k), @as(usize, split_k));
+        const k_split_u64 = std.mem.alignForward(u64, @intCast(k_chunk), 256);
+        const non_empty = k_split_u64 * (split_u64 - 1) < @as(u64, k);
+        const wg_x_ok = m_tiles * split_u64 <= std.math.maxInt(u32) and
+            (dev.max_compute_work_group_count[0] == 0 or m_tiles * split_u64 <= dev.max_compute_work_group_count[0]);
+        const elems_x_ok = m_tiles * @as(u64, tile_m) * split_u64 <= std.math.maxInt(u32);
+        const bytes_opt = std.math.mul(u64, total_elems * @sizeOf(f32), split_u64) catch null;
+        const bytes_ok = if (bytes_opt) |b|
+            (dev.max_storage_buffer_range == 0 or b <= dev.max_storage_buffer_range) and
+                (dev.max_buffer_size == 0 or b <= dev.max_buffer_size)
+        else
+            false;
+
+        if (non_empty and wg_x_ok and elems_x_ok and bytes_ok and k_split_u64 <= std.math.maxInt(u32)) {
+            return .{ .split_k = split_k, .k_split = @intCast(k_split_u64) };
+        }
+        split_k -= 1;
+    }
+
+    return .{ .split_k = 1, .k_split = k };
+}
+
 fn ensureMulMatXScratchBuffer(ctx: *graph.GraphComputeContext, size: u64) OpError!*buffer.VkBuffer {
     if (ctx.prealloc_x) |scratch| {
         if (scratch.size >= size) {
@@ -2810,20 +2909,85 @@ fn dispatchMulMatNoMSplit(
     const src1_buf = effective_src1_buf orelse getBufferInfo(effective_s1, dev);
     const dst_buf = getBufferInfo(dst, dev);
 
-    const descriptor_infos = [_]vk.DescriptorBufferInfo{
-        src0_buf,
-        src1_buf,
-        dst_buf,
-    };
+    const m_u32: u32 = @intCast(ne01);
+    const n_u32: u32 = @intCast(ne11);
+    const k_u32: u32 = @intCast(ne00);
+    const batch_u32: u32 = @intCast(ne12 * ne13);
+    const reduce_p_opt = h.getPipelineForMulMatSplitKReduce(ctx);
+    const split_plan = if (reduce_p_opt) |reduce_p|
+        if (ne0 == ne01 and ne1 == ne11)
+            chooseMulMatSplitK(
+                dev,
+                m_u32,
+                n_u32,
+                k_u32,
+                batch_u32,
+                p.wg_denoms[0],
+                p.wg_denoms[1],
+                dst_type,
+                stride_d_mat,
+                batch_stride_d_mat,
+                dst.is_contiguous(),
+                reduce_p.wg_denoms[0],
+            )
+        else
+            MulMatSplitKPlan{ .split_k = 1, .k_split = k_u32 }
+    else
+        MulMatSplitKPlan{ .split_k = 1, .k_split = k_u32 };
 
-    // Calculate workgroup count based on tile size
-    // Workgroups tile the output matrix
-    // Vendor dispatch batches over src1's extra dims (ne12 * ne13), not src0's.
-    // See vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_matmul(..., batch = ne12*ne13).
-    const elements = [3]u32{ @intCast(ne0), @intCast(ne1), @intCast(ne12 * ne13) };
+    if (split_plan.split_k > 1) {
+        const reduce_p = reduce_p_opt.?;
+        const total_dst_elems: u64 = @as(u64, m_u32) * @as(u64, n_u32) * @as(u64, batch_u32);
+        const split_k_bytes: u64 = total_dst_elems * @as(u64, split_plan.split_k) * @sizeOf(f32);
+        const split_k_buf = try ensureMulMatSplitKScratchBuffer(ctx, split_k_bytes);
+        const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
+        const vkd = dev.vkd orelse return OpError.NoDevice;
+        if (ctx.prealloc_split_k_need_sync) {
+            context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.split_k_pre_sync", err);
+        }
 
-    // Dispatch
-    try dispatchPipeline(ctx, p, &descriptor_infos, std.mem.asBytes(&pc), elements);
+        var pc_split = pc;
+        pc_split.k_split = split_plan.k_split;
+        const split_k_desc = vk.DescriptorBufferInfo{
+            .buffer = split_k_buf.buffer,
+            .offset = 0,
+            .range = split_k_bytes,
+        };
+        const split_descs = [_]vk.DescriptorBufferInfo{
+            src0_buf,
+            src1_buf,
+            split_k_desc,
+        };
+        const split_m_elems: u32 = @intCast(utils.ceil_div(m_u32, p.wg_denoms[0]) * p.wg_denoms[0] * split_plan.split_k);
+        try dispatchPipeline(ctx, p, &split_descs, std.mem.asBytes(&pc_split), .{ split_m_elems, n_u32, batch_u32 });
+
+        context_mod.sync_buffers(null, subctx, false, vkd) catch |err| return h.logAndMapSyncError("matmul.split_k_reduce_sync", err);
+        const reduce_pc = push_constants.MatMulSplitKReducePushConstants{
+            .ne = @intCast(total_dst_elems),
+            .k_num = split_plan.split_k,
+        };
+        const reduce_descs = [_]vk.DescriptorBufferInfo{
+            split_k_desc,
+            dst_buf,
+        };
+        try dispatchPipeline(ctx, reduce_p, &reduce_descs, std.mem.asBytes(&reduce_pc), .{ @intCast(total_dst_elems), 1, 1 });
+        ctx.prealloc_split_k_need_sync = true;
+    } else {
+        const descriptor_infos = [_]vk.DescriptorBufferInfo{
+            src0_buf,
+            src1_buf,
+            dst_buf,
+        };
+
+        // Calculate workgroup count based on tile size
+        // Workgroups tile the output matrix
+        // Vendor dispatch batches over src1's extra dims (ne12 * ne13), not src0's.
+        // See vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: ggml_vk_matmul(..., batch = ne12*ne13).
+        const elements = [3]u32{ @intCast(ne0), @intCast(ne1), batch_u32 };
+
+        // Dispatch
+        try dispatchPipeline(ctx, p, &descriptor_infos, std.mem.asBytes(&pc), elements);
+    }
 
     if (effective_src0_buf != null) {
         ctx.prealloc_x_need_sync = true;
@@ -4701,4 +4865,46 @@ test "prealloc_y Q8_1 cache validates tensor, buffer, sizes, pipeline, and clear
 
     ctx.clearPreallocYCache();
     try testing.expect(!canReusePreallocYQ8_1(&ctx, src_a, info_a, 128, 36, &pip_a));
+}
+
+test "chooseMulMatSplitK enforces alignment, contiguity, and limits" {
+    var dev = device_mod.VkDevice.init(testing.allocator, 0);
+    dev.max_compute_work_group_count = .{ 65535, 65535, 65535 };
+    dev.max_storage_buffer_range = 64 * 1024 * 1024;
+    dev.max_buffer_size = 64 * 1024 * 1024;
+
+    const p4 = chooseMulMatSplitK(&dev, 64, 32, 4096, 1, 64, 64, .f32, 64, 64 * 32, true, 1024);
+    try testing.expectEqual(@as(u32, 4), p4.split_k);
+    try testing.expectEqual(@as(u32, 1024), p4.k_split);
+
+    // Non-contiguous or non-F32 output disables split-K.
+    const non_contig = chooseMulMatSplitK(&dev, 64, 32, 4096, 1, 64, 64, .f32, 64, 64 * 32, false, 1024);
+    try testing.expectEqual(@as(u32, 1), non_contig.split_k);
+    const non_f32 = chooseMulMatSplitK(&dev, 64, 32, 4096, 1, 64, 64, .f16, 64, 64 * 32, true, 1024);
+    try testing.expectEqual(@as(u32, 1), non_f32.split_k);
+
+    // Explicit disable wins over force_split_k.
+    dev.force_split_k = 4;
+    dev.disable_split_k = true;
+    const disabled = chooseMulMatSplitK(&dev, 64, 32, 4096, 1, 64, 64, .f32, 64, 64 * 32, true, 1024);
+    try testing.expectEqual(@as(u32, 1), disabled.split_k);
+
+    // Explicit force_split_k == 1 disables heuristic split-K.
+    dev.disable_split_k = false;
+    dev.force_split_k = 1;
+    const forced_one = chooseMulMatSplitK(&dev, 64, 32, 4096, 1, 64, 64, .f32, 64, 64 * 32, true, 1024);
+    try testing.expectEqual(@as(u32, 1), forced_one.split_k);
+
+    // Shrinks split_k so every 256-aligned split remains non-empty.
+    dev.disable_split_k = false;
+    dev.force_split_k = 8;
+    const shrunk = chooseMulMatSplitK(&dev, 64, 32, 1024, 1, 64, 64, .f32, 64, 64 * 32, true, 1024);
+    try testing.expectEqual(@as(u32, 4), shrunk.split_k);
+    try testing.expectEqual(@as(u32, 256), shrunk.k_split);
+
+    // Tight storage buffer range shrinks split_k cleanly.
+    dev.force_split_k = 4;
+    dev.max_storage_buffer_range = 64 * 32 * 4 * 2;
+    const capped = chooseMulMatSplitK(&dev, 64, 32, 4096, 1, 64, 64, .f32, 64, 64 * 32, true, 1024);
+    try testing.expectEqual(@as(u32, 2), capped.split_k);
 }

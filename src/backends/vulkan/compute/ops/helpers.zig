@@ -671,6 +671,11 @@ pub fn getPipelineForMulMat(
     return registry.getPipelineForMulMat(src_type, src1_type, m, n, k);
 }
 
+pub fn getPipelineForMulMatSplitKReduce(ctx: *graph.GraphComputeContext) ?*pipeline.VkPipeline {
+    const registry = pipeline_registry.getRegistryFromContext(ctx) orelse return null;
+    return registry.getPipelineForMulMatSplitKReduce();
+}
+
 pub fn getPipelineForMulMatId(
     ctx: *graph.GraphComputeContext,
     src_type: ops.GgmlType,

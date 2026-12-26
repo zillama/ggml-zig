@@ -199,6 +199,10 @@ pub const GraphComputeContext = struct {
     prealloc_size_z: u64 = 0,
     prealloc_z: ?*buffer.VkBuffer = null,
     prealloc_z_need_sync: bool = false,
+    // Scratch buffer reserved for matmul split-K partial sums (f32).
+    prealloc_size_split_k: u64 = 0,
+    prealloc_split_k: ?*buffer.VkBuffer = null,
+    prealloc_split_k_need_sync: bool = false,
 
     // Exit tensor index for early exit optimization
     exit_tensor_idx: i32 = -1,
@@ -255,6 +259,10 @@ pub const GraphComputeContext = struct {
         self.prealloc_z = null;
         self.prealloc_size_z = 0;
         self.prealloc_z_need_sync = false;
+        buffer.destroyBuffer(destroy_allocator, self.prealloc_split_k);
+        self.prealloc_split_k = null;
+        self.prealloc_size_split_k = 0;
+        self.prealloc_split_k_need_sync = false;
 
         if (self.owns_compute_ctx) {
             if (self.compute_ctx) |c| {
@@ -288,6 +296,7 @@ pub const GraphComputeContext = struct {
         self.prealloc_y_need_sync = false;
         self.clearPreallocYCache();
         self.prealloc_z_need_sync = false;
+        self.prealloc_split_k_need_sync = false;
         self.build_phase_stats = .{};
     }
 

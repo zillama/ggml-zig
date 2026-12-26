@@ -1283,6 +1283,8 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     device.allow_sysmem_fallback = env.getBool("GGML_VK_ALLOW_SYSMEM_FALLBACK");
     device.disable_graph_optimize = env.getBool("GGML_VK_DISABLE_GRAPH_OPTIMIZE");
     device.disable_suballocation = env.getBool(env.Vars.DISABLE_SUBALLOCATION);
+    device.disable_split_k = env.getBool(env.Vars.DISABLE_SPLIT_K);
+    device.force_split_k = @intCast(@min(env.getU64(env.Vars.FORCE_SPLIT_K, 0), 8));
     device.trace_buffers = env.getString("GGML_TRACE_BUFFERS") != null;
     device.disable_fusion = env.getBool("GGML_VK_DISABLE_FUSION");
     device.memory_priority = hasExtension(extensions, "VK_EXT_memory_priority") and

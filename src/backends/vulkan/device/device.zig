@@ -112,6 +112,8 @@ pub const VkDevice = struct {
     allow_sysmem_fallback: bool = false, // GGML_VK_ALLOW_SYSMEM_FALLBACK
     disable_graph_optimize: bool = false, // GGML_VK_DISABLE_GRAPH_OPTIMIZE
     disable_suballocation: bool = false, // GGML_VK_DISABLE_SUBALLOCATION
+    disable_split_k: bool = false, // GGML_VK_DISABLE_SPLIT_K
+    force_split_k: u32 = 0, // GGML_VK_FORCE_SPLIT_K (0 = heuristic)
     trace_buffers: bool = false, // GGML_TRACE_BUFFERS (cached at device init)
 
     // -- Matvec correctness guard --

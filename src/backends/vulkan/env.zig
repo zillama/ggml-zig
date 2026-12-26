@@ -40,6 +40,8 @@ pub const Vars = struct {
 
     // Optimization toggles
     pub const FORCE_MMVQ = "GGML_VK_FORCE_MMVQ";
+    pub const DISABLE_SPLIT_K = "GGML_VK_DISABLE_SPLIT_K";
+    pub const FORCE_SPLIT_K = "GGML_VK_FORCE_SPLIT_K";
     pub const DISABLE_GRAPH_OPTIMIZE = "GGML_VK_DISABLE_GRAPH_OPTIMIZE";
     pub const ENABLE_GRAPH_OPTIMIZE = "GGML_VK_ENABLE_GRAPH_OPTIMIZE";
     pub const ENABLE_FUSION = "GGML_VK_ENABLE_FUSION";
