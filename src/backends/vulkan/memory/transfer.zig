@@ -216,13 +216,7 @@ pub fn bufferCopyAsync(
         .size = size,
     };
 
-    vkd.cmdCopyBuffer(
-        ctx.command_buffer,
-        src.buffer,
-        dst.buffer,
-        1,
-        @ptrCast(&copy_region),
-    );
+    cmdCopyBufferRegions(vkd, ctx.command_buffer, src.buffer, dst.buffer, &.{copy_region});
 }
 
 fn cmdCopyBufferRegions(

@@ -38,7 +38,6 @@ comptime {
     _ = @import("backends/vulkan/pipeline/shaders/embedded_vendored.zig");
     _ = @import("backends/vulkan/pipeline/shaders/shader_config.zig");
     _ = @import("backends/vulkan/pipeline/shaders/shader_config_minimal.zig");
-    _ = @import("backends/vulkan/compute/async.zig");
     _ = @import("backends/vulkan/compute/dispatch.zig");
     _ = @import("backends/vulkan/compute/fusion.zig");
     _ = @import("backends/vulkan/compute/graph.zig");

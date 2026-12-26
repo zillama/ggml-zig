@@ -1643,184 +1643,6 @@ pub fn createStagingBuffer(
 // Buffer Transfer Operations
 // =============================================================================
 
-// Writes data to a GPU buffer asynchronously via command buffer.
-// If buffer is host-visible, this should use synchronous write instead.
-//
-// Parameters:
-//   ctx: VkContext with active command buffer
-//   dst: Destination GPU buffer
-//   offset: Byte offset in destination buffer
-//   src: Source host pointer
-//   spitch: Source pitch (stride between rows)
-//   width: Width of each row in bytes
-//   height: Number of rows
-//   staging: Staging buffer for the transfer
-pub fn bufferWrite2DAsync(
-    ctx: *context_mod.VkContext,
-    dst: *VkBuffer,
-    offset: u64,
-    src: [*]const u8,
-    spitch: u64,
-    width: u64,
-    height: u64,
-    staging: *VkBuffer,
-) !void {
-    if (ctx.s == null) return error.NoActiveSubmission;
-
-    const dev = dst.device orelse return error.NoDevice;
-    const vkd = dev.vkd orelse return error.NoDeviceWrapper;
-
-    // Record deferred memcpys for staging buffer
-    if (width == spitch) {
-        // Contiguous copy
-        const memcpy_op = context_mod.VkStagingMemcpy.init(
-            staging.ptr orelse return error.StagingNotMapped,
-            src,
-            @intCast(width * height),
-        );
-        try ctx.in_memcpys.append(memcpy_op);
-    } else {
-        // Strided copy - one memcpy per row
-        for (0..height) |i| {
-            const staging_ptr = staging.ptr orelse return error.StagingNotMapped;
-            const memcpy_op = context_mod.VkStagingMemcpy.init(
-                staging_ptr + i * width,
-                src + i * spitch,
-                @intCast(width),
-            );
-            try ctx.in_memcpys.append(memcpy_op);
-        }
-    }
-
-    // CRITICAL FIX (Bug #22): Add sync_buffers before async copy (vendor parity)
-    // Vendor: ggml_vk_sync_buffers(nullptr, subctx); before copyBuffer
-    // Ensures prior operations complete and memory is coherent before async transfer
-    const is_transfer_queue = false; // async operations use compute queue (ctx.p.q)
-    try context_mod.sync_buffers(null, ctx, is_transfer_queue, vkd);
-
-    // Record buffer copy command
-    const copy_region = vk.BufferCopy{
-        .src_offset = 0,
-        .dst_offset = offset,
-        .size = width * height,
-    };
-
-    vkd.cmdCopyBuffer(ctx.s.?.buffer, staging.buffer, dst.buffer, &.{copy_region});
-}
-
-// Convenience wrapper for 1D buffer write
-pub fn bufferWriteAsync(
-    ctx: *context_mod.VkContext,
-    dst: *VkBuffer,
-    offset: u64,
-    src: [*]const u8,
-    size: u64,
-    staging: *VkBuffer,
-) !void {
-    return bufferWrite2DAsync(ctx, dst, offset, src, size, size, 1, staging);
-}
-
-// Reads data from a GPU buffer asynchronously via command buffer.
-//
-// Parameters:
-//   ctx: VkContext with active command buffer
-//   src: Source GPU buffer
-//   offset: Byte offset in source buffer
-//   dst: Destination host pointer
-//   spitch: Source pitch (stride between rows in GPU buffer)
-//   dpitch: Destination pitch (stride between rows in host memory)
-//   width: Width of each row in bytes
-//   height: Number of rows
-//   staging: Staging buffer for the transfer
-pub fn bufferRead2DAsync(
-    ctx: *context_mod.VkContext,
-    src: *VkBuffer,
-    offset: u64,
-    dst: [*]u8,
-    spitch: u64,
-    dpitch: u64,
-    width: u64,
-    height: u64,
-    staging: *VkBuffer,
-) !void {
-    if (ctx.s == null) return error.NoActiveSubmission;
-
-    const dev = src.device orelse return error.NoDevice;
-    const vkd = dev.vkd orelse return error.NoDeviceWrapper;
-
-    // CRITICAL FIX (Bug #22): Add sync_buffers before async copy (vendor parity)
-    // Vendor: ggml_vk_sync_buffers(nullptr, subctx); before copyBuffer
-    // Ensures prior shader writes are visible before async read
-    const is_transfer_queue = false; // async operations use compute queue
-    try context_mod.sync_buffers(null, ctx, is_transfer_queue, vkd);
-
-    // Record buffer copy command
-    const copy_region = vk.BufferCopy{
-        .src_offset = offset,
-        .dst_offset = 0,
-        .size = width * height,
-    };
-
-    vkd.cmdCopyBuffer(ctx.s.?.buffer, src.buffer, staging.buffer, &.{copy_region});
-
-    // Record deferred memcpys from staging buffer (executed after GPU completion)
-    if (width == spitch and width == dpitch) {
-        // Contiguous copy
-        const memcpy_op = context_mod.VkStagingMemcpy.init(
-            dst,
-            staging.ptr orelse return error.StagingNotMapped,
-            @intCast(width * height),
-        );
-        try ctx.out_memcpys.append(memcpy_op);
-    } else {
-        // Strided copy - one memcpy per row
-        for (0..height) |i| {
-            const staging_ptr = staging.ptr orelse return error.StagingNotMapped;
-            const memcpy_op = context_mod.VkStagingMemcpy.init(
-                dst + i * dpitch,
-                staging_ptr + i * width,
-                @intCast(width),
-            );
-            try ctx.out_memcpys.append(memcpy_op);
-        }
-    }
-}
-
-// Convenience wrapper for 1D buffer read
-pub fn bufferReadAsync(
-    ctx: *context_mod.VkContext,
-    src: *VkBuffer,
-    offset: u64,
-    dst: [*]u8,
-    size: u64,
-    staging: *VkBuffer,
-) !void {
-    return bufferRead2DAsync(ctx, src, offset, dst, size, size, size, 1, staging);
-}
-
-// Copies data between two GPU buffers asynchronously.
-pub fn bufferCopyAsync(
-    ctx: *context_mod.VkContext,
-    dst: *VkBuffer,
-    dst_offset: u64,
-    src: *VkBuffer,
-    src_offset: u64,
-    size: u64,
-) !void {
-    if (ctx.s == null) return error.NoActiveSubmission;
-
-    const dev = dst.device orelse return error.NoDevice;
-    const vkd = dev.vkd orelse return error.NoDeviceWrapper;
-
-    const copy_region = vk.BufferCopy{
-        .src_offset = src_offset,
-        .dst_offset = dst_offset,
-        .size = size,
-    };
-
-    vkd.cmdCopyBuffer(ctx.s.?.buffer, src.buffer, dst.buffer, &.{copy_region});
-}
-
 // Fills a GPU buffer with a 32-bit value asynchronously.
 pub fn bufferMemsetAsync(
     ctx: *context_mod.VkContext,
@@ -1841,6 +1663,17 @@ pub fn bufferMemsetAsync(
 // Synchronous Buffer Operations
 // =============================================================================
 
+/// Drain in-flight async compute work on `dev` before host readback or overwrite.
+/// Owning backend contexts clear their own mark in `backendSynchronize` or
+/// `drainBackendBeforeFree`, so this never clears another context's in-flight state.
+pub fn waitForPendingAsyncCompute(dev: *device_mod.VkDevice) !void {
+    if (dev.async_compute_in_flight.load(.acquire) == 0) return;
+    const vkd = dev.vkd orelse return error.NoDeviceWrapper;
+    if (dev.compute_queue.queue != .null_handle) {
+        try queue_mod.waitIdleSerializedWithMutex(&dev.queue_api_mutex, vkd, dev.compute_queue.queue);
+    }
+}
+
 // Reads data from a GPU buffer synchronously.
 // For UMA devices with host-visible memory, uses direct memcpy.
 // For discrete GPUs, uses a staging buffer and GPU copy.
@@ -1851,6 +1684,7 @@ pub fn bufferRead(
     size: u64,
 ) !void {
     const dev = buf.device orelse return error.NoDevice;
+    try waitForPendingAsyncCompute(dev);
 
     // If host-visible memory, use direct mapped read (with invalidate for non-coherent).
     if (buf.isHostVisible()) {
@@ -1957,6 +1791,7 @@ pub fn bufferWriteWithSubmitInfo(
     size: u64,
 ) !bool {
     const dev = buf.device orelse return error.NoDevice;
+    try waitForPendingAsyncCompute(dev);
 
     // If host-visible memory, use direct memcpy
     if (buf.isHostVisible()) {

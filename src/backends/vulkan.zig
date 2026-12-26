@@ -135,9 +135,7 @@ pub const VulkanBackend = struct {
     }
 
     pub fn synchronize(self: *VulkanBackend) !void {
-        // Wait for all GPU operations to complete
-        _ = self;
-        // TODO: Implement device synchronization
+        try backend.backendSynchronize(self.ctx);
     }
 };
 

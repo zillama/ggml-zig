@@ -68,6 +68,7 @@ pub const VkDevice = struct {
     transfer_queue: queue.VkQueue = undefined, // vk_queue transfer_queue
     single_queue: bool = true, // true if compute == transfer and only 1 queue
     support_async: bool = true, // async execution support (disabled on some Intel)
+    async_compute_in_flight: std.atomic.Value(u32) = .init(0),
 
     // -- Subgroup properties --
     subgroup_size: u32 = 32, // from PhysicalDeviceSubgroupProperties
