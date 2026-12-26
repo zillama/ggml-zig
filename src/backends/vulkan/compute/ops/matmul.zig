@@ -5059,3 +5059,133 @@ test "dispatchMulMat q4_0 f16acc matches f32acc and CPU reference" {
     try testing.expect(max_diff_ref < 0.05);
     try testing.expect(max_diff_f32 < 0.05);
 }
+
+fn q5kGetScaleMin(j: usize, q: []const u8) struct { d: u8, m: u8 } {
+    if (j < 4) {
+        return .{ .d = q[j] & 63, .m = q[j + 4] & 63 };
+    }
+    return .{
+        .d = (q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4),
+        .m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+    };
+}
+
+fn verifyDispatchMulMatQ5KShape(
+    allocator: std.mem.Allocator,
+    ctx: *TestContext,
+    M: i64,
+    N: i64,
+    K: i64,
+    expect_intel_cm1: bool,
+) !void {
+    const gctx = ctx.vk_backend.compute_ctx orelse return error.SkipZigTest;
+    const BlockQ5K = @import("../../../../types.zig").BlockQ5_K;
+    const blocks_per_row: usize = @intCast(@divExact(K, 256));
+    const total_blocks: usize = blocks_per_row * @as(usize, @intCast(M));
+
+    const host_a = try allocator.alloc(BlockQ5K, total_blocks);
+    defer allocator.free(host_a);
+    const host_a_f32 = try allocator.alloc(f32, @intCast(K * M));
+    defer allocator.free(host_a_f32);
+    const host_x = try allocator.alloc(f32, @intCast(K * N));
+    defer allocator.free(host_x);
+
+    for (0..@intCast(M)) |m| {
+        for (0..blocks_per_row) |b| {
+            const bi = m * blocks_per_row + b;
+            const d: f32 = 0.03125 * @as(f32, @floatFromInt(((m + b) % 3) + 1));
+            const dmin: f32 = 0.015625 * @as(f32, @floatFromInt(((m * 2 + b) % 3) + 1));
+            host_a[bi].d = @floatCast(d);
+            host_a[bi].dmin = @floatCast(dmin);
+            for (0..12) |si| {
+                host_a[bi].scales[si] = @intCast((m * 17 + b * 29 + si * 13 + 7) & 0x3f);
+            }
+            for (0..32) |l| {
+                host_a[bi].qh[l] = @intCast((m * 11 + b * 7 + l * 31 + 3) & 0xff);
+            }
+            for (0..128) |qi| {
+                host_a[bi].qs[qi] = @intCast((m * 23 + b * 19 + qi * 11 + 5) & 0xff);
+            }
+            const d_f: f32 = @floatCast(host_a[bi].d);
+            const dmin_f: f32 = @floatCast(host_a[bi].dmin);
+            var is_idx: usize = 0;
+            for (0..4) |group| {
+                const sm0 = q5kGetScaleMin(is_idx, &host_a[bi].scales);
+                const sm1 = q5kGetScaleMin(is_idx + 1, &host_a[bi].scales);
+                const d1 = d_f * @as(f32, @floatFromInt(sm0.d));
+                const m1 = dmin_f * @as(f32, @floatFromInt(sm0.m));
+                const d2 = d_f * @as(f32, @floatFromInt(sm1.d));
+                const m2 = dmin_f * @as(f32, @floatFromInt(sm1.m));
+                const qh_mask0: u8 = @as(u8, 1) << @intCast(group * 2);
+                const qh_mask1: u8 = qh_mask0 << 1;
+                const row_base = m * @as(usize, @intCast(K)) + b * 256 + group * 64;
+                for (0..32) |l| {
+                    const q_byte = host_a[bi].qs[group * 32 + l];
+                    const h_byte = host_a[bi].qh[l];
+                    const q0: f32 = @floatFromInt((q_byte & 0x0f) + @as(u8, if ((h_byte & qh_mask0) != 0) 16 else 0));
+                    const q1: f32 = @floatFromInt((q_byte >> 4) + @as(u8, if ((h_byte & qh_mask1) != 0) 16 else 0));
+                    host_a_f32[row_base + l] = d1 * q0 - m1;
+                    host_a_f32[row_base + 32 + l] = d2 * q1 - m2;
+                }
+                is_idx += 2;
+            }
+        }
+    }
+    for (0..@intCast(N)) |n| {
+        for (0..@intCast(K)) |k| {
+            const v: i32 = @as(i32, @intCast((n * 7 + k * 3) % 13)) - 6;
+            host_x[n * @as(usize, @intCast(K)) + k] = @as(f32, @floatFromInt(v)) * 0.02;
+        }
+    }
+
+    const p = getPipelineForMulMat(gctx, .q5_k, .f32, @intCast(M), @intCast(N), @intCast(K), false) orelse return error.NoPipeline;
+    try testing.expect(std.mem.indexOf(u8, p.name, "q5_k") != null);
+    if (expect_intel_cm1) {
+        try testing.expect(p.alignment >= 32 or std.mem.indexOf(u8, p.name, "cm1") != null or p.wg_denoms[0] >= 32);
+    }
+
+    const a = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .Q5_K, K, M);
+    const x = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .F32, K, N);
+    a.data = @ptrCast(host_a.ptr);
+    x.data = @ptrCast(host_x.ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(a);
+    _ = try ctx.buf_ctx.allocateAndUpload(x);
+
+    const y = ggml.ggml_mul_mat(ctx.ggml_ctx, a, x);
+    y.mul_mat_set_prec(.F32);
+    _ = try ctx.buf_ctx.allocateForTensor(y);
+
+    try ctx.executeGraph(y);
+    const out = try ctx.readF32(y);
+    defer allocator.free(out);
+
+    var max_diff: f32 = 0.0;
+    for (0..@intCast(N)) |n| {
+        for (0..@intCast(M)) |m| {
+            var expected: f32 = 0.0;
+            for (0..@intCast(K)) |k| {
+                expected += host_a_f32[m * @as(usize, @intCast(K)) + k] * host_x[n * @as(usize, @intCast(K)) + k];
+            }
+            const idx = n * @as(usize, @intCast(M)) + m;
+            max_diff = @max(max_diff, @abs(out[idx] - expected));
+        }
+    }
+    try testing.expect(max_diff < 0.05);
+}
+
+test "dispatchMulMat mat-mat q5_k matches CPU reference" {
+    const allocator = testing.allocator;
+    var ctx = TestContext.init(allocator) catch |err| {
+        if (err == error.VulkanUnavailable or err == error.GgmlInitFailed) return;
+        return err;
+    };
+    defer ctx.deinit();
+
+    const dev = ctx.vk_backend.device orelse return error.SkipZigTest;
+    const expect_intel_cm1 = dev.vendor_id == constants.VK_VENDOR_ID_INTEL and
+        dev.coopmat_support and
+        dev.canRequireSubgroupSize(16);
+
+    try verifyDispatchMulMatQ5KShape(allocator, &ctx, 128, 128, 512, expect_intel_cm1);
+    try verifyDispatchMulMatQ5KShape(allocator, &ctx, 97, 35, 256, expect_intel_cm1);
+}

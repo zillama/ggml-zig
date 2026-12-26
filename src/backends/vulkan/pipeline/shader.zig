@@ -422,17 +422,18 @@ pub const SpecializationConstants = struct {
     }
 
     // Standard small warptile (non-coopmat)
-    // CRITICAL FIX (Bug #9): Vendor uses subgroup_size_16 for first value, subgroup_size_8 for last
-    // See vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp:2723,2801
+    // Matches vendor `s_warptile`: BLOCK_SIZE = subgroup_size_32,
+    // WM = 32 * subgroup_size_8 / subgroup_size_32, WARP = subgroup_size_8.
     pub fn warptileSmallStandard(allocator: std.mem.Allocator, subgroup_size: u32, tm: u32, tn: u32, tk: u32) !SpecializationConstants {
         var sc = SpecializationConstants.init(allocator);
         const subgroup_size_8 = @max(subgroup_size, 8);
-        const subgroup_size_16 = @max(subgroup_size, 16);
-        try sc.append(subgroup_size_16);
+        const subgroup_size_32 = @max(subgroup_size, 32);
+        const wm = 32 * subgroup_size_8 / subgroup_size_32;
+        try sc.append(subgroup_size_32);
         try sc.append(32);
         try sc.append(32);
         try sc.append(16);
-        try sc.append(32);
+        try sc.append(wm);
         try sc.append(32);
         try sc.append(2);
         try sc.append(tm);
