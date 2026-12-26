@@ -1278,6 +1278,7 @@ pub fn getDevice(allocator: std.mem.Allocator, idx: usize) DeviceError!*device_m
     device.disable_host_visible_vidmem = env.getBool("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM");
     device.allow_sysmem_fallback = env.getBool("GGML_VK_ALLOW_SYSMEM_FALLBACK");
     device.disable_graph_optimize = env.getBool("GGML_VK_DISABLE_GRAPH_OPTIMIZE");
+    device.trace_buffers = env.getString("GGML_TRACE_BUFFERS") != null;
     device.disable_fusion = env.getBool("GGML_VK_DISABLE_FUSION");
     device.memory_priority = hasExtension(extensions, "VK_EXT_memory_priority") and
         env.getBool("GGML_VK_ENABLE_MEMORY_PRIORITY");

@@ -109,6 +109,7 @@ pub const VkDevice = struct {
     disable_host_visible_vidmem: bool = false, // GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM
     allow_sysmem_fallback: bool = false, // GGML_VK_ALLOW_SYSMEM_FALLBACK
     disable_graph_optimize: bool = false, // GGML_VK_DISABLE_GRAPH_OPTIMIZE
+    trace_buffers: bool = false, // GGML_TRACE_BUFFERS (cached at device init)
 
     // -- Matvec correctness guard --
     // If set, force non-subgroup mul_mat_vec shaders for this device (or only Q6_K).

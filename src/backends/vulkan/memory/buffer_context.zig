@@ -1389,6 +1389,23 @@ pub const BufferContext = struct {
         return try self.allocateForTensor(tensor);
     }
 
+    pub const TensorBufferAndOffset = struct {
+        buf: *buffer.VkBuffer,
+        offset: u64,
+    };
+
+    /// Get existing VkBuffer and absolute ancestor-inclusive offset in one view-chain walk.
+    pub fn getTensorBufferAndOffset(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) ?TensorBufferAndOffset {
+        const resolved = resolveTensorBaseAndAncestorOffset(tensor) orelse return null;
+        const buf = self.buffers.get(resolved.base) orelse return null;
+        const base_off = self.offsets.get(resolved.base) orelse 0;
+        const offset = std.math.add(u64, base_off, resolved.ancestor_offs) catch {
+            std.log.warn("BufferContext: tensor offset overflow (base_off={} ancestor_offs={})", .{ base_off, resolved.ancestor_offs });
+            return null;
+        };
+        return .{ .buf = buf, .offset = offset };
+    }
+
     /// Get existing VkBuffer for a tensor (returns null if not allocated)
     pub fn getTensorBuffer(self: *BufferContext, tensor: *ggml.ggml_tensor_struct) ?*buffer.VkBuffer {
         const base = tensorBase(tensor);
@@ -1403,20 +1420,25 @@ pub const BufferContext = struct {
         // We therefore include all *ancestor* view offsets here so that
         // `getTensorOffset(t) + t.view_offs` yields the correct absolute byte
         // offset within the underlying Vulkan buffer.
-        //
-        // Vendor reference (conceptual parity):
-        // vendor/llama.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp: `vk_tensor_offset` + `t->view_offs`
-        // where `vk_tensor_offset(view)` returns `view_src->data - vk_ptr_base`.
-        var ancestor_view_offs: u64 = 0;
+        const resolved = resolveTensorBaseAndAncestorOffset(tensor) orelse return 0;
+        const base_off = self.offsets.get(resolved.base) orelse 0;
+        return std.math.add(u64, base_off, resolved.ancestor_offs) catch {
+            std.log.warn("BufferContext: tensor offset overflow (base_off={} ancestor_offs={})", .{ base_off, resolved.ancestor_offs });
+            return 0;
+        };
+    }
+
+    fn resolveTensorBaseAndAncestorOffset(tensor: *ggml.ggml_tensor_struct) ?struct { base: *ggml.ggml_tensor_struct, ancestor_offs: u64 } {
+        var ancestor_offs: u64 = 0;
         var cur = tensor;
         while (cur.view_src) |src| {
-            ancestor_view_offs += @as(u64, @intCast(src.view_offs));
+            ancestor_offs = std.math.add(u64, ancestor_offs, @as(u64, src.view_offs)) catch {
+                std.log.warn("BufferContext: ancestor view_offs overflow in tensor view chain", .{});
+                return null;
+            };
             cur = src;
         }
-
-        const base = cur;
-        const base_off = self.offsets.get(base) orelse 0;
-        return base_off + ancestor_view_offs;
+        return .{ .base = cur, .ancestor_offs = ancestor_offs };
     }
 
     fn tensorBase(tensor: *ggml.ggml_tensor_struct) *ggml.ggml_tensor_struct {
@@ -3224,6 +3246,67 @@ pub fn deferDestroyBuffer(device_idx: usize, buf: *buffer.VkBuffer) void {
     buffer.destroyBuffer(allocator, buf);
 }
 
+pub const TensorBufferLocation = struct {
+    device_idx: usize,
+    buf: *buffer.VkBuffer,
+    base_offset: u64,
+};
+
+fn lookupBufferLocationInCtx(
+    ctx_ptr: *BufferContext,
+    dev_idx: usize,
+    base: *ggml.ggml_tensor_struct,
+    ancestor_offs: u64,
+) ?TensorBufferLocation {
+    const buf = ctx_ptr.buffers.get(base) orelse return null;
+    const base_off = ctx_ptr.offsets.get(base) orelse 0;
+    const offset = std.math.add(u64, base_off, ancestor_offs) catch {
+        std.log.warn("BufferContext: tensor offset overflow on device {} (base_off={} ancestor_offs={})", .{ dev_idx, base_off, ancestor_offs });
+        return null;
+    };
+    return .{
+        .device_idx = dev_idx,
+        .buf = buf,
+        .base_offset = offset,
+    };
+}
+
+fn lookupTensorBufferLocation(contexts: *GlobalContexts, tensor: *ggml.ggml_tensor_struct) ?TensorBufferLocation {
+    const resolved = BufferContext.resolveTensorBaseAndAncestorOffset(tensor) orelse return null;
+
+    if (contexts.tensor_owner.get(resolved.base)) |owner_idx| {
+        if (contexts.contexts.get(owner_idx)) |owner_ctx| {
+            if (lookupBufferLocationInCtx(owner_ctx, owner_idx, resolved.base, resolved.ancestor_offs)) |loc| {
+                return loc;
+            }
+        }
+    }
+
+    var it = contexts.contexts.iterator();
+    while (it.next()) |entry| {
+        const dev_idx = entry.key_ptr.*;
+        const ctx_ptr = entry.value_ptr.*;
+        if (lookupBufferLocationInCtx(ctx_ptr, dev_idx, resolved.base, resolved.ancestor_offs)) |loc| {
+            contexts.tensor_owner.put(resolved.base, dev_idx) catch |err| {
+                std.log.debug("vk tensor owner cache put failed (device={d}): {s}", .{ dev_idx, @errorName(err) });
+            };
+            return loc;
+        }
+    }
+    return null;
+}
+
+/// Resolve owning device, VkBuffer, and ancestor-inclusive base offset in one lock and one view-chain walk.
+pub fn getTensorBufferLocation(tensor: *ggml.ggml_tensor_struct) ?TensorBufferLocation {
+    std.Io.Threaded.mutexLockUncancelable(&global_mutex);
+    defer std.Io.Threaded.mutexUnlock(&global_mutex);
+
+    if (global_contexts) |*contexts| {
+        return lookupTensorBufferLocation(contexts, tensor);
+    }
+    return null;
+}
+
 /// Returns the device index that currently owns `tensor`'s Vulkan buffer.
 ///
 /// Refactor: helper for ggml multi-device scheduling (no vendor equivalent).
@@ -4345,4 +4428,87 @@ test "BufferContext: scratch recycle fit rejects undersized and oversized buffer
     try std.testing.expect(BufferContext.shouldReuseScratchBufferSize(65536, 1024));
     try std.testing.expect(BufferContext.shouldReuseScratchBufferSize(8 * 1024 * 1024, 4 * 1024 * 1024));
     try std.testing.expect(!BufferContext.shouldReuseScratchBufferSize(9 * 1024 * 1024, 4 * 1024 * 1024));
+}
+
+test "BufferContext: getTensorBufferAndOffset walks chained views once" {
+    var base: ggml.ggml_tensor_struct = std.mem.zeroes(ggml.ggml_tensor_struct);
+    var mid: ggml.ggml_tensor_struct = std.mem.zeroes(ggml.ggml_tensor_struct);
+    var leaf: ggml.ggml_tensor_struct = std.mem.zeroes(ggml.ggml_tensor_struct);
+    base.view_offs = 16;
+    mid.view_src = &base;
+    mid.view_offs = 32;
+    leaf.view_src = &mid;
+    leaf.view_offs = 64;
+
+    var fake_dev = device_mod.VkDevice.init(std.testing.allocator, 0);
+    var ctx = BufferContext.init(std.testing.allocator, &fake_dev);
+    defer {
+        // Remove the stack dummy buffer before deinit() calls destroyBuffer().
+        ctx.buffers.clearRetainingCapacity();
+        ctx.deinit();
+    }
+
+    var dummy_buf: buffer.VkBuffer = undefined;
+    try ctx.buffers.put(&base, &dummy_buf);
+    try ctx.offsets.put(&base, 128);
+
+    const got = ctx.getTensorBufferAndOffset(&leaf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(&dummy_buf, got.buf);
+    // Includes base offset (128) + ancestor view offsets (32 + 16), excluding leaf.view_offs (64).
+    try std.testing.expectEqual(@as(u64, 176), got.offset);
+
+    // Overflowing ancestor offset addition fails safely instead of wrapping or panicking.
+    mid.view_offs = std.math.maxInt(usize);
+    try std.testing.expect(ctx.getTensorBufferAndOffset(&leaf) == null);
+}
+
+test "BufferContext: lookupTensorBufferLocation resolves cached owner and stale fallback" {
+    const allocator = std.testing.allocator;
+    var dev0 = device_mod.VkDevice.init(allocator, 0);
+    var dev1 = device_mod.VkDevice.init(allocator, 1);
+
+    var ctx0 = BufferContext.init(allocator, &dev0);
+    defer {
+        ctx0.buffers.clearRetainingCapacity();
+        ctx0.deinit();
+    }
+    var ctx1 = BufferContext.init(allocator, &dev1);
+    defer {
+        ctx1.buffers.clearRetainingCapacity();
+        ctx1.deinit();
+    }
+
+    var contexts = GlobalContexts.init(allocator);
+    defer {
+        contexts.contexts.clearRetainingCapacity();
+        contexts.deinit();
+    }
+    try contexts.contexts.put(0, &ctx0);
+    try contexts.contexts.put(1, &ctx1);
+
+    var base: ggml.ggml_tensor_struct = std.mem.zeroes(ggml.ggml_tensor_struct);
+    var leaf: ggml.ggml_tensor_struct = std.mem.zeroes(ggml.ggml_tensor_struct);
+    base.view_offs = 8;
+    leaf.view_src = &base;
+
+    var dummy_buf: buffer.VkBuffer = undefined;
+    try ctx1.buffers.put(&base, &dummy_buf);
+    try ctx1.offsets.put(&base, 64);
+
+    // Stale owner cache (device 0) falls back to context scan and updates owner to device 1.
+    try contexts.tensor_owner.put(&base, 0);
+    const loc = lookupTensorBufferLocation(&contexts, &leaf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), loc.device_idx);
+    try std.testing.expectEqual(&dummy_buf, loc.buf);
+    try std.testing.expectEqual(@as(u64, 72), loc.base_offset);
+    try std.testing.expectEqual(@as(usize, 1), contexts.tensor_owner.get(&base).?);
+
+    // Owner fast-path hit returns identical result.
+    const cached = lookupTensorBufferLocation(&contexts, &leaf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), cached.device_idx);
+    try std.testing.expectEqual(@as(u64, 72), cached.base_offset);
+
+    // Overflowing base + ancestor view_offs returns null.
+    base.view_offs = std.math.maxInt(usize);
+    try std.testing.expect(lookupTensorBufferLocation(&contexts, &leaf) == null);
 }

@@ -9,6 +9,7 @@ const vk_mod = @import("../core/vk.zig");
 const vk = vk_mod.vk;
 const ops = @import("ops.zig");
 const device_mod = @import("../device/device.zig");
+const constants = @import("../core/constants.zig");
 const context_mod = @import("../core/context.zig");
 const env = @import("../env.zig");
 const pipeline = @import("../pipeline/pipeline.zig");
@@ -386,10 +387,20 @@ fn tensorSpanBytes(t: *const GgmlTensor) u64 {
 }
 
 fn getTensorRange(_: *GraphComputeContext, buf_ctx: *buffer_context.BufferContext, t: *GgmlTensor) !TensorRange {
-    const buf = try buf_ctx.getOrAllocate(t);
-    const base: u64 = buf_ctx.getTensorOffset(t) + @as(u64, @intCast(t.view_offs));
+    const resolved = buf_ctx.getTensorBufferAndOffset(t) orelse blk: {
+        _ = try buf_ctx.allocateForTensor(t);
+        break :blk buf_ctx.getTensorBufferAndOffset(t) orelse {
+            const name = std.mem.sliceTo(&t.name, 0);
+            std.log.warn(
+                "vk hazard range lookup: tensor='{s}' missing from device {} after allocate (cross-device placement or invalid view_offs)",
+                .{ name, buf_ctx.device.idx },
+            );
+            return error.BufferAllocationFailed;
+        };
+    };
+    const base: u64 = resolved.offset + @as(u64, @intCast(t.view_offs));
     const size: u64 = tensorSpanBytes(t);
-    return .{ .buf = buf, .range = .{ .base = base, .size = size } };
+    return .{ .buf = resolved.buf, .range = .{ .base = base, .size = size } };
 }
 
 fn getTensorRangeTracked(ctx: *GraphComputeContext, buf_ctx: *buffer_context.BufferContext, t: *GgmlTensor) !TensorRange {
@@ -708,6 +719,12 @@ pub fn buildGraph(
         else
             @as(usize, @intCast(ctx.num_additional_fused_ops));
 
+        const CachedGroupRanges = struct {
+            dst_tr: ?TensorRange = null,
+            src_trs: [ggml.GGML_MAX_SRC]?TensorRange = @splat(null),
+        };
+        var cached_ranges: [constants.MAX_FUSED_ADDS + 1]CachedGroupRanges = @splat(.{});
+
         // Debug: allow forcing sync before every operation via env var.
         var need_sync = ctx.hot_env.force_sync;
         var i: usize = 0;
@@ -720,6 +737,7 @@ pub fn buildGraph(
 
             if (writes_to_memory) {
                 const dst_tr = getTensorRangeTracked(ctx, buf_ctx, cur_node) catch |err| return logAndMapHazardError("detect.dst_range", err);
+                if (i < cached_ranges.len) cached_ranges[i].dst_tr = dst_tr;
                 const unsynced_read = ctx.unsynced_nodes_read.items[0..ctx.unsynced_nodes_read_active];
                 const unsynced_written = ctx.unsynced_nodes_written.items[0..ctx.unsynced_nodes_written_active];
                 if (overlapsAnyBuckets(dst_tr, unsynced_read, &ctx.unsynced_nodes_read_bucket_map) or
@@ -730,9 +748,10 @@ pub fn buildGraph(
                 }
             }
 
-            for (cur_node.src) |src_opt| {
+            for (cur_node.src, 0..) |src_opt, src_idx| {
                 const src_t = src_opt orelse continue;
                 const src_tr = getTensorRangeTracked(ctx, buf_ctx, src_t) catch |err| return logAndMapHazardError("detect.src_range", err);
+                if (i < cached_ranges.len) cached_ranges[i].src_trs[src_idx] = src_tr;
                 const unsynced_written = ctx.unsynced_nodes_written.items[0..ctx.unsynced_nodes_written_active];
 
                 // DEBUG: Trace why sync is not detected for MUL->MUL_MAT
@@ -828,7 +847,8 @@ pub fn buildGraph(
             const bit = @as(u32, 1) << @as(u5, @intCast(i));
             const writes_to_memory = (ctx.fused_ops_write_mask & bit) != 0;
             if (writes_to_memory) {
-                const dst_tr = getTensorRangeTracked(ctx, buf_ctx, cur_node) catch |err| return logAndMapHazardError("record.dst_range", err);
+                const dst_tr = (if (i < cached_ranges.len) cached_ranges[i].dst_tr else null) orelse
+                    (getTensorRangeTracked(ctx, buf_ctx, cur_node) catch |err| return logAndMapHazardError("record.dst_range", err));
                 if (ctx.prealloc_y_last_was_q8_1 and dst_tr.buf.buffer == ctx.prealloc_y_last_vk_buffer) {
                     const cached_end = ctx.prealloc_y_last_offset +| ctx.prealloc_y_last_src_size;
                     const dst_end = dst_tr.range.base +| dst_tr.range.size;
@@ -847,9 +867,10 @@ pub fn buildGraph(
                 ) catch |err| return logAndMapHazardError("record.dst_insert", err);
             }
 
-            for (cur_node.src) |src_opt| {
+            for (cur_node.src, 0..) |src_opt, src_idx| {
                 const src_t = src_opt orelse continue;
-                const src_tr = getTensorRangeTracked(ctx, buf_ctx, src_t) catch |err| return logAndMapHazardError("record.src_range", err);
+                const src_tr = (if (i < cached_ranges.len) cached_ranges[i].src_trs[src_idx] else null) orelse
+                    (getTensorRangeTracked(ctx, buf_ctx, src_t) catch |err| return logAndMapHazardError("record.src_range", err));
                 recordTensorRangeTracked(
                     ctx,
                     &ctx.unsynced_nodes_read,

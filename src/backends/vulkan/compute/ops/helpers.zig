@@ -837,29 +837,20 @@ fn invalidBufferInfo() vk.DescriptorBufferInfo {
 pub fn getBufferInfo(t: *const graph.GgmlTensor, dev: *device_mod.VkDevice) vk.DescriptorBufferInfo {
     const name_len = std.mem.indexOfScalar(u8, t.name[0..], 0) orelse t.name.len;
     const name = t.name[0..name_len];
-    const mutable_t_for_lookup: *graph.GgmlTensor = @constCast(t);
-    const tensor_device_idx = buffer_context.getTensorDeviceIdx(mutable_t_for_lookup) orelse {
+    const mutable_t: *graph.GgmlTensor = @constCast(t);
+    const loc = buffer_context.getTensorBufferLocation(mutable_t) orelse {
         std.log.err("Vulkan descriptor lookup: tensor='{s}' has no Vulkan owner; dispatch device={}", .{ name, dev.idx });
         return invalidBufferInfo();
     };
-    if (tensor_device_idx != dev.idx) {
+    if (loc.device_idx != dev.idx) {
         std.log.err(
             "Vulkan descriptor lookup: tensor='{s}' belongs to device {}, dispatch uses device {}",
-            .{ name, tensor_device_idx, dev.idx },
+            .{ name, loc.device_idx, dev.idx },
         );
         return invalidBufferInfo();
     }
 
-    const buf_ctx = buffer_context.getContextForDevice(tensor_device_idx) orelse {
-        std.log.err("Vulkan descriptor lookup: tensor='{s}' has no buffer context for device {}", .{ name, tensor_device_idx });
-        return invalidBufferInfo();
-    };
-
-    const mutable_t: *graph.GgmlTensor = @constCast(t);
-    const buf = buf_ctx.getTensorBuffer(mutable_t) orelse {
-        std.log.err("Vulkan descriptor lookup: tensor='{s}' owner has no buffer on device {}", .{ name, tensor_device_idx });
-        return invalidBufferInfo();
-    };
+    const buf = loc.buf;
     if (buf.device == null or buf.device.? != dev) {
         std.log.err(
             "Vulkan descriptor lookup: tensor='{s}' buffer device pointer does not match dispatch device {}",
@@ -875,7 +866,7 @@ pub fn getBufferInfo(t: *const graph.GgmlTensor, dev: *device_mod.VkDevice) vk.D
         return invalidBufferInfo();
     }
 
-    const base_off: u64 = buf_ctx.getTensorOffset(mutable_t);
+    const base_off: u64 = loc.base_offset;
     const view_off: u64 = @as(u64, @intCast(t.view_offs));
     if (view_off > std.math.maxInt(u64) - base_off) {
         std.log.err("Vulkan descriptor lookup: tensor='{s}' offset overflows on device {}", .{ name, dev.idx });
@@ -892,7 +883,7 @@ pub fn getBufferInfo(t: *const graph.GgmlTensor, dev: *device_mod.VkDevice) vk.D
 
     // DEBUG: Trace buffer info for logits tensors
     const is_logits_related = (t.dims[0] == 151936 or t.dims[1] == 151936);
-    if (is_logits_related and env.getString("GGML_TRACE_BUFFERS") != null) {
+    if (is_logits_related and dev.trace_buffers) {
         std.debug.print("DEBUG_BUFFER: dims=[{},{},{},{}] type={} buffer={} base_off={} view_off={} raw_off={} buffer_size={}\n", .{
             t.dims[0], t.dims[1],  t.dims[2], t.dims[3],
             t.type_,   buf.buffer, base_off,  view_off,
