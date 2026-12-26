@@ -53,6 +53,7 @@ const matmul_f16_load_specs = pipeline_specs.matmul_f16_load_specs;
 const matmul_f32_load_specs = pipeline_specs.matmul_f32_load_specs;
 const matmul_bf16_load_specs = pipeline_specs.matmul_bf16_load_specs;
 const matmul_f32_input_load_specs = pipeline_specs.matmul_f32_input_load_specs;
+const matmul_f16_input_load_specs = pipeline_specs.matmul_f16_input_load_specs;
 const matmul_q8_1_input_load_specs = pipeline_specs.matmul_q8_1_input_load_specs;
 const matmul_id_f32_input_load_specs = pipeline_specs.matmul_id_f32_input_load_specs;
 const matmul_id_f16_input_load_specs = pipeline_specs.matmul_id_f16_input_load_specs;
@@ -285,6 +286,8 @@ fn supportsBinaryElementwiseTypes(
 // ============================================================================
 
 /// Registry for all compute pipelines used by the Vulkan backend
+const matmul_type_count = @import("../../../types.zig").GGML_TYPE_COUNT;
+
 pub const PipelineRegistry = struct {
     allocator: std.mem.Allocator,
     device: ?*device_mod.VkDevice,
@@ -303,6 +306,7 @@ pub const PipelineRegistry = struct {
 
     // Matrix ops (L/M/S variants) grouped by source type.
     matmul_pipelines: MatmulPipelines = .{},
+    matmul_pipelines_f16: MatmulPipelines = .{},
     matmul_pipelines_q8_1: MatmulPipelines = .{},
 
     // Dedicated mul_mat_id families use four descriptors and separate shader families.
@@ -310,6 +314,10 @@ pub const PipelineRegistry = struct {
     matmul_id_pipelines_f16: MatmulPipelines = .{},
     matmul_id_pipelines_q8_1: MatmulPipelines = .{},
     matmul_id_pipelines_bf16: MatmulPipelines = .{},
+
+    // Track per-family lazy load attempts so `_cm2` variants compile only on first use.
+    matmul_f16_input_attempted: [matmul_type_count]bool = std.mem.zeroes([matmul_type_count]bool),
+    matmul_id_attempted: [4][matmul_type_count]bool = std.mem.zeroes([4][matmul_type_count]bool),
 
     // Mul-mat variant selection thresholds.
     // FIXED: Match vendor ggml-vulkan.cpp:6369-6375 (non-coopmat2 path)
@@ -557,11 +565,14 @@ pub const PipelineRegistry = struct {
 
         self.destroyPipelineFieldSpecs(dev, runtime_destroy_pipeline_specs);
         self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_pipelines");
+        self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_pipelines_f16");
         self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_pipelines_q8_1");
         self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_id_pipelines");
         self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_id_pipelines_f16");
         self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_id_pipelines_q8_1");
         self.destroyMatmulPipelineFieldSpecs(dev, matmul_pipeline_field_specs, "matmul_id_pipelines_bf16");
+        self.matmul_f16_input_attempted = std.mem.zeroes([matmul_type_count]bool);
+        self.matmul_id_attempted = std.mem.zeroes([4][matmul_type_count]bool);
         self.destroyDynamicPipelineMapFieldSpecs(dev, dynamic_pipeline_map_field_specs);
     }
 
@@ -714,18 +725,26 @@ pub const PipelineRegistry = struct {
 
     /// Get pipeline for matrix multiplication
     pub fn getPipelineForMulMat(
-        self: *const PipelineRegistry,
+        self: *PipelineRegistry,
         src_type: ops.GgmlType,
         src1_type: ops.GgmlType,
         m: u32,
         n: u32,
         k: u32,
     ) ?*pipeline.VkPipeline {
-        const groups = switch (src1_type) {
-            .q8_1 => &self.matmul_pipelines_q8_1,
-            else => &self.matmul_pipelines,
+        const mp = switch (src1_type) {
+            .f16 => blk: {
+                if (self.device) |dev| {
+                    self.ensureMatmulF16InputFamily(dev, src_type);
+                }
+                if (getMatmulPipelineGroup(&self.matmul_pipelines_f16, src_type)) |f16_mp| {
+                    if (f16_mp.s != null or f16_mp.m != null or f16_mp.l != null) break :blk f16_mp;
+                }
+                break :blk getMatmulPipelineGroup(&self.matmul_pipelines, src_type) orelse return null;
+            },
+            .q8_1 => getMatmulPipelineGroup(&self.matmul_pipelines_q8_1, src_type) orelse return null,
+            else => getMatmulPipelineGroup(&self.matmul_pipelines, src_type) orelse return null,
         };
-        const mp = getMatmulPipelineGroup(groups, src_type) orelse return null;
 
         // ggml_vk_guess_matmul_pipeline() + aligned selection in ggml_vk_mul_mat().
         // Vendor picks the size family from M/N and only uses the aligned variant when
@@ -746,13 +765,17 @@ pub const PipelineRegistry = struct {
     }
 
     pub fn getPipelineForMulMatId(
-        self: *const PipelineRegistry,
+        self: *PipelineRegistry,
         src_type: ops.GgmlType,
         src1_type: ops.GgmlType,
         m: u32,
         n: u32,
         k: u32,
     ) ?*pipeline.VkPipeline {
+        if (self.device) |dev| {
+            self.ensureMatmulIdFamily(dev, src_type, src1_type);
+        }
+
         const groups = switch (src1_type) {
             .f32 => &self.matmul_id_pipelines,
             .f16 => &self.matmul_id_pipelines_f16,
@@ -770,7 +793,8 @@ pub const PipelineRegistry = struct {
                 const supports_medium = dev.mul_mat_id_m[src_type_index];
                 const supports_small = dev.mul_mat_id_s[src_type_index];
 
-                if (dev.coopmat2) {
+                const is_cm2_family = if (mp.l orelse mp.m orelse mp.s) |p| p.is_cm2 else false;
+                if (is_cm2_family) {
                     const crossover_large: u32 = if (mp.m) |medium| medium.wg_denoms[1] else 64;
                     if ((supports_large and n > crossover_large) or (!supports_medium and !supports_small)) {
                         return selectMatmulPipelineOrder(mp, .large, .medium, .small, m, n, k);
@@ -923,17 +947,28 @@ pub const PipelineRegistry = struct {
         return dev.getShader(name) != null;
     }
 
-    fn coopmat2WgDenoms(variant: shader.PipelineVariant, is_quant_id: bool) [3]u32 {
-        if (is_quant_id) {
-            return switch (variant) {
+    const Coopmat2TileKind = enum {
+        dense,
+        quant,
+        quant_id,
+    };
+
+    fn coopmat2WgDenoms(variant: shader.PipelineVariant, kind: Coopmat2TileKind) [3]u32 {
+        return switch (kind) {
+            .quant_id => switch (variant) {
                 .large => .{ 128, 128, 1 },
                 .medium, .small => .{ 128, 64, 1 },
-            };
-        }
-        return switch (variant) {
-            .large => .{ 128, 256, 1 },
-            .medium => .{ 128, 128, 1 },
-            .small => .{ 64, 64, 1 },
+            },
+            .quant => switch (variant) {
+                .large => .{ 128, 256, 1 },
+                .medium => .{ 128, 128, 1 },
+                .small => .{ 32, 64, 1 },
+            },
+            .dense => switch (variant) {
+                .large => .{ 128, 256, 1 },
+                .medium => .{ 128, 128, 1 },
+                .small => .{ 64, 64, 1 },
+            },
         };
     }
 
@@ -948,23 +983,27 @@ pub const PipelineRegistry = struct {
     fn buildCoopmat2MatmulSpec(
         allocator: std.mem.Allocator,
         variant: shader.PipelineVariant,
-        is_quant_id: bool,
+        kind: Coopmat2TileKind,
         maybe_subgroup_size: ?u32,
     ) !shader.SpecializationConstants {
         var sc = shader.SpecializationConstants.init(allocator);
         errdefer sc.deinit();
 
-        if (is_quant_id) {
-            switch (variant) {
+        switch (kind) {
+            .quant_id => switch (variant) {
                 .large => try sc.appendSlice(&[_]u32{ 256, 128, 128, 32, 1 }),
                 .medium, .small => try sc.appendSlice(&[_]u32{ 256, 128, 64, 32, 0 }),
-            }
-        } else {
-            switch (variant) {
+            },
+            .quant => switch (variant) {
+                .large => try sc.appendSlice(&[_]u32{ 256, 128, 256, 64, 1 }),
+                .medium => try sc.appendSlice(&[_]u32{ 256, 128, 128, 64, 1 }),
+                .small => try sc.appendSlice(&[_]u32{ 256, 32, 64, 128, 0 }),
+            },
+            .dense => switch (variant) {
                 .large => try sc.appendSlice(&[_]u32{ 256, 128, 256, 64, 1 }),
                 .medium => try sc.appendSlice(&[_]u32{ 256, 128, 128, 64, 0 }),
                 .small => try sc.appendSlice(&[_]u32{ 128, 64, 64, 64, 0 }),
-            }
+            },
         }
 
         if (maybe_subgroup_size) |sg| {
@@ -1198,7 +1237,8 @@ pub const PipelineRegistry = struct {
     ) bool {
         if (slot.* != null or dev.getShader(shader_name) == null or !matmulVariantEnabled(dev, src_type, variant)) return false;
 
-        const eff_wg_denoms = if (family_kind == .cm2) coopmat2WgDenoms(variant, false) else wg_denoms;
+        const cm2_tile_kind: Coopmat2TileKind = if (src_type.isQuantized()) .quant else .dense;
+        const eff_wg_denoms = if (family_kind == .cm2) coopmat2WgDenoms(variant, cm2_tile_kind) else wg_denoms;
         const eff_alignment = if (family_kind == .cm2) coopmat2Alignment(variant) else alignment;
 
         const pipeline_ptr = self.createPipelinePtr(
@@ -1214,7 +1254,7 @@ pub const PipelineRegistry = struct {
         errdefer pipeline_ptr.deinit(dev, self.allocator);
 
         var spec = (if (family_kind == .cm2)
-            buildCoopmat2MatmulSpec(self.allocator, variant, false, null)
+            buildCoopmat2MatmulSpec(self.allocator, variant, cm2_tile_kind, null)
         else
             buildVendorF32MatmulSpec(
                 self.allocator,
@@ -1262,6 +1302,7 @@ pub const PipelineRegistry = struct {
             return false;
         }
 
+        pipeline_ptr.is_cm2 = family_kind == .cm2;
         slot.* = pipeline_ptr;
         return true;
     }
@@ -1345,14 +1386,18 @@ pub const PipelineRegistry = struct {
         require_full_subgroups: bool,
         required_subgroup_size: u32,
         is_mul_mat_id: bool,
-        is_quant_id: bool,
+        is_quant: bool,
     ) bool {
         if (slot.* != null) return false;
 
         const is_cm2 = std.mem.endsWith(u8, shader_name, "_cm2");
+        const cm2_tile_kind: Coopmat2TileKind = if (is_quant)
+            (if (is_mul_mat_id) .quant_id else .quant)
+        else
+            .dense;
         const use_coop_dims = std.mem.endsWith(u8, shader_name, "_cm1");
         var spec = (if (is_cm2)
-            buildCoopmat2MatmulSpec(self.allocator, variant, is_quant_id, if (is_mul_mat_id) spec_subgroup_size else null)
+            buildCoopmat2MatmulSpec(self.allocator, variant, cm2_tile_kind, if (is_mul_mat_id) spec_subgroup_size else null)
         else
             buildStandardMatmulSpecWithSubgroupSize(self.allocator, dev, variant, spec_subgroup_size, use_coop_dims)) catch |err| {
             std.log.warn("Failed to build matmul specialization for {s} ({s}): {s}", .{ pipeline_name, shader_name, @errorName(err) });
@@ -1360,7 +1405,7 @@ pub const PipelineRegistry = struct {
         };
         defer spec.deinit();
 
-        const eff_wg_denoms = if (is_cm2) coopmat2WgDenoms(variant, is_quant_id) else matmulVariantWgDenoms(variant);
+        const eff_wg_denoms = if (is_cm2) coopmat2WgDenoms(variant, cm2_tile_kind) else matmulVariantWgDenoms(variant);
         const eff_alignment = if (is_cm2) coopmat2Alignment(variant) else matmulVariantAlignment(variant);
 
         // Intel coopmat1 pipelines pin the subgroup size to the shader's
@@ -1373,7 +1418,7 @@ pub const PipelineRegistry = struct {
         else
             0;
 
-        _ = self.ensureRuntimeSlotPipeline(
+        const created = self.ensureRuntimeSlotPipeline(
             dev,
             slot,
             .{
@@ -1394,6 +1439,7 @@ pub const PipelineRegistry = struct {
             }
             return false;
         };
+        created.is_cm2 = is_cm2;
 
         return true;
     }
@@ -1449,20 +1495,36 @@ pub const PipelineRegistry = struct {
         return loaded_count;
     }
 
-    fn loadMatmulIdPipelines(self: *PipelineRegistry, dev: *device_mod.VkDevice) usize {
-        var loaded_count: usize = 0;
-
-        loaded_count += self.loadTypedMatmulIdPipelines(dev, matmul_id_f32_input_load_specs[0..], "matmul_id_pipelines");
-        loaded_count += self.loadTypedMatmulIdPipelines(dev, matmul_id_f16_input_load_specs[0..], "matmul_id_pipelines_f16");
-        loaded_count += self.loadTypedMatmulIdPipelines(dev, matmul_id_q8_1_input_load_specs[0..], "matmul_id_pipelines_q8_1");
-        loaded_count += self.loadTypedMatmulIdPipelines(dev, matmul_id_bf16_input_load_specs[0..], "matmul_id_pipelines_bf16");
-
-        return loaded_count;
-    }
-
-    fn loadTypedMatmulIdPipelines(
+    fn ensureMatmulIdFamily(
         self: *PipelineRegistry,
         dev: *device_mod.VkDevice,
+        src_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+    ) void {
+        const bucket: usize = switch (src1_type) {
+            .f32 => 0,
+            .f16 => 1,
+            .q8_1 => 2,
+            .bf16 => 3,
+            else => return,
+        };
+        const type_idx: usize = @backingInt(src_type);
+        if (type_idx >= self.matmul_id_attempted[bucket].len or self.matmul_id_attempted[bucket][type_idx]) return;
+        self.matmul_id_attempted[bucket][type_idx] = true;
+
+        _ = switch (src1_type) {
+            .f32 => self.loadTypedMatmulIdFamily(dev, src_type, matmul_id_f32_input_load_specs[0..], "matmul_id_pipelines"),
+            .f16 => self.loadTypedMatmulIdFamily(dev, src_type, matmul_id_f16_input_load_specs[0..], "matmul_id_pipelines_f16"),
+            .q8_1 => self.loadTypedMatmulIdFamily(dev, src_type, matmul_id_q8_1_input_load_specs[0..], "matmul_id_pipelines_q8_1"),
+            .bf16 => self.loadTypedMatmulIdFamily(dev, src_type, matmul_id_bf16_input_load_specs[0..], "matmul_id_pipelines_bf16"),
+            else => 0,
+        };
+    }
+
+    fn loadTypedMatmulIdFamily(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        src_type: ops.GgmlType,
         comptime specs: []const TypedMatmulLoadSpec,
         comptime group_field: []const u8,
     ) usize {
@@ -1470,56 +1532,58 @@ pub const PipelineRegistry = struct {
 
         inline for (specs) |spec| {
             const family_type: ops.GgmlType = @field(ops.GgmlType, spec.family_field);
-            var cm2_name_buf: [160]u8 = undefined;
-            var cm1_name_buf: [160]u8 = undefined;
-            var fp32_name_buf: [160]u8 = undefined;
-            var subgroup_base_buf: [160]u8 = undefined;
-            const use_subgroup = shouldUseSubgroupMatmulIdShader(dev, spec.shader_name);
-            const resolved_opt = blk: {
-                if (use_subgroup) {
-                    if (resolveSubgroupMatmulIdShaderName(spec.shader_name, &subgroup_base_buf)) |subgroup_base| {
-                        if (resolveVendorMatmulShaderNameFull(dev, subgroup_base, &cm2_name_buf, &cm1_name_buf, &fp32_name_buf, true, false, deviceHasShader)) |r| {
-                            if (r.kind == .cm2) break :blk r;
-                        }
-                    }
-                }
-                break :blk resolveVendorMatmulShaderNameFull(dev, spec.shader_name, &cm2_name_buf, &cm1_name_buf, &fp32_name_buf, false, true, deviceHasShader);
-            };
-            if (resolved_opt) |resolved| {
-                var subgroup_name_buf: [160]u8 = undefined;
-                const shader_name, const spec_subgroup_size, const require_full_subgroups, const required_subgroup_size = blk: {
-                    if (resolved.kind == .cm2) {
-                        break :blk .{ resolved.name, dev.subgroup_size, false, 0 };
-                    }
+            if (family_type == src_type) {
+                var cm2_name_buf: [160]u8 = undefined;
+                var cm1_name_buf: [160]u8 = undefined;
+                var fp32_name_buf: [160]u8 = undefined;
+                var subgroup_base_buf: [160]u8 = undefined;
+                const use_subgroup = shouldUseSubgroupMatmulIdShader(dev, spec.shader_name);
+                const resolved_opt = blk: {
                     if (use_subgroup) {
-                        if (resolveSubgroupMatmulIdShaderName(resolved.name, &subgroup_name_buf)) |subgroup_shader_name| {
-                            if (dev.getShader(subgroup_shader_name) == null) {
-                                break :blk .{ resolved.name, dev.subgroup_size, false, 0 };
+                        if (resolveSubgroupMatmulIdShaderName(spec.shader_name, &subgroup_base_buf)) |subgroup_base| {
+                            if (resolveVendorMatmulShaderNameFull(dev, subgroup_base, &cm2_name_buf, &cm1_name_buf, &fp32_name_buf, true, false, deviceHasShader)) |r| {
+                                if (r.kind == .cm2) break :blk r;
                             }
-                            const subgroup_size = matmulIdSubgroupSize16(dev);
-                            break :blk .{ subgroup_shader_name, subgroup_size, true, subgroup_size };
                         }
                     }
-                    break :blk .{ resolved.name, dev.subgroup_size, false, 0 };
+                    break :blk resolveVendorMatmulShaderNameFull(dev, spec.shader_name, &cm2_name_buf, &cm1_name_buf, &fp32_name_buf, false, true, deviceHasShader);
                 };
+                if (resolved_opt) |resolved| {
+                    var subgroup_name_buf: [160]u8 = undefined;
+                    const shader_name, const spec_subgroup_size, const require_full_subgroups, const required_subgroup_size = blk: {
+                        if (resolved.kind == .cm2) {
+                            break :blk .{ resolved.name, dev.subgroup_size, false, 0 };
+                        }
+                        if (use_subgroup) {
+                            if (resolveSubgroupMatmulIdShaderName(resolved.name, &subgroup_name_buf)) |subgroup_shader_name| {
+                                if (dev.getShader(subgroup_shader_name) == null) {
+                                    break :blk .{ resolved.name, dev.subgroup_size, false, 0 };
+                                }
+                                const subgroup_size = matmulIdSubgroupSize16(dev);
+                                break :blk .{ subgroup_shader_name, subgroup_size, true, subgroup_size };
+                            }
+                        }
+                        break :blk .{ resolved.name, dev.subgroup_size, false, 0 };
+                    };
 
-                const groups = &@field(self, group_field);
-                const group = &@field(groups.*, spec.family_field);
-                if (self.createMatmulPipelineSlotByNameEx(
-                    dev,
-                    &@field(group.*, spec.slot_field),
-                    spec.pipeline_name,
-                    shader_name,
-                    spec.variant,
-                    spec.push_constant_size,
-                    spec.parameter_count,
-                    spec_subgroup_size,
-                    require_full_subgroups,
-                    required_subgroup_size,
-                    true,
-                    family_type.isQuantized(),
-                )) {
-                    loaded_count += 1;
+                    const groups = &@field(self, group_field);
+                    const group = &@field(groups.*, spec.family_field);
+                    if (self.createMatmulPipelineSlotByNameEx(
+                        dev,
+                        &@field(group.*, spec.slot_field),
+                        spec.pipeline_name,
+                        shader_name,
+                        spec.variant,
+                        spec.push_constant_size,
+                        spec.parameter_count,
+                        spec_subgroup_size,
+                        require_full_subgroups,
+                        required_subgroup_size,
+                        true,
+                        family_type.isQuantized(),
+                    )) {
+                        loaded_count += 1;
+                    }
                 }
             }
         }
@@ -1574,6 +1638,55 @@ pub const PipelineRegistry = struct {
                 spec.aligned,
             )) {
                 loaded_count += 1;
+            }
+        }
+
+        return loaded_count;
+    }
+
+    fn ensureMatmulF16InputFamily(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        src_type: ops.GgmlType,
+    ) void {
+        if (!dev.coopmat2 or !dev.fp16) return;
+        const type_idx: usize = @backingInt(src_type);
+        if (type_idx >= self.matmul_f16_input_attempted.len or self.matmul_f16_input_attempted[type_idx]) return;
+        self.matmul_f16_input_attempted[type_idx] = true;
+        _ = self.loadTypedMatmulF16InputFamily(dev, src_type);
+    }
+
+    fn loadTypedMatmulF16InputFamily(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        src_type: ops.GgmlType,
+    ) usize {
+        var loaded_count: usize = 0;
+        inline for (matmul_f16_input_load_specs) |spec| {
+            const family_type: ops.GgmlType = @field(ops.GgmlType, spec.family_field);
+            if (family_type == src_type) {
+                var cm2_name_buf: [128]u8 = undefined;
+                var cm1_name_buf: [128]u8 = undefined;
+                var fp32_name_buf: [128]u8 = undefined;
+                if (resolveVendorMatmulShaderNameFull(dev, spec.shader_name, cm2_name_buf[0..], cm1_name_buf[0..], fp32_name_buf[0..], true, false, deviceHasShader)) |resolved| {
+                    if (resolved.kind == .cm2) {
+                        const group = &@field(self.matmul_pipelines_f16, spec.family_field);
+                        if (self.createVendorMatmulPipelineSlot(
+                            dev,
+                            &@field(group.*, spec.slot_field),
+                            family_type,
+                            .cm2,
+                            spec.pipeline_name,
+                            resolved.name,
+                            spec.variant,
+                            coopmat2WgDenoms(spec.variant, if (family_type.isQuantized()) .quant else .dense),
+                            coopmat2Alignment(spec.variant),
+                            spec.aligned,
+                        )) {
+                            loaded_count += 1;
+                        }
+                    }
+                }
             }
         }
 
@@ -3257,6 +3370,7 @@ pub const PipelineRegistry = struct {
             loaded_count += self.loadTypedMatmulQ8_1InputPipelines(dev);
         }
 
+        // matmul_pipelines_f16 (_cm2) and matmul_id_pipelines* load lazily per family on first lookup.
         var bf16_base_cm2_buf: [96]u8 = undefined;
         var bf16_base_cm1_buf: [96]u8 = undefined;
         var bf16_base_fp32_buf: [96]u8 = undefined;
@@ -3266,8 +3380,6 @@ pub const PipelineRegistry = struct {
         if (resolveVendorBf16MatmulShaderNames(dev, bf16_base_cm2_buf[0..], bf16_base_cm1_buf[0..], bf16_base_fp32_buf[0..], bf16_aligned_cm2_buf[0..], bf16_aligned_cm1_buf[0..], bf16_aligned_fp32_buf[0..])) |family| {
             loaded_count += self.loadMatmulBf16Pipelines(dev, family);
         }
-
-        loaded_count += self.loadMatmulIdPipelines(dev);
 
         std.log.info("✅ Loaded {d} total pipelines (includes fusion)", .{loaded_count});
 
@@ -3549,6 +3661,7 @@ comptime {
     validateMatmulLoadSpecs(matmul_f32_load_specs);
     validateMatmulLoadSpecs(matmul_bf16_load_specs);
     validateTypedMatmulLoadSpecs(matmul_f32_input_load_specs[0..]);
+    validateTypedMatmulLoadSpecs(matmul_f16_input_load_specs[0..]);
     validateTypedMatmulLoadSpecs(matmul_q8_1_input_load_specs[0..]);
     validateTypedMatmulLoadSpecs(matmul_id_f32_input_load_specs[0..]);
     validateTypedMatmulLoadSpecs(matmul_id_f16_input_load_specs[0..]);
@@ -4172,4 +4285,60 @@ test "pipeline_registry: resolveVendorMatmulShaderPair prefers cm2 and gates bf1
     try std.testing.expectEqual(PipelineRegistry.VendorF32MatmulKind.cm2, cm2_pair.kind);
     try std.testing.expectEqualStrings("matmul_bf16_cm2", cm2_pair.base);
     try std.testing.expectEqualStrings("matmul_bf16_aligned_cm2", cm2_pair.aligned);
+}
+
+test "pipeline_registry: coopmat2 tile specs match dense, quant, and quant_id layouts" {
+    const allocator = std.testing.allocator;
+
+    try std.testing.expectEqual([3]u32{ 32, 64, 1 }, PipelineRegistry.coopmat2WgDenoms(.small, .quant));
+    try std.testing.expectEqual([3]u32{ 64, 64, 1 }, PipelineRegistry.coopmat2WgDenoms(.small, .dense));
+    try std.testing.expectEqual([3]u32{ 128, 64, 1 }, PipelineRegistry.coopmat2WgDenoms(.small, .quant_id));
+    try std.testing.expectEqual([3]u32{ 128, 128, 1 }, PipelineRegistry.coopmat2WgDenoms(.large, .quant_id));
+
+    var q_small = try PipelineRegistry.buildCoopmat2MatmulSpec(allocator, .small, .quant, null);
+    defer q_small.deinit();
+    try std.testing.expectEqualSlices(u32, &.{ 256, 32, 64, 128, 0 }, q_small.data());
+
+    var q_med = try PipelineRegistry.buildCoopmat2MatmulSpec(allocator, .medium, .quant, null);
+    defer q_med.deinit();
+    try std.testing.expectEqualSlices(u32, &.{ 256, 128, 128, 64, 1 }, q_med.data());
+
+    var qid_large = try PipelineRegistry.buildCoopmat2MatmulSpec(allocator, .large, .quant_id, 32);
+    defer qid_large.deinit();
+    try std.testing.expectEqualSlices(u32, &.{ 256, 128, 128, 32, 1, 32 }, qid_large.data());
+}
+
+test "pipeline_registry: lazy matmul_f16 and matmul_id attempted masks are idempotent" {
+    const allocator = std.testing.allocator;
+    var reg = PipelineRegistry.init(allocator, null);
+    defer reg.deinit();
+
+    var fake_dev: device_mod.VkDevice = undefined;
+    fake_dev.coopmat2 = false;
+    fake_dev.fp16 = true;
+    reg.device = &fake_dev;
+
+    const mxfp4_idx: usize = @backingInt(ops.GgmlType.mxfp4);
+    reg.ensureMatmulF16InputFamily(&fake_dev, .mxfp4);
+    try std.testing.expect(!reg.matmul_f16_input_attempted[mxfp4_idx]);
+
+    fake_dev.coopmat2 = true;
+    reg.ensureMatmulF16InputFamily(&fake_dev, .mxfp4);
+    try std.testing.expect(reg.matmul_f16_input_attempted[mxfp4_idx]);
+    // Second lookup must short-circuit with the attempted flag still set.
+    reg.ensureMatmulF16InputFamily(&fake_dev, .mxfp4);
+    try std.testing.expect(reg.matmul_f16_input_attempted[mxfp4_idx]);
+
+    // Unsupported src1_type leaves all buckets untouched; .f16 marks bucket 1.
+    reg.ensureMatmulIdFamily(&fake_dev, .mxfp4, .i32);
+    for (reg.matmul_id_attempted) |bucket| {
+        try std.testing.expect(!bucket[mxfp4_idx]);
+    }
+    reg.ensureMatmulIdFamily(&fake_dev, .mxfp4, .f16);
+    try std.testing.expect(reg.matmul_id_attempted[1][mxfp4_idx]);
+    try std.testing.expect(!reg.matmul_id_attempted[0][mxfp4_idx]);
+
+    reg.destroyPipelines();
+    try std.testing.expect(!reg.matmul_f16_input_attempted[mxfp4_idx]);
+    try std.testing.expect(!reg.matmul_id_attempted[1][mxfp4_idx]);
 }

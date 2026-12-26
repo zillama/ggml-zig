@@ -2762,6 +2762,34 @@ fn dispatchMulMatNoMSplit(
         }
     }
 
+    const stage_quant_f16_rhs = (src1_type == .f32 and ne11 > 1) or (src1_type == .f16 and !mat_s1_contig);
+    if (dev.coopmat2 and dev.fp16 and src0_type.isQuantized() and stage_quant_f16_rhs and dst_type == .f32 and global_buf_ctx != null) {
+        if (getPipelineForMulMat(ctx, src0_type, .f16, @intCast(ne01), @intCast(ne11), @intCast(ne00))) |f16_pip| {
+            if (f16_pip.is_cm2) {
+                if (getPipelineForCopy(ctx, src1_type, .f16) != null) {
+                    const vkd = dev.vkd orelse return OpError.NoDevice;
+                    const subctx = ctx.compute_ctx orelse return OpError.NoDevice;
+                    scratch_s1 = makeContigScratchAsType(s1, .F16);
+                    const scratch_size: u64 = @intCast(scratch_s1.nbytes());
+                    const scratch_buf = try ensureMulMatYScratchBuffer(ctx, scratch_size);
+                    if (ctx.prealloc_y_need_sync) {
+                        context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
+                        ctx.prealloc_y_need_sync = false;
+                    }
+                    ctx.clearPreallocYCache();
+                    try dispatchCopyToScratchBuffer(ctx, s1, &scratch_s1, scratch_buf, scratch_size);
+                    effective_s1 = &scratch_s1;
+                    effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
+                    effective_src1_type = .f16;
+                    context_mod.sync_compute_buffers(subctx, vkd) catch |err| return h.logAndMapSyncError("matmul.sync_compute_buffers", err);
+                } else if (src1_type == .f16 and !mat_s1_contig) {
+                    // mul_mm_cm2 clears low 3 bits of stride_b when ALIGNED != 0; avoid unaligned F16 RHS.
+                    return dispatchMulMatFallbackChunks(ctx, s0, s1, dst);
+                }
+            }
+        }
+    }
+
     if (can_stage_float_matmat and (!mat_s0_contig or !mat_s1_contig or src0_type != .f32 or src1_type != .f32)) {
         _ = global_buf_ctx orelse return OpError.NoDevice;
         const vkd = dev.vkd orelse return OpError.NoDevice;

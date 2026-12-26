@@ -896,6 +896,35 @@ pub const matmul_f32_input_load_specs = buildTypedMatmulLoadSpecs(
     3,
 );
 
+const matmul_f16_input_families = [_]TypedMatmulFamilySpec{
+    .{ .family_field = "q4_0", .shader_suffix = "q4_0_f16" },
+    .{ .family_field = "q4_1", .shader_suffix = "q4_1_f16" },
+    .{ .family_field = "q5_0", .shader_suffix = "q5_0_f16" },
+    .{ .family_field = "q5_1", .shader_suffix = "q5_1_f16" },
+    .{ .family_field = "q8_0", .shader_suffix = "q8_0_f16" },
+    .{ .family_field = "q2_k", .shader_suffix = "q2_k_f16" },
+    .{ .family_field = "q3_k", .shader_suffix = "q3_k_f16" },
+    .{ .family_field = "q4_k", .shader_suffix = "q4_k_f16" },
+    .{ .family_field = "q5_k", .shader_suffix = "q5_k_f16" },
+    .{ .family_field = "q6_k", .shader_suffix = "q6_k_f16" },
+    .{ .family_field = "iq1_s", .shader_suffix = "iq1_s_f16" },
+    .{ .family_field = "iq1_m", .shader_suffix = "iq1_m_f16" },
+    .{ .family_field = "iq2_xxs", .shader_suffix = "iq2_xxs_f16" },
+    .{ .family_field = "iq2_xs", .shader_suffix = "iq2_xs_f16" },
+    .{ .family_field = "iq2_s", .shader_suffix = "iq2_s_f16" },
+    .{ .family_field = "iq3_xxs", .shader_suffix = "iq3_xxs_f16" },
+    .{ .family_field = "iq3_s", .shader_suffix = "iq3_s_f16" },
+    .{ .family_field = "iq4_xs", .shader_suffix = "iq4_xs_f16" },
+    .{ .family_field = "iq4_nl", .shader_suffix = "iq4_nl_f16" },
+};
+
+pub const matmul_f16_input_load_specs = buildTypedMatmulLoadSpecsWithFamilies(
+    matmul_f16_input_families[0..],
+    "matmul",
+    @sizeOf(push_constants.MatMatPushConstants),
+    3,
+);
+
 const matmul_q8_1_input_families = [_]TypedMatmulFamilySpec{
     .{ .family_field = "q4_0", .shader_suffix = "q4_0_q8_1" },
     .{ .family_field = "q4_1", .shader_suffix = "q4_1_q8_1" },

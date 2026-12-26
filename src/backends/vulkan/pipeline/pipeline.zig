@@ -150,6 +150,7 @@ pub const VkPipeline = struct {
     max_work_group_count: [3]u32 = .{ 0, 0, 0 }, // Cached from VkDevice (0 = unknown/unset)
     alignment: u32, // Renamed from 'align' (reserved keyword in Zig)
     initialized: bool = false,
+    is_cm2: bool = false, // Compiled from a VK_NV_cooperative_matrix2 (*_cm2) shader
     needed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false), // Request compilation
     compiled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false), // Compilation complete
     register_count: u32 = 0,
