@@ -1992,6 +1992,7 @@ pub const PipelineRegistry = struct {
         const rows_per_shader: u32 = if (src1_type == .q8_1)
             switch (src0_type) {
                 .q4_0, .q4_1, .q5_0, .q5_1, .q8_0 => 1 * rm_stdq_int,
+                .mxfp4 => 2 * rm_stdq_int,
                 .q2_k => 2 * rm_kq_int,
                 .q3_k, .q4_k, .q5_k, .q6_k => 1 * rm_kq_int,
                 else => return null,
@@ -2005,7 +2006,7 @@ pub const PipelineRegistry = struct {
 
             .q2_k, .q3_k, .q4_k, .q5_k, .q6_k => rm_kq,
 
-            .iq1_s, .iq1_m, .iq2_s, .iq2_xs, .iq2_xxs, .iq3_s, .iq3_xxs, .iq4_xs, .iq4_nl => rm_iq,
+            .mxfp4, .iq1_s, .iq1_m, .iq2_s, .iq2_xs, .iq2_xxs, .iq3_s, .iq3_xxs, .iq4_xs, .iq4_nl => rm_iq,
 
             else => return null,
         };
@@ -2017,6 +2018,7 @@ pub const PipelineRegistry = struct {
             .q4_k,
             .q5_k,
             .q6_k,
+            .mxfp4,
             .iq1_s,
             .iq1_m,
             .iq2_s,
@@ -3630,6 +3632,7 @@ test "mulMatVecPipelineName and setRowsPipelineName follow vendor naming" {
 test "Q8_1 matvec source-type gating matches vendor families" {
     try std.testing.expect(supportsQ8_1MatVecSrcType(.q4_0));
     try std.testing.expect(supportsQ8_1MatVecSrcType(.q6_k));
+    try std.testing.expect(supportsQ8_1MatVecSrcType(.mxfp4));
     try std.testing.expect(!supportsQ8_1MatVecSrcType(.f32));
     try std.testing.expect(!supportsQ8_1MatVecSrcType(.bf16));
     try std.testing.expect(!supportsQ8_1MatVecSrcType(.iq2_xs));
@@ -3677,6 +3680,23 @@ test "mulMatVecTuning keeps Intel q8_1 multiplier parity" {
 
     const q4_f16 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f16, 4096, 4096) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 4), q4_f16.rows_per_shader);
+
+    // Without compute stage support for required_subgroup_size, fall back instead of pinning.
+    dev.subgroup_required_size_stages_compute = false;
+    const no_pin = PipelineRegistry.mulMatVecTuning(&dev, .mxfp4, .q8_1, 4096, 4096) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!no_pin.use_subgroup_shader);
+    try std.testing.expectEqual(@as(u32, 0), no_pin.required_subgroup_size);
+
+    // q8_1 MXFP4 uses subgroup_size_int (not use_16) on subgroup_size=8 devices.
+    dev.vendor_id = constants.VK_VENDOR_ID_NVIDIA;
+    dev.architecture = .NVIDIA_PASCAL;
+    dev.subgroup_size = 8;
+    dev.subgroup_size_control = false;
+    dev.subgroup_min_size = 8;
+    dev.subgroup_max_size = 8;
+    const mxfp4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .mxfp4, .q8_1, 4096, 4096) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(mxfp4_q8_1.use_subgroup_shader);
+    try std.testing.expectEqual(@as(u32, 8), mxfp4_q8_1.wg_size);
 }
 
 test "getRowsPipelineName selects explicit f32 destination variants" {

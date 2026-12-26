@@ -852,6 +852,7 @@ pub fn supportsQ8_1MatVecSrcType(src0_type: GgmlType) bool {
         .q4_k,
         .q5_k,
         .q6_k,
+        .mxfp4,
         => true,
         else => false,
     };

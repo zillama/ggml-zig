@@ -649,16 +649,20 @@ fn shouldUseMmvq(
     if (dev.mmvq_mode == 1) return true;
     if (dev.mmvq_mode == -1) return false;
 
-    if (src0_type == .q3_k or src0_type == .q6_k) return false;
+    if (dev.vendor_id == constants.VK_VENDOR_ID_ARM) return false;
+    // q6_k only has 2-byte alignment; vendor enables MMVQ for q6_k only on Intel.
+    if (src0_type == .q6_k and dev.vendor_id != constants.VK_VENDOR_ID_INTEL) return false;
     if (n > 1) return true;
 
     switch (dev.vendor_id) {
         constants.VK_VENDOR_ID_NVIDIA => {
-            if (src0_type == .q2_k) return true;
+            if (src0_type == .q2_k or src0_type == .q3_k) {
+                return true;
+            }
             if (k <= 4096) return false;
 
             return switch (src0_type) {
-                .q8_0 => dev.architecture == .NVIDIA_PASCAL,
+                .mxfp4, .q8_0 => dev.architecture == .NVIDIA_PASCAL,
                 else => true,
             };
         },
@@ -671,13 +675,17 @@ fn shouldUseMmvq(
             };
         },
         constants.VK_VENDOR_ID_INTEL => {
+            if (dev.driver_id == .intel_proprietary_windows) {
+                return false;
+            }
             if (k < 2048) return false;
 
             return switch (src0_type) {
-                .q4_0, .q5_1 => false,
+                .q4_0, .q5_1, .iq4_xs => false,
                 else => true,
             };
         },
+        constants.VK_VENDOR_ID_QUALCOMM => return false,
         else => {
             _ = m;
             return true;
@@ -3759,7 +3767,7 @@ test "shouldUseMmvq honors explicit mode overrides" {
 }
 
 test "shouldUseMmvq matches representative vendor heuristics" {
-    var nvidia: device_mod.VkDevice = undefined;
+    var nvidia = device_mod.VkDevice.init(testing.allocator, 0);
     nvidia.mmvq_mode = 0;
     nvidia.vendor_id = constants.VK_VENDOR_ID_NVIDIA;
     nvidia.architecture = .NVIDIA_TURING;
@@ -3767,13 +3775,36 @@ test "shouldUseMmvq matches representative vendor heuristics" {
     try testing.expect(!shouldUseMmvq(&nvidia, 1024, 1, 4096, .q4_0));
     try testing.expect(shouldUseMmvq(&nvidia, 1024, 1, 8192, .q2_k));
 
-    var intel: device_mod.VkDevice = undefined;
+    var intel = device_mod.VkDevice.init(testing.allocator, 0);
     intel.mmvq_mode = 0;
     intel.vendor_id = constants.VK_VENDOR_ID_INTEL;
     intel.architecture = .OTHER;
     try testing.expect(!shouldUseMmvq(&intel, 1024, 1, 1024, .q8_0));
     try testing.expect(!shouldUseMmvq(&intel, 1024, 1, 4096, .q4_0));
+    try testing.expect(!shouldUseMmvq(&intel, 1024, 1, 4096, .iq4_xs));
     try testing.expect(shouldUseMmvq(&intel, 1024, 1, 4096, .q8_0));
+    try testing.expect(shouldUseMmvq(&intel, 1024, 1, 4096, .q6_k));
+    try testing.expect(shouldUseMmvq(&intel, 1024, 1, 4096, .q3_k));
+    try testing.expect(shouldUseMmvq(&intel, 1024, 1, 4096, .mxfp4));
+
+    intel.driver_id = .intel_proprietary_windows;
+    try testing.expect(!shouldUseMmvq(&intel, 1024, 1, 4096, .q8_0));
+
+    try testing.expect(!shouldUseMmvq(&nvidia, 1024, 1, 4096, .q6_k));
+    try testing.expect(shouldUseMmvq(&nvidia, 1024, 1, 1024, .q3_k));
+    try testing.expect(!shouldUseMmvq(&nvidia, 1024, 1, 8192, .mxfp4));
+
+    var arm = device_mod.VkDevice.init(testing.allocator, 0);
+    arm.mmvq_mode = 0;
+    arm.vendor_id = constants.VK_VENDOR_ID_ARM;
+    arm.architecture = .OTHER;
+    try testing.expect(!shouldUseMmvq(&arm, 1024, 4, 8192, .q4_0));
+
+    var qualcomm = device_mod.VkDevice.init(testing.allocator, 0);
+    qualcomm.mmvq_mode = 0;
+    qualcomm.vendor_id = constants.VK_VENDOR_ID_QUALCOMM;
+    qualcomm.architecture = .OTHER;
+    try testing.expect(!shouldUseMmvq(&qualcomm, 1024, 1, 8192, .q4_0));
 }
 
 test "shouldUseMulMatIdQuantizeY matches vendor base restrictions" {

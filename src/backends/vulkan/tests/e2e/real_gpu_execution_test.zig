@@ -6345,3 +6345,284 @@ test "E2E: Q4_0 matvec K=1024 matches CPU across shared Q8_1 input" {
         try std.testing.expectApproxEqAbs(expected, result[m], 0.5);
     }
 }
+
+fn hasCachedPipelinePrefix(map: anytype, prefix: []const u8) bool {
+    var it = map.valueIterator();
+    while (it.next()) |p| {
+        if (std.mem.startsWith(u8, p.*.name, prefix)) return true;
+    }
+    return false;
+}
+
+test "E2E: Q6_K matvec K=2048 exercises MMVQ on Intel and matches CPU" {
+    const allocator = std.testing.allocator;
+    instance.instanceInit(allocator) catch return error.SkipZigTest;
+    defer instance.instanceDeinit();
+
+    _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
+    defer backend_mod.deinitRegistry();
+
+    if (buffer_context.getGlobalContext() == null) {
+        const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
+    }
+    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+
+    const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
+    defer ggml.ggml_free(ggml_ctx);
+
+    const K: usize = 2048;
+    const M: usize = 4;
+    const w = ggml.ggml_new_tensor_2d(ggml_ctx, .Q6_K, @intCast(K), @intCast(M));
+    const x = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(K), 1);
+    const y = ggml.ggml_mul_mat(ggml_ctx, w, x);
+
+    const row_bytes: usize = ggml.ggml_type.row_size(.Q6_K, @intCast(K));
+    const host_w = try allocator.alloc(u8, row_bytes * M);
+    defer allocator.free(host_w);
+    const host_x = try allocator.alloc(f32, K);
+    defer allocator.free(host_x);
+    for (0..K) |k| {
+        host_x[k] = @as(f32, @floatFromInt(@as(i32, @intCast(k % 17)) - 8)) * 0.01;
+    }
+
+    const BlockQ6K = ggml.BlockQ6_K;
+    const blocks_per_row: usize = K / 256;
+    for (0..M) |m| {
+        const row = host_w[m * row_bytes ..][0..row_bytes];
+        @memset(row, 0);
+        for (0..blocks_per_row) |b| {
+            var blk: *BlockQ6K = @ptrCast(@alignCast(row[b * @sizeOf(BlockQ6K) ..].ptr));
+            blk.d = @as(f16, 1.0);
+            for (&blk.scales) |*s| s.* = 1;
+            for (0..2) |chunk128| {
+                const base_k: usize = b * 256 + chunk128 * 128;
+                for (0..32) |l| {
+                    const q1_raw: u8 = 32 + @as(u8, @intCast((base_k + l + m) & 0xF));
+                    const q2_raw: u8 = 32 + @as(u8, @intCast((base_k + l + 32 + m) & 0xF));
+                    const q3_raw: u8 = 32 + @as(u8, @intCast((base_k + l + 64 + m) & 0xF));
+                    const q4_raw: u8 = 32 + @as(u8, @intCast((base_k + l + 96 + m) & 0xF));
+                    blk.qh[chunk128 * 32 + l] = ((q1_raw >> 4) & 0x3) |
+                        (((q2_raw >> 4) & 0x3) << 2) |
+                        (((q3_raw >> 4) & 0x3) << 4) |
+                        (((q4_raw >> 4) & 0x3) << 6);
+                    blk.ql[chunk128 * 64 + l] = (q1_raw & 0xF) | ((q3_raw & 0xF) << 4);
+                    blk.ql[chunk128 * 64 + 32 + l] = (q2_raw & 0xF) | ((q4_raw & 0xF) << 4);
+                }
+            }
+        }
+    }
+
+    w.data = @ptrCast(host_w.ptr);
+    x.data = @ptrCast(host_x.ptr);
+    _ = try buf_ctx.allocateAndUpload(w);
+    _ = try buf_ctx.allocateAndUpload(x);
+    _ = try buf_ctx.allocateForTensor(y);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 16);
+    defer cgraph.deinit(allocator);
+    try cgraph.build_forward_expand(y);
+
+    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    defer backend_mod.backendVkFree(allocator, vk_backend);
+
+    try backend_mod.backendGraphCompute(vk_backend, @ptrCast(&cgraph));
+
+    if (buf_ctx.device.integer_dot_product and buf_ctx.device.pipeline_registry_initialized) {
+        try std.testing.expect(hasCachedPipelinePrefix(
+            &buf_ctx.device.pipeline_registry.dynamic_pipelines.mul_mat_vec,
+            "mul_mat_vec_q6_k_q8_1_f32",
+        ));
+    }
+
+    const result = try readTensorF32(y, buf_ctx);
+    defer allocator.free(result);
+    for (0..M) |m| {
+        var expected: f32 = 0.0;
+        for (0..K) |k| {
+            expected += @as(f32, @floatFromInt((k + m) & 0xF)) * host_x[k];
+        }
+        try std.testing.expectApproxEqAbs(expected, result[m], 0.25);
+    }
+}
+
+test "E2E: MXFP4 matvec K=2048 exercises MMVQ and matches CPU" {
+    const allocator = std.testing.allocator;
+    instance.instanceInit(allocator) catch return error.SkipZigTest;
+    defer instance.instanceDeinit();
+
+    _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
+    defer backend_mod.deinitRegistry();
+
+    if (buffer_context.getGlobalContext() == null) {
+        const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
+    }
+    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+
+    const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
+    defer ggml.ggml_free(ggml_ctx);
+
+    const K: usize = 2048;
+    const M: usize = 4;
+    const w = ggml.ggml_new_tensor_2d(ggml_ctx, .MXFP4, @intCast(K), @intCast(M));
+    const x = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(K), 1);
+    const y = ggml.ggml_mul_mat(ggml_ctx, w, x);
+
+    const row_bytes: usize = ggml.ggml_type.row_size(.MXFP4, @intCast(K));
+    const host_w = try allocator.alloc(u8, row_bytes * M);
+    defer allocator.free(host_w);
+    const host_x = try allocator.alloc(f32, K);
+    defer allocator.free(host_x);
+    for (0..K) |k| {
+        host_x[k] = @as(f32, @floatFromInt(@as(i32, @intCast(k % 15)) - 7)) * 0.05;
+    }
+
+    const kvalues_mxfp4 = [_]f32{ 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+    const blocks_per_row: usize = K / 32;
+    for (0..M) |m| {
+        const row = host_w[m * row_bytes ..][0..row_bytes];
+        for (0..blocks_per_row) |b| {
+            const blk = row[b * 17 ..][0..17];
+            blk[0] = 127; // e8m0_to_fp32(127) == 1.0
+            for (0..16) |j| {
+                const n0: u8 = @intCast((b * 32 + j + m) & 0xF);
+                const n1: u8 = @intCast((b * 32 + j + 16 + m) & 0xF);
+                blk[1 + j] = n0 | (n1 << 4);
+            }
+        }
+    }
+
+    w.data = @ptrCast(host_w.ptr);
+    x.data = @ptrCast(host_x.ptr);
+    _ = try buf_ctx.allocateAndUpload(w);
+    _ = try buf_ctx.allocateAndUpload(x);
+    _ = try buf_ctx.allocateForTensor(y);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 16);
+    defer cgraph.deinit(allocator);
+    try cgraph.build_forward_expand(y);
+
+    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    defer backend_mod.backendVkFree(allocator, vk_backend);
+
+    try backend_mod.backendGraphCompute(vk_backend, @ptrCast(&cgraph));
+
+    if (buf_ctx.device.integer_dot_product and buf_ctx.device.pipeline_registry_initialized) {
+        try std.testing.expect(hasCachedPipelinePrefix(
+            &buf_ctx.device.pipeline_registry.dynamic_pipelines.mul_mat_vec,
+            "mul_mat_vec_mxfp4_q8_1_f32",
+        ));
+    }
+
+    const result = try readTensorF32(y, buf_ctx);
+    defer allocator.free(result);
+    for (0..M) |m| {
+        var expected: f32 = 0.0;
+        for (0..K) |k| {
+            const n: usize = (k + m) & 0xF;
+            expected += 0.5 * kvalues_mxfp4[n] * host_x[k];
+        }
+        try std.testing.expectApproxEqAbs(expected, result[m], 0.5);
+    }
+}
+
+test "E2E: MXFP4 mul_mat_vec_id K=2048 exercises MMVQ and matches CPU" {
+    const allocator = std.testing.allocator;
+    instance.instanceInit(allocator) catch return error.SkipZigTest;
+    defer instance.instanceDeinit();
+
+    _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
+    defer backend_mod.deinitRegistry();
+
+    if (buffer_context.getGlobalContext() == null) {
+        const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
+        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
+    }
+    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+
+    const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
+    defer ggml.ggml_free(ggml_ctx);
+
+    const K: usize = 2048;
+    const M: usize = 4;
+    const N: usize = 2;
+    const expert_count: usize = 2;
+    const expert_slots: usize = 1;
+
+    const w = ggml.ggml_new_tensor_3d(ggml_ctx, .MXFP4, @intCast(K), @intCast(M), @intCast(expert_count));
+    const x = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, @intCast(K), @intCast(N), @intCast(expert_slots));
+    const ids = ggml.ggml_new_tensor_2d(ggml_ctx, .I32, @intCast(N), @intCast(expert_slots));
+    const y = ggml.ggml_mul_mat_id(ggml_ctx, w, x, ids);
+    defer buf_ctx.freeTensorBuffer(y);
+    defer buf_ctx.freeTensorBuffer(ids);
+    defer buf_ctx.freeTensorBuffer(x);
+    defer buf_ctx.freeTensorBuffer(w);
+
+    const row_bytes: usize = ggml.ggml_type.row_size(.MXFP4, @intCast(K));
+    const host_w = try allocator.alloc(u8, row_bytes * M * expert_count);
+    defer allocator.free(host_w);
+    const host_x = try allocator.alloc(f32, K * N);
+    defer allocator.free(host_x);
+    const host_ids = [_]i32{ 1, 0 };
+
+    const kvalues_mxfp4 = [_]f32{ 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+    const blocks_per_row: usize = K / 32;
+    for (0..expert_count) |expert| {
+        for (0..M) |m| {
+            const row = host_w[(expert * M + m) * row_bytes ..][0..row_bytes];
+            for (0..blocks_per_row) |b| {
+                const blk = row[b * 17 ..][0..17];
+                blk[0] = 127; // e8m0_to_fp32(127) == 1.0
+                for (0..16) |j| {
+                    const n0: u8 = @intCast((b * 32 + j + m + expert * 3) & 0xF);
+                    const n1: u8 = @intCast((b * 32 + j + 16 + m + expert * 3) & 0xF);
+                    blk[1 + j] = n0 | (n1 << 4);
+                }
+            }
+        }
+    }
+    for (0..N) |slot| {
+        for (0..K) |k| {
+            host_x[slot * K + k] = @as(f32, @floatFromInt(@as(i32, @intCast((k + slot * 5) % 15)) - 7)) * 0.05;
+        }
+    }
+
+    w.data = @ptrCast(host_w.ptr);
+    x.data = @ptrCast(host_x.ptr);
+    ids.data = @ptrCast(@constCast(&host_ids).ptr);
+    _ = try buf_ctx.allocateAndUpload(w);
+    _ = try buf_ctx.allocateAndUpload(x);
+    _ = try buf_ctx.allocateAndUpload(ids);
+    _ = try buf_ctx.allocateForTensor(y);
+
+    var cgraph = try ggml.ggml_cgraph.init(allocator, 32);
+    defer cgraph.deinit(allocator);
+    try cgraph.build_forward_expand(y);
+
+    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    defer backend_mod.backendVkFree(allocator, vk_backend);
+
+    try backend_mod.backendGraphCompute(vk_backend, @ptrCast(&cgraph));
+
+    if (buf_ctx.device.integer_dot_product and buf_ctx.device.pipeline_registry_initialized) {
+        try std.testing.expect(hasCachedPipelinePrefix(
+            &buf_ctx.device.pipeline_registry.dynamic_pipelines.mul_mat_vec_id,
+            "mul_mat_vec_id_mxfp4_q8_1_f32",
+        ));
+    }
+
+    const result = try readTensorF32(y, buf_ctx);
+    defer allocator.free(result);
+    for (0..N) |slot| {
+        const expert: usize = @intCast(host_ids[slot]);
+        for (0..M) |m| {
+            var expected: f32 = 0.0;
+            for (0..K) |k| {
+                const n: usize = (k + m + expert * 3) & 0xF;
+                expected += 0.5 * kvalues_mxfp4[n] * host_x[slot * K + k];
+            }
+            try std.testing.expectApproxEqAbs(expected, result[slot * M + m], 0.5);
+        }
+    }
+}

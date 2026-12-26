@@ -4,8 +4,10 @@ pub const API_VERSION: i32 = 2;
 
 pub const VK_VENDOR_ID_AMD: u32 = 0x1002;
 pub const VK_VENDOR_ID_APPLE: u32 = 0x106b;
+pub const VK_VENDOR_ID_ARM: u32 = 0x13b5;
 pub const VK_VENDOR_ID_INTEL: u32 = 0x8086;
 pub const VK_VENDOR_ID_NVIDIA: u32 = 0x10de;
+pub const VK_VENDOR_ID_QUALCOMM: u32 = 0x5143;
 
 pub const VK_DEVICE_DESCRIPTOR_POOL_SIZE: usize = 256;
 
@@ -80,9 +82,11 @@ const std = @import("std");
 test "vendor ID constants" {
     // Verify well-known vendor IDs match expected values
     try std.testing.expectEqual(@as(u32, 0x1002), VK_VENDOR_ID_AMD);
+    try std.testing.expectEqual(@as(u32, 0x13B5), VK_VENDOR_ID_ARM);
     try std.testing.expectEqual(@as(u32, 0x8086), VK_VENDOR_ID_INTEL);
     try std.testing.expectEqual(@as(u32, 0x10DE), VK_VENDOR_ID_NVIDIA);
     try std.testing.expectEqual(@as(u32, 0x106B), VK_VENDOR_ID_APPLE);
+    try std.testing.expectEqual(@as(u32, 0x5143), VK_VENDOR_ID_QUALCOMM);
 }
 
 test "MAX_FUSED_ADDS derivation" {

@@ -160,6 +160,7 @@ pub fn supportedTypeName(t: ops.GgmlType) ?[]const u8 {
         .iq3_xxs,
         .iq4_xs,
         .iq4_nl,
+        .mxfp4,
         => @tagName(t),
         else => null,
     };
