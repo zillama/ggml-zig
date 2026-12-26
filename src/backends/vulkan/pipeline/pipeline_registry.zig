@@ -919,7 +919,15 @@ pub const PipelineRegistry = struct {
             return selectMatmulPipelineOrder(mp, .small, .medium, .large, m, n, k);
         }
 
-        if ((mp.m != null and (m <= self.mul_mat_threshold_l or n <= self.mul_mat_threshold_l)) or
+        // On cm1 SIMD8 GPUs (e.g. Intel ARL/Alchemist, 8x8 coopmat), 64x64 medium
+        // tiles beat 128x128 large tiles by 2.2-4.5x even at N=512.
+        const cap_cm1_large = blk: {
+            const dev = self.device orelse break :blk false;
+            if (cm1SubgroupSize(dev) != 8) break :blk false;
+            const med = mp.m orelse break :blk false;
+            break :blk !med.is_cm2 and std.mem.endsWith(u8, med.name, "_cm1");
+        };
+        if ((mp.m != null and (cap_cm1_large or m <= self.mul_mat_threshold_l or n <= self.mul_mat_threshold_l)) or
             mp.l == null)
         {
             return selectMatmulPipelineOrder(mp, .medium, .small, .large, m, n, k);
@@ -5144,4 +5152,65 @@ test "PipelineRegistry cm1 subgroup sizing is capability-based and enables q5_k 
     var small16 = try shader.SpecializationConstants.warptileSmallStandard(allocator, 16, 8, 8, 16);
     defer small16.deinit();
     try std.testing.expectEqualSlices(u32, &.{ 32, 32, 32, 16, 16, 32, 2, 8, 8, 16, 16 }, small16.values.items);
+}
+
+test "PipelineRegistry selectMulMatFromGroup caps large tile on cm1 SIMD8 devices" {
+    var dev: device_mod.VkDevice = undefined;
+    dev.subgroup_size_control = true;
+    dev.subgroup_size = 32;
+    dev.subgroup_min_size = 8;
+    dev.subgroup_max_size = 32;
+    dev.subgroup_required_size_stages_compute = true;
+    dev.subgroup_require_full_support = true;
+    dev.coopmat_m = 8;
+    dev.coopmat_n = 8;
+
+    var med_cm1: pipeline.VkPipeline = .{
+        .name = "matmul_q4_k_f32_cm1",
+        .is_cm2 = false,
+        .push_constant_size = 0,
+        .parameter_count = 0,
+        .wg_denoms = .{ 64, 64, 1 },
+        .alignment = 64,
+    };
+    var med_scalar: pipeline.VkPipeline = .{
+        .name = "matmul_q4_k_f32",
+        .is_cm2 = false,
+        .push_constant_size = 0,
+        .parameter_count = 0,
+        .wg_denoms = .{ 64, 64, 1 },
+        .alignment = 64,
+    };
+    var large_pip: pipeline.VkPipeline = .{
+        .name = "matmul_q4_k_f32_cm1",
+        .is_cm2 = false,
+        .push_constant_size = 0,
+        .parameter_count = 0,
+        .wg_denoms = .{ 128, 128, 1 },
+        .alignment = 128,
+    };
+    var small_pip: pipeline.VkPipeline = .{
+        .name = "matmul_q4_k_f32_cm1",
+        .is_cm2 = false,
+        .push_constant_size = 0,
+        .parameter_count = 0,
+        .wg_denoms = .{ 32, 32, 1 },
+        .alignment = 32,
+    };
+
+    var reg: PipelineRegistry = undefined;
+    reg.device = &dev;
+    reg.mul_mat_threshold_m = 32;
+    reg.mul_mat_threshold_l = 64;
+
+    const mp_cm1: pipeline.VkMatmulPipeline = .{ .s = &small_pip, .m = &med_cm1, .l = &large_pip };
+    try std.testing.expectEqual(@as(?*pipeline.VkPipeline, &med_cm1), reg.selectMulMatFromGroup(&mp_cm1, 2048, 512, 2048));
+
+    // Scalar pipelines keep large tile selection.
+    const mp_scalar: pipeline.VkMatmulPipeline = .{ .s = &small_pip, .m = &med_scalar, .l = &large_pip };
+    try std.testing.expectEqual(@as(?*pipeline.VkPipeline, &large_pip), reg.selectMulMatFromGroup(&mp_scalar, 2048, 512, 2048));
+
+    // Fixed wave32/Xe2 devices keep large tile selection.
+    dev.subgroup_min_size = 16;
+    try std.testing.expectEqual(@as(?*pipeline.VkPipeline, &large_pip), reg.selectMulMatFromGroup(&mp_cm1, 2048, 512, 2048));
 }
