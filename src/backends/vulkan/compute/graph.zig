@@ -821,6 +821,18 @@ pub fn buildGraph(
         const subctx = ctx.compute_ctx orelse return GraphComputeError.NoComputeContext;
         const buf_ctx = ctx.active_buf_ctx orelse buffer_context.getGlobalContext() orelse return GraphComputeError.NoDevice;
 
+        const isInternalFusedSource = struct {
+            fn call(cg: *const ComputationGraph, base_idx: usize, group_offset: usize, src_t: *GgmlTensor) bool {
+                var prev: usize = 0;
+                while (prev < group_offset) : (prev += 1) {
+                    const prev_ptr = cg.getNode(base_idx + prev) orelse break;
+                    const prev_node: *GgmlTensor = @ptrCast(@alignCast(prev_ptr));
+                    if (prev_node == src_t) return true;
+                }
+                return false;
+            }
+        }.call;
+
         // Debug: allow forcing sync before every operation via env var.
         var need_sync = ctx.trace.force_sync;
         var i: usize = 0;
@@ -844,8 +856,14 @@ pub fn buildGraph(
                 }
             }
 
+            if (cur_node.isEmpty()) continue;
+            if (toVkOp(cur_node.op)) |cur_vk_op| {
+                if (isOpEmpty(cur_vk_op)) continue;
+            }
+
             for (cur_node.src, 0..) |src_opt, src_idx| {
                 const src_t = src_opt orelse continue;
+                if (isInternalFusedSource(cgraph, node_idx, i, src_t)) continue;
                 const src_tr = getTensorRangeTracked(ctx, buf_ctx, src_t) catch |err| return logAndMapHazardError("detect.src_range", err);
                 if (i < cached_ranges.len) cached_ranges[i].src_trs[src_idx] = src_tr;
 
@@ -972,8 +990,14 @@ pub fn buildGraph(
                 ) catch |err| return logAndMapHazardError("record.dst_insert", err);
             }
 
+            if (cur_node.isEmpty()) continue;
+            if (toVkOp(cur_node.op)) |cur_vk_op| {
+                if (isOpEmpty(cur_vk_op)) continue;
+            }
+
             for (cur_node.src, 0..) |src_opt, src_idx| {
                 const src_t = src_opt orelse continue;
+                if (isInternalFusedSource(cgraph, node_idx, i, src_t)) continue;
                 const src_tr = (if (i < cached_ranges.len) cached_ranges[i].src_trs[src_idx] else null) orelse blk: {
                     const tr = getTensorRangeTracked(ctx, buf_ctx, src_t) catch |err| return logAndMapHazardError("record.src_range", err);
                     if (i < cached_ranges.len) cached_ranges[i].src_trs[src_idx] = tr;

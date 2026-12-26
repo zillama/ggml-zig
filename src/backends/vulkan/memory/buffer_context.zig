@@ -3222,10 +3222,13 @@ pub fn tensorBaseGlobal(tensor: *ggml.ggml_tensor_struct) *ggml.ggml_tensor_stru
     return cur;
 }
 
-fn markTensorBackendBuffer(tensor: *ggml.ggml_tensor_struct) void {
+fn markTensorAndBaseBackendBuffer(tensor: *ggml.ggml_tensor_struct, base: *ggml.ggml_tensor_struct) void {
     if (tensor.buffer == null) tensor.buffer = &global_backend_buffer_tag;
-    const base = tensorBaseGlobal(tensor);
     if (base.buffer == null) base.buffer = &global_backend_buffer_tag;
+}
+
+fn markTensorBackendBuffer(tensor: *ggml.ggml_tensor_struct) void {
+    markTensorAndBaseBackendBuffer(tensor, tensorBaseGlobal(tensor));
 }
 
 fn logTensorTransferFailure(
@@ -3486,6 +3489,10 @@ pub const OwnerReader = struct {
             }
         }
         return null;
+    }
+
+    pub fn getAssignedLayerDevice(self: *const OwnerReader, layer_idx: u32) ?usize {
+        return self.contexts.layer_device.get(layer_idx);
     }
 
     pub fn end(self: *OwnerReader) void {
@@ -3807,57 +3814,91 @@ fn ensureTensorAllocatedOnDeviceInternal(
     check_overwrite_only: bool,
 ) MultiDeviceError!bool {
     const base = tensorBaseGlobal(tensor);
+    const OwnerState = union(enum) {
+        owned_here,
+        owned_here_missing,
+        elsewhere: usize,
+        missing,
+    };
 
-    if (getTensorDeviceIdx(tensor)) |src_idx| {
-        if (src_idx == device_idx) {
-            if (target_ctx.hasTensorBufferBase(base)) {
-                markTensorBackendBuffer(tensor);
-                return false;
+    const owner_state: OwnerState = blk: {
+        std.Io.Threaded.mutexLockUncancelable(&global_mutex);
+        defer std.Io.Threaded.mutexUnlock(&global_mutex);
+        if (global_contexts) |*contexts| {
+            if (contexts.tensor_owner.get(base)) |owner_idx| {
+                if (owner_idx == device_idx) {
+                    if (target_ctx.hasTensorBufferBase(base)) break :blk .owned_here;
+                } else if (contexts.contexts.get(owner_idx)) |owner_ctx| {
+                    if (owner_ctx.hasTensorBufferBase(base)) break :blk .{ .elsewhere = owner_idx };
+                }
             }
+            var it = contexts.contexts.iterator();
+            while (it.next()) |entry| {
+                const dev_idx = entry.key_ptr.*;
+                if (entry.value_ptr.*.hasTensorBufferBase(base)) {
+                    contexts.tensor_owner.put(base, dev_idx) catch {};
+                    break :blk if (dev_idx == device_idx) .owned_here else .{ .elsewhere = dev_idx };
+                }
+            }
+            if (contexts.tensor_owner.get(base)) |owner_idx| {
+                if (owner_idx == device_idx) break :blk .owned_here_missing;
+            }
+        }
+        break :blk .missing;
+    };
+
+    switch (owner_state) {
+        .owned_here => {
+            markTensorAndBaseBackendBuffer(tensor, base);
+            return false;
+        },
+        .owned_here_missing => {
             // If ownership says it's here but buffer isn't found, treat as missing and reallocate.
             _ = target_ctx.allocateForTensorImpl(tensor) catch |err| return mapBufferContextAllocationError(err);
             try recordTensorOwnerGlobal(tensor, device_idx);
-            markTensorBackendBuffer(tensor);
+            markTensorAndBaseBackendBuffer(tensor, base);
             return false;
-        }
+        },
+        .elsewhere => |src_idx| {
+            if (check_overwrite_only and canSkipDestinationMigration(tensor)) {
+                // Destination will be completely overwritten by the upcoming op; reuse/allocate
+                // on the target device without copying stale bytes from the previous owner.
+                _ = target_ctx.getTensorBuffer(tensor) orelse
+                    (target_ctx.allocateForTensorImpl(tensor) catch |err| return mapBufferContextAllocationError(err));
+                removeDeferredZero(&target_ctx.deferred_zero, base);
+                try recordTensorOwnerGlobal(tensor, device_idx);
+                markTensorAndBaseBackendBuffer(tensor, base);
+                return false;
+            }
 
-        if (check_overwrite_only and canSkipDestinationMigration(tensor)) {
-            // Destination will be completely overwritten by the upcoming op; reuse/allocate
-            // on the target device without copying stale bytes from the previous owner.
+            if (env.config().log_device_switch) {
+                std.log.info(
+                    "vk multi-device: dst migrate required op={s} view={} offs={} cache={} flags=0x{x} bytes={} dev {}->{}",
+                    .{
+                        @tagName(tensor.op),
+                        tensor.view_src != null,
+                        tensor.view_offs,
+                        isPersistentCacheName(tensorNameSliceGlobal(tensor)),
+                        tensor.flags,
+                        tensor.nbytes(),
+                        src_idx,
+                        device_idx,
+                    },
+                );
+            }
+
+            // Exists elsewhere: migrate to keep contents consistent (best-effort).
+            return try ensureTensorOnDeviceWithTransferFlag(allocator, tensor, device_idx);
+        },
+        .missing => {
+            // Not allocated anywhere: just allocate on the target device.
             _ = target_ctx.getTensorBuffer(tensor) orelse
                 (target_ctx.allocateForTensorImpl(tensor) catch |err| return mapBufferContextAllocationError(err));
-            removeDeferredZero(&target_ctx.deferred_zero, base);
             try recordTensorOwnerGlobal(tensor, device_idx);
-            markTensorBackendBuffer(tensor);
+            markTensorAndBaseBackendBuffer(tensor, base);
             return false;
-        }
-
-        if (env.config().log_device_switch) {
-            std.log.info(
-                "vk multi-device: dst migrate required op={s} view={} offs={} cache={} flags=0x{x} bytes={} dev {}->{}",
-                .{
-                    @tagName(tensor.op),
-                    tensor.view_src != null,
-                    tensor.view_offs,
-                    isPersistentCacheName(tensorNameSliceGlobal(tensor)),
-                    tensor.flags,
-                    tensor.nbytes(),
-                    src_idx,
-                    device_idx,
-                },
-            );
-        }
-
-        // Exists elsewhere: migrate to keep contents consistent (best-effort).
-        return try ensureTensorOnDeviceWithTransferFlag(allocator, tensor, device_idx);
+        },
     }
-
-    // Not allocated anywhere: just allocate on the target device.
-    _ = target_ctx.getTensorBuffer(tensor) orelse
-        (target_ctx.allocateForTensorImpl(tensor) catch |err| return mapBufferContextAllocationError(err));
-    try recordTensorOwnerGlobal(tensor, device_idx);
-    markTensorBackendBuffer(tensor);
-    return false;
 }
 
 fn tensorNameSliceGlobal(tensor: *const ggml.ggml_tensor_struct) []const u8 {
