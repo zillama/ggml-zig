@@ -42,6 +42,7 @@ const getPipelineForMulMat = h.getPipelineForMulMat;
 const getPipelineForMulMatId = h.getPipelineForMulMatId;
 const getPipelineForMulMatVec = h.getPipelineForMulMatVec;
 const getPipelineForCopy = h.getPipelineForCopy;
+const getPipelineForCopyTensors = h.getPipelineForCopyTensors;
 const getPipelineForQuantizeQ8_1 = h.getPipelineForQuantizeQ8_1;
 const getPipelineForMulMatVecId = h.getPipelineForMulMatVecId;
 const getPipelineForMulMatVecP021 = h.getPipelineForMulMatVecP021;
@@ -559,7 +560,7 @@ fn dispatchCopyToScratchBuffer(
     dst_size: u64,
 ) OpError!void {
     const dev = ctx.device orelse return OpError.NoDevice;
-    const pip = getPipelineForCopy(ctx, toVkType(src.type_), toVkType(dst_meta.type_)) orelse return OpError.NoPipeline;
+    const pip = getPipelineForCopyTensors(ctx, src, dst_meta) orelse return OpError.NoPipeline;
 
     var pc = initUnaryPushConstants(src, dst_meta);
     var ne: u32 = @intCast(tensorNElements(src));
@@ -594,7 +595,7 @@ fn dispatchCopyFromScratchBuffer(
     dst: *graph.GgmlTensor,
 ) OpError!void {
     const dev = ctx.device orelse return OpError.NoDevice;
-    const pip = getPipelineForCopy(ctx, toVkType(src_meta.type_), toVkType(dst.type_)) orelse return OpError.NoPipeline;
+    const pip = getPipelineForCopyTensors(ctx, src_meta, dst) orelse return OpError.NoPipeline;
 
     var pc = initUnaryPushConstants(src_meta, dst);
     var ne: u32 = @intCast(tensorNElements(src_meta));
@@ -5188,4 +5189,46 @@ test "dispatchMulMat mat-mat q5_k matches CPU reference" {
 
     try verifyDispatchMulMatQ5KShape(allocator, &ctx, 128, 128, 512, expect_intel_cm1);
     try verifyDispatchMulMatQ5KShape(allocator, &ctx, 97, 35, 256, expect_intel_cm1);
+}
+
+test "dispatchCpy contig_cpy_f32_f32 handles unrolled and tail elements" {
+    const allocator = testing.allocator;
+    var ctx = TestContext.init(allocator) catch |err| {
+        if (err == error.VulkanUnavailable or err == error.GgmlInitFailed) return;
+        return err;
+    };
+    defer ctx.deinit();
+
+    const dev = ctx.vk_backend.device orelse return error.SkipZigTest;
+    const ne: usize = 600;
+    const host_src = try allocator.alloc(f32, ne);
+    defer allocator.free(host_src);
+    for (host_src, 0..) |*v, idx| {
+        v.* = @as(f32, @floatFromInt(idx)) * 0.5 - 10.0;
+    }
+
+    const src = ggml.ggml_new_tensor_1d(ctx.ggml_ctx, .F32, @intCast(ne));
+    src.data = @ptrCast(host_src.ptr);
+    _ = try ctx.buf_ctx.allocateAndUpload(src);
+
+    const dst = ggml.ggml_cont(ctx.ggml_ctx, src);
+    _ = try ctx.buf_ctx.allocateForTensor(dst);
+
+    const pre_exec_dev_idx = buffer_context.getTensorDeviceIdx(dst) orelse dev.idx;
+    const pre_exec_dev = try device_init.getDevice(allocator, pre_exec_dev_idx);
+    const had_strided_cpy = pre_exec_dev.pipeline_registry.pipelines.pipeline_cpy_f32_f32 != null;
+
+    try ctx.executeGraph(dst);
+    const exec_dev_idx = buffer_context.getTensorDeviceIdx(dst) orelse dev.idx;
+    const exec_dev = try device_init.getDevice(allocator, exec_dev_idx);
+    try testing.expect(exec_dev.pipeline_registry.pipelines.pipeline_contig_cpy_f32_f32 != null);
+    if (exec_dev_idx == pre_exec_dev_idx and !had_strided_cpy) {
+        try testing.expect(exec_dev.pipeline_registry.pipelines.pipeline_cpy_f32_f32 == null);
+    }
+
+    const out = try ctx.readF32(dst);
+    defer allocator.free(out);
+    for (host_src, out) |exp, got| {
+        try testing.expectEqual(exp, got);
+    }
 }

@@ -1053,6 +1053,15 @@ pub const copy_pipeline_specs = [_]CopyPipelineSpec{
     .{ .src_type = .f16, .dst_type = .f16, .slot_field = "pipeline_cpy_f16_f16", .shader_name = "cpy_f16_f16" },
 };
 
+pub const contig_copy_pipeline_specs = [_]CopyPipelineSpec{
+    .{ .src_type = .f32, .dst_type = .f32, .slot_field = "pipeline_contig_cpy_f32_f32", .shader_name = "contig_cpy_f32_f32" },
+    .{ .src_type = .i32, .dst_type = .i32, .slot_field = "pipeline_contig_cpy_f32_f32", .shader_name = "contig_cpy_f32_f32" },
+    .{ .src_type = .f32, .dst_type = .f16, .slot_field = "pipeline_contig_cpy_f32_f16", .shader_name = "contig_cpy_f32_f16" },
+    .{ .src_type = .f32, .dst_type = .bf16, .slot_field = "pipeline_contig_cpy_f32_bf16", .shader_name = "contig_cpy_f32_bf16" },
+    .{ .src_type = .f16, .dst_type = .f32, .slot_field = "pipeline_contig_cpy_f16_f32", .shader_name = "contig_cpy_f16_f32" },
+    .{ .src_type = .f16, .dst_type = .f16, .slot_field = "pipeline_contig_cpy_f16_f16", .shader_name = "contig_cpy_f16_f16" },
+};
+
 pub fn matmulVariantWgDenoms(variant: shader.PipelineVariant) [3]u32 {
     return switch (variant) {
         .large => .{ 128, 128, 1 },

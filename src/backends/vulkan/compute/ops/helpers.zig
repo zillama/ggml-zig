@@ -775,6 +775,33 @@ pub fn getPipelineForCopy(
     return registry.getPipelineForCopy(src_type, dst_type);
 }
 
+/// Get flat 1D pipeline for contiguous copy/dup/cont operations.
+pub fn getPipelineForCopyContig(
+    ctx: *graph.GraphComputeContext,
+    src_type: ops.GgmlType,
+    dst_type: ops.GgmlType,
+) ?*pipeline.VkPipeline {
+    const registry = pipeline_registry.getRegistryFromContext(ctx) orelse return null;
+    return registry.getPipelineForCopyContig(src_type, dst_type);
+}
+
+/// Get the preferred pipeline for a copy between two tensors, using the flat
+/// 1D `contig_cpy` shader when both are non-quantized and contiguous.
+pub fn getPipelineForCopyTensors(
+    ctx: *graph.GraphComputeContext,
+    src: *const graph.GgmlTensor,
+    dst: *const graph.GgmlTensor,
+) ?*pipeline.VkPipeline {
+    const src_vk_type = toVkType(src.type_);
+    const dst_vk_type = toVkType(dst.type_);
+    const is_contig = !src_vk_type.isQuantized() and !dst_vk_type.isQuantized() and
+        @constCast(src).is_contiguous() and @constCast(dst).is_contiguous();
+    if (is_contig) {
+        if (getPipelineForCopyContig(ctx, src_vk_type, dst_vk_type)) |pip| return pip;
+    }
+    return getPipelineForCopy(ctx, src_vk_type, dst_vk_type);
+}
+
 /// Get pipeline for get_rows operation
 pub fn getPipelineForGetRows(
     ctx: *graph.GraphComputeContext,

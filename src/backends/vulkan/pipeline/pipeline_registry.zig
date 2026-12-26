@@ -2792,13 +2792,28 @@ pub const PipelineRegistry = struct {
         );
     }
 
-    fn ensureCopyPipeline(
+    /// Get flat 1D pipeline for contiguous copy/dup/cont operations.
+    pub fn getPipelineForCopyContig(
+        self: *PipelineRegistry,
+        src_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+    ) ?*pipeline.VkPipeline {
+        return self.getEnsuredPipeline(
+            ensureCopyContigPipeline,
+            .{ src_type, dst_type },
+            "Failed to ensure contiguous copy pipeline for {s}->{s}: {}",
+            .{ typeToName(src_type), typeToName(dst_type) },
+        );
+    }
+
+    fn ensureCopyPipelineFromSpecs(
         self: *PipelineRegistry,
         dev: *device_mod.VkDevice,
         src_type: ops.GgmlType,
         dst_type: ops.GgmlType,
+        comptime specs: []const pipeline_specs.CopyPipelineSpec,
     ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
-        inline for (copy_pipeline_specs) |copy_spec| {
+        inline for (specs) |copy_spec| {
             if (copy_spec.src_type == src_type and copy_spec.dst_type == dst_type) {
                 if (@field(self.pipelines, copy_spec.slot_field)) |pipeline_ptr| {
                     return pipeline_ptr;
@@ -2824,6 +2839,24 @@ pub const PipelineRegistry = struct {
         }
 
         return null;
+    }
+
+    fn ensureCopyPipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        src_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        return self.ensureCopyPipelineFromSpecs(dev, src_type, dst_type, pipeline_specs.copy_pipeline_specs[0..]);
+    }
+
+    fn ensureCopyContigPipeline(
+        self: *PipelineRegistry,
+        dev: *device_mod.VkDevice,
+        src_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+    ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
+        return self.ensureCopyPipelineFromSpecs(dev, src_type, dst_type, pipeline_specs.contig_copy_pipeline_specs[0..]);
     }
 
     fn ensureGetRowsPipeline(
@@ -4618,9 +4651,12 @@ test "PipelineRegistry copy lookup supports f32_bf16 and bitwise i32 copy" {
 
     reg.pipelines.pipeline_cpy_f32_bf16 = try allocTestPipeline(allocator, "cpy_f32_bf16", 2);
     reg.pipelines.pipeline_cpy_f32_f32 = try allocTestPipeline(allocator, "cpy_f32_f32", 2);
+    reg.pipelines.pipeline_contig_cpy_f32_f32 = try allocTestPipeline(allocator, "contig_cpy_f32_f32", 2);
 
     try std.testing.expect((try reg.ensureCopyPipeline(&fake_dev, .f32, .bf16)) == reg.pipelines.pipeline_cpy_f32_bf16.?);
     try std.testing.expect((try reg.ensureCopyPipeline(&fake_dev, .i32, .i32)) == reg.pipelines.pipeline_cpy_f32_f32.?);
+    try std.testing.expect((try reg.ensureCopyContigPipeline(&fake_dev, .f32, .f32)) == reg.pipelines.pipeline_contig_cpy_f32_f32.?);
+    try std.testing.expect((try reg.ensureCopyContigPipeline(&fake_dev, .i32, .i32)) == reg.pipelines.pipeline_contig_cpy_f32_f32.?);
     try std.testing.expect((try reg.ensureCopyPipeline(&fake_dev, .f16, .bf16)) == null);
 }
 

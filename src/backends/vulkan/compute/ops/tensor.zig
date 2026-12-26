@@ -27,7 +27,7 @@ const getTypeSize = h.getTypeSize;
 const strideInElements = h.strideInElements;
 const calcStandardElements = h.calcStandardElements;
 const getPipelineForOp = h.getPipelineForOp;
-const getPipelineForCopy = h.getPipelineForCopy;
+const getPipelineForCopyTensors = h.getPipelineForCopyTensors;
 const dispatchPipeline = h.dispatchPipeline;
 const opDispatchUnaryPc = h.opDispatchUnaryPc;
 const opDispatchF32 = h.opDispatchF32;
@@ -122,7 +122,7 @@ fn dispatchCopyToScratchBuffer(
     dst_size: u64,
 ) OpError!void {
     const dev = ctx.device orelse return OpError.NoDevice;
-    const pip = getPipelineForCopy(ctx, toVkType(src.type_), toVkType(dst_meta.type_)) orelse return OpError.NoPipeline;
+    const pip = getPipelineForCopyTensors(ctx, src, dst_meta) orelse return OpError.NoPipeline;
 
     var pc = initUnaryPushConstants(src, dst_meta);
     var ne: u32 = @intCast(tensorNElements(src));
@@ -157,7 +157,7 @@ fn dispatchCopyFromScratchBuffer(
     dst: *graph.GgmlTensor,
 ) OpError!void {
     const dev = ctx.device orelse return OpError.NoDevice;
-    const pip = getPipelineForCopy(ctx, toVkType(src_meta.type_), toVkType(dst.type_)) orelse return OpError.NoPipeline;
+    const pip = getPipelineForCopyTensors(ctx, src_meta, dst) orelse return OpError.NoPipeline;
 
     var pc = initUnaryPushConstants(src_meta, dst);
     var ne: u32 = @intCast(tensorNElements(src_meta));
@@ -938,8 +938,9 @@ pub fn dispatchCpy(
     // Calculate dispatch elements (spread across x/y/z to avoid exceeding per-dimension limits)
     const elements: [3]u32 = calcStandardElements(ne);
 
-    // Get cpy pipeline based on src/dst types
-    const pip = getPipelineForCopy(ctx, toVkType(s0.type_), toVkType(dst.type_)) orelse {
+    // Get cpy pipeline based on src/dst types; prefer flat 1D contig_cpy when
+    // both tensors are contiguous and non-quantized.
+    const pip = getPipelineForCopyTensors(ctx, s0, dst) orelse {
         return OpError.NoPipeline;
     };
 
