@@ -15,12 +15,13 @@ const vk = vk_mod.vk;
 const ops = @import("../compute/ops.zig");
 const constants = @import("../core/constants.zig");
 const pipeline = @import("pipeline.zig");
-const registry_fields = @import("pipeline_registry_fields.zig");
-const pipeline_specs = @import("pipeline_specs.zig");
+const registry_fields = @import("registry_fields.zig");
+const pipeline_specs = @import("specs.zig");
 const shader = @import("shader.zig");
 const push_constants = @import("push_constants.zig");
 const descriptor = @import("descriptor.zig");
 const device_mod = @import("../device/device.zig");
+const device_profiles = @import("../device/profiles.zig");
 const graph = @import("../compute/graph.zig");
 const embedded = @import("shaders/embedded.zig");
 const embedded_vendored = @import("shaders/embedded_vendored.zig");
@@ -82,11 +83,25 @@ fn selectRmsNormPipelineWithFallback(
     return selectRmsNormPipeline(subgroup, n_cols) orelse selectRmsNormPipeline(regular, n_cols);
 }
 
-fn rmsNormSubgroupsSupported(vendor_id: u32, subgroup_arithmetic: bool, full_subgroups: bool) bool {
-    const supported_vendor = vendor_id == constants.VK_VENDOR_ID_INTEL or
-        vendor_id == constants.VK_VENDOR_ID_NVIDIA or
-        vendor_id == constants.VK_VENDOR_ID_AMD;
-    return supported_vendor and subgroup_arithmetic and full_subgroups;
+fn rmsNormSubgroupsSupported(dev: *const device_mod.VkDevice) bool {
+    return dev.kernel.rms_backends.subgroup and dev.subgroup_arithmetic and dev.subgroup_require_full_support;
+}
+
+fn preferredWidth(dev: *const device_mod.VkDevice, specific: ?u32, minimum: u32, fallback: u32) u32 {
+    const width = specific orelse dev.kernel.simd orelse return fallback;
+    const has_matching_width = width == dev.subgroup_size;
+    if (width < minimum or (!has_matching_width and !dev.canRequireSubgroupSize(width)) or !dev.fitsComputeWorkgroupX(width, width)) return fallback;
+    return width;
+}
+
+fn cm1SubgroupSize(dev: *const device_mod.VkDevice) u32 {
+    const minimum_matrix_width = @max(@max(dev.coopmat_m, dev.coopmat_n), 8);
+    const minimum_supported_width = @max(minimum_matrix_width, dev.subgroup_min_size);
+    const conservative_width = if (minimum_supported_width > 0 and dev.canRequireSubgroupSize(minimum_supported_width))
+        minimum_supported_width
+    else
+        dev.subgroup_size;
+    return preferredWidth(dev, dev.kernel.cm1_simd, minimum_matrix_width, conservative_width);
 }
 
 const all_static_pipeline_specs = pipeline_specs.all_static_pipeline_specs;
@@ -243,11 +258,13 @@ fn resolveFlashAttnShader(
         hsk <= 128 and
         hsv <= 128 and
         cm1_d_split != 0;
-    if (can_cm1) {
-        if (!f32acc and dev.coopmat_support_16x16x16_f16acc and dev.fp16 and has_shader(dev, cm1_f16acc_name)) {
+    const use_cm1 = dev.kernel.flash_attn_backends.cm1 and can_cm1;
+    if (use_cm1) {
+        const want_f16acc = dev.kernel.flash_attn_f16acc orelse true;
+        if (want_f16acc and !f32acc and dev.coopmat_support_16x16x16_f16acc and dev.fp16 and has_shader(dev, cm1_f16acc_name)) {
             return .{ .shader_name = cm1_f16acc_name, .use_cm1 = true, .use_f16acc = true, .br = 16, .bc = 64, .d_split = cm1_d_split };
         }
-        if (has_shader(dev, cm1_name)) {
+        if (!(dev.kernel.flash_attn_f16acc == true and !f32acc) and has_shader(dev, cm1_name)) {
             return .{ .shader_name = cm1_name, .use_cm1 = true, .use_f16acc = false, .br = 16, .bc = 64, .d_split = cm1_d_split };
         }
     }
@@ -258,9 +275,12 @@ fn resolveFlashAttnShader(
         8
     else
         4;
-    if (!f32acc and dev.fp16 and has_shader(dev, scalar_f16acc_name)) {
+    if (!dev.kernel.flash_attn_backends.scalar) return null;
+    const scalar_f16acc = dev.kernel.flash_attn_f16acc orelse true;
+    if (scalar_f16acc and !f32acc and dev.fp16 and has_shader(dev, scalar_f16acc_name)) {
         return .{ .shader_name = scalar_f16acc_name, .use_cm1 = false, .use_f16acc = true, .br = 1, .bc = 32, .d_split = scalar_d_split };
     }
+    if (dev.kernel.flash_attn_f16acc == true and !f32acc) return null;
     if (has_shader(dev, base_name)) {
         return .{ .shader_name = base_name, .use_cm1 = false, .use_f16acc = false, .br = 1, .bc = 32, .d_split = scalar_d_split };
     }
@@ -392,16 +412,21 @@ fn resolveBinaryElementwiseShaderName(
 
     if (want_rte) {
         const rte_name = std.fmt.bufPrint(rte_buf, "{s}_rte", .{base_name}) catch return null;
-        if (dev.getShader(rte_name) != null) {
+        if (hasConfiguredShader(dev, rte_name)) {
             return .{ .name = rte_name, .used_rte = 1 };
         }
     }
 
-    if (dev.getShader(base_name) != null) {
+    if (hasConfiguredShader(dev, base_name)) {
         return .{ .name = base_name, .used_rte = 0 };
     }
 
     return null;
+}
+
+fn hasConfiguredShader(dev: *const device_mod.VkDevice, name: []const u8) bool {
+    const selected_name = dev.kernel.shaderFor(name) orelse name;
+    return dev.getShader(selected_name) != null;
 }
 
 fn supportsBinaryElementwiseTypes(
@@ -421,6 +446,23 @@ fn supportsBinaryElementwiseTypes(
 // ============================================================================
 // Pipeline Registry
 // ============================================================================
+
+pub const MatVecWgMode = enum(u2) {
+    auto = 0,
+    subgroup = 1,
+    large = 2,
+};
+
+pub const MatVecRowsMode = enum(u2) {
+    auto = 0,
+    default_rows = 1,
+    four_rows = 2,
+};
+
+pub const MatVecTuningOverride = struct {
+    wg_mode: MatVecWgMode = .auto,
+    rows_mode: MatVecRowsMode = .auto,
+};
 
 /// Registry for all compute pipelines used by the Vulkan backend
 const matmul_type_count = @import("../../../types.zig").GGML_TYPE_COUNT;
@@ -467,7 +509,6 @@ pub const PipelineRegistry = struct {
     // Vendor uses: small if m<=32||n<=32, medium if m<=64||n<=64, large otherwise
     mul_mat_threshold_l: u32 = 64, // medium/large boundary
     mul_mat_threshold_m: u32 = 32, // small/medium boundary
-    mul_mat_thresholds_autotuned: bool = false,
 
     // State
     initialized: bool = false,
@@ -863,17 +904,22 @@ pub const PipelineRegistry = struct {
     ) ?*pipeline.VkPipeline {
         if (src_type != .f32 or dst_type != .f32) return null;
         if (self.device) |dev| {
-            if (rmsNormSubgroupsSupported(dev.vendor_id, dev.subgroup_arithmetic, dev.subgroup_require_full_support)) {
-                return selectRmsNormPipelineWithFallback(.{
+            const subgroup = if (rmsNormSubgroupsSupported(dev))
+                selectRmsNormPipeline(.{
                     self.pipelines.pipeline_rms_norm_f32_subgroup_128,
                     self.pipelines.pipeline_rms_norm_f32_subgroup_256,
                     self.pipelines.pipeline_rms_norm_f32_subgroup_512,
-                }, .{
-                    self.pipelines.pipeline_rms_norm_f32_128,
-                    self.pipelines.pipeline_rms_norm_f32_256,
-                    self.pipelines.pipeline_rms_norm_f32_512,
-                }, n_cols);
-            }
+                }, n_cols)
+            else
+                null;
+            if (subgroup) |pipeline_ptr| return pipeline_ptr;
+            if (!dev.kernel.rms_backends.base) return null;
+        } else {
+            return selectRmsNormPipeline(.{
+                self.pipelines.pipeline_rms_norm_f32_128,
+                self.pipelines.pipeline_rms_norm_f32_256,
+                self.pipelines.pipeline_rms_norm_f32_512,
+            }, n_cols);
         }
         return selectRmsNormPipeline(.{
             self.pipelines.pipeline_rms_norm_f32_128,
@@ -891,16 +937,37 @@ pub const PipelineRegistry = struct {
         allow_f16acc: bool,
     ) bool {
         if (!allow_f16acc) return false;
+        if (dev.kernel.matmul_f16acc == false) return false;
         if (src_type == .f32 or src_type == .bf16) return false;
         if (src1_type != .f32 and src1_type != .f16) return false;
         if (src_type == .f16) {
-            return dev.fp16 and !(dev.coopmat_support and !dev.coopmat_acc_f16_support);
+            return dev.fp16 and !(dev.coopmat_support and !dev.coopmat_acc_f16_support) and
+                (dev.kernel.matmul_f16acc orelse true);
         }
-        if (dev.coopmat2) return true;
+        if (dev.coopmat2) return dev.kernel.matmul_f16acc orelse true;
         if (dev.coopmat_support) {
-            return dev.fp16 and dev.coopmat_acc_f16_support;
+            return dev.fp16 and dev.coopmat_acc_f16_support and (dev.kernel.matmul_f16acc orelse true);
         }
-        return dev.fp16;
+        return dev.fp16 and (dev.kernel.matmul_f16acc orelse true);
+    }
+
+    fn preferredTile(dev: *const device_mod.VkDevice, mp: *const pipeline.VkMatmulPipeline, m: u32, n: u32, k: u32) ?*pipeline.VkPipeline {
+        return switch (dev.kernel.matmul_tile) {
+            .auto => null,
+            .small => selectMatmulPipelineOrder(mp, .small, .medium, .large, m, n, k),
+            .medium => selectMatmulPipelineOrder(mp, .medium, .large, .small, m, n, k),
+            .large => selectMatmulPipelineOrder(mp, .large, .medium, .small, m, n, k),
+        };
+    }
+
+    fn isCm1MatmulFamily(mp: *const pipeline.VkMatmulPipeline) bool {
+        var saw_pipeline = false;
+        for ([_]?*pipeline.VkPipeline{ mp.s, mp.m, mp.l }) |maybe_pipeline| {
+            const p = maybe_pipeline orelse continue;
+            saw_pipeline = true;
+            if (!p.is_cm1) return false;
+        }
+        return saw_pipeline;
     }
 
     fn selectMulMatFromGroup(
@@ -910,7 +977,15 @@ pub const PipelineRegistry = struct {
         n: u32,
         k: u32,
     ) ?*pipeline.VkPipeline {
-        // ggml_vk_guess_matmul_pipeline() + aligned selection in ggml_vk_mul_mat().
+        if (self.device) |dev| {
+            if (dev.kernel.matmul_tile != .auto) return preferredTile(dev, mp, m, n, k);
+            // Profile `cm1_large` overrides CM1 large-tile selection without affecting scalar/cm2.
+            const cap_cm1_large = isCm1MatmulFamily(mp) and (dev.kernel.cm1_large == false or
+                (dev.kernel.cm1_large == null and dev.kernel.mul_mat_large != true and cm1SubgroupSize(dev) <= 8));
+            if (cap_cm1_large and m > self.mul_mat_threshold_l and n > self.mul_mat_threshold_l) {
+                return selectMatmulPipelineOrder(mp, .medium, .small, .large, m, n, k);
+            }
+        }
         // Vendor picks the size family from M/N and only uses the aligned variant when
         // K is already padded for that family and the problem is not tiny.
         if ((mp.s != null and (m <= self.mul_mat_threshold_m or n <= self.mul_mat_threshold_m)) or
@@ -919,15 +994,7 @@ pub const PipelineRegistry = struct {
             return selectMatmulPipelineOrder(mp, .small, .medium, .large, m, n, k);
         }
 
-        // On cm1 SIMD8 GPUs (e.g. Intel ARL/Alchemist, 8x8 coopmat), 64x64 medium
-        // tiles beat 128x128 large tiles by 2.2-4.5x even at N=512.
-        const cap_cm1_large = blk: {
-            const dev = self.device orelse break :blk false;
-            if (cm1SubgroupSize(dev) != 8) break :blk false;
-            const med = mp.m orelse break :blk false;
-            break :blk !med.is_cm2 and std.mem.endsWith(u8, med.name, "_cm1");
-        };
-        if ((mp.m != null and (cap_cm1_large or m <= self.mul_mat_threshold_l or n <= self.mul_mat_threshold_l)) or
+        if ((mp.m != null and (m <= self.mul_mat_threshold_l or n <= self.mul_mat_threshold_l)) or
             mp.l == null)
         {
             return selectMatmulPipelineOrder(mp, .medium, .small, .large, m, n, k);
@@ -953,6 +1020,7 @@ pub const PipelineRegistry = struct {
             }
             return selectMatmulPipelineOrder(mp, .large, .medium, .small, m, n, k);
         };
+        if (dev.kernel.matmul_tile != .auto) return preferredTile(dev, mp, m, n, k);
         const src_type_index: usize = @backingInt(src_type);
         if (src_type_index < dev.mul_mat_id_l.len) {
             const supports_large = dev.mul_mat_id_l[src_type_index];
@@ -1194,7 +1262,7 @@ pub const PipelineRegistry = struct {
     };
 
     fn deviceHasShader(dev: *const device_mod.VkDevice, name: []const u8) bool {
-        return dev.getShader(name) != null;
+        return hasConfiguredShader(dev, name);
     }
 
     const Coopmat2TileKind = enum {
@@ -1280,7 +1348,7 @@ pub const PipelineRegistry = struct {
             is_id_subgroup_bf16;
         const is_id_subgroup = std.mem.startsWith(u8, base_name, "matmul_id_subgroup_");
 
-        const skip_cm2 = !allow_cm2 or
+        const skip_cm2 = !allow_cm2 or !dev.kernel.matmul_backends.cm2 or
             !dev.coopmat2 or
             (is_bf16_family and !dev.coopmat2_bf16_support) or
             (is_id_subgroup and !dev.subgroup_ballot);
@@ -1291,28 +1359,24 @@ pub const PipelineRegistry = struct {
                 }
             } else |_| {}
         }
-
         const cm1_name = std.fmt.bufPrint(cm1_buf, "{s}_cm1", .{base_name}) catch return null;
-        // Prefer cm1 with capability-based subgroup pinning (cm1SubgroupSize
-        // picks the smallest legal power-of-2 width below default, avoiding
-        // SIMD32 hangs/spills such as Intel ARL q5_k ecode 12:1:85def5fb).
-        const skip_cm1 = !allow_cm1 or
+        // cm1 specialization width is the device default or an explicit valid override.
+        const skip_cm1 = !allow_cm1 or !dev.kernel.matmul_backends.cm1 or
             (is_bf16_family and !dev.coopmat_bf16_support) or
             (is_id_subgroup_bf16 and !dev.subgroup_ballot);
         if (!skip_cm1 and dev.coopmat_support and has_shader(dev, cm1_name)) {
             return .{ .kind = .cm1, .name = cm1_name };
         }
-
-        if (dev.fp16 and has_shader(dev, base_name)) {
+        if (dev.kernel.matmul_backends.scalar and dev.fp16 and has_shader(dev, base_name)) {
             return .{ .kind = .scalar, .name = base_name };
         }
 
         const fp32_name = std.fmt.bufPrint(fp32_buf, "{s}_fp32", .{base_name}) catch return null;
-        if (has_shader(dev, fp32_name)) {
+        if (dev.kernel.matmul_backends.scalar and has_shader(dev, fp32_name)) {
             return .{ .kind = .scalar, .name = fp32_name };
         }
 
-        if (has_shader(dev, base_name)) {
+        if (dev.kernel.matmul_backends.scalar and has_shader(dev, base_name)) {
             return .{ .kind = .scalar, .name = base_name };
         }
 
@@ -1359,10 +1423,12 @@ pub const PipelineRegistry = struct {
         }
 
         if (base.kind == .cm2 or aligned.kind == .cm2) {
-            const cm1_base = resolveVendorMatmulShaderNameFull(dev, base_name, base_cm2_buf, base_cm1_buf, base_fp32_buf, false, true, has_shader) orelse return null;
-            const cm1_aligned = resolveVendorMatmulShaderNameFull(dev, aligned_name, aligned_cm2_buf, aligned_cm1_buf, aligned_fp32_buf, false, true, has_shader) orelse return null;
-            if (cm1_base.kind == cm1_aligned.kind) {
-                return .{ .kind = cm1_base.kind, .base = cm1_base.name, .aligned = cm1_aligned.name };
+            if (resolveVendorMatmulShaderNameFull(dev, base_name, base_cm2_buf, base_cm1_buf, base_fp32_buf, false, true, has_shader)) |cm1_base| {
+                if (resolveVendorMatmulShaderNameFull(dev, aligned_name, aligned_cm2_buf, aligned_cm1_buf, aligned_fp32_buf, false, true, has_shader)) |cm1_aligned| {
+                    if (cm1_base.kind == cm1_aligned.kind) {
+                        return .{ .kind = cm1_base.kind, .base = cm1_base.name, .aligned = cm1_aligned.name };
+                    }
+                }
             }
         }
 
@@ -1430,20 +1496,6 @@ pub const PipelineRegistry = struct {
         };
     }
 
-    fn cm1SubgroupSize(dev: *const device_mod.VkDevice) ?u32 {
-        // Capability-based pinning (no vendor/arch switch): pick the smallest
-        // legal power-of-2 width >= max(coopmat_m, coopmat_n, 8) when narrower
-        // than default. Intel ARL ([8..32], 8x8) gets SIMD8 (2.2-2.5x faster
-        // than SIMD16, 5-6x faster than SIMD32 on q4_k/q5_k); Xe2 ([16..32])
-        // gets SIMD16; fixed wave32/wave64 GPUs stay unpinned.
-        if (!dev.subgroup_size_control) return null;
-        const min_coop = @max(dev.coopmat_m, dev.coopmat_n);
-        const min_legal = @max(dev.subgroup_min_size, @max(min_coop, 8));
-        const candidate = std.math.ceilPowerOfTwo(u32, min_legal) catch return null;
-        if (candidate >= dev.subgroup_size) return null;
-        return if (dev.canRequireSubgroupSize(candidate)) candidate else null;
-    }
-
     fn buildVendorF32MatmulSpec(
         allocator: std.mem.Allocator,
         dev: *const device_mod.VkDevice,
@@ -1455,7 +1507,7 @@ pub const PipelineRegistry = struct {
         // WNITER = (WM*WN)/(WARP*TM*TN*WMITER) round to 0, producing
         // zero-length arrays and invalid pipelines.
         const use_coop_dims = family.kind == .cm1;
-        const subgroup_size = if (use_coop_dims) (cm1SubgroupSize(dev) orelse dev.subgroup_size) else dev.subgroup_size;
+        const subgroup_size = if (use_coop_dims) cm1SubgroupSize(dev) else dev.subgroup_size;
         return buildStandardMatmulSpecWithSubgroupSize(allocator, dev, variant, subgroup_size, use_coop_dims);
     }
 
@@ -1507,7 +1559,7 @@ pub const PipelineRegistry = struct {
         alignment: u32,
         is_aligned_variant: bool,
     ) bool {
-        if (slot.* != null or dev.getShader(shader_name) == null or !matmulVariantEnabled(dev, src_type, variant)) return false;
+        if (slot.* != null or !deviceHasShader(dev, shader_name) or !matmulVariantEnabled(dev, src_type, variant)) return false;
 
         const cm2_tile_kind: Coopmat2TileKind = if (src_type.isQuantized()) .quant else .dense;
         const eff_wg_denoms = if (family_kind == .cm2) coopmat2WgDenoms(variant, cm2_tile_kind) else wg_denoms;
@@ -1523,7 +1575,8 @@ pub const PipelineRegistry = struct {
             std.log.warn("Failed to allocate {s} pipeline struct: {s}", .{ pipeline_name, @errorName(err) });
             return false;
         };
-        errdefer pipeline_ptr.deinit(dev, self.allocator);
+        var transferred = false;
+        defer if (!transferred) pipeline_ptr.deinit(dev, self.allocator);
 
         var spec = (if (family_kind == .cm2)
             buildCoopmat2MatmulSpec(self.allocator, variant, cm2_tile_kind, null)
@@ -1542,10 +1595,8 @@ pub const PipelineRegistry = struct {
 
         const require_full_subgroups = family_kind == .cm1;
         const disable_robustness = family_kind == .cm2;
-        // Pin coopmat1 pipelines to the capability-selected WARP width so
-        // gl_SubgroupID indexing matches execution width and SIMD16-capable
-        // devices avoid SIMD32 register pressure/hangs.
-        const required_subgroup_size: u32 = if (family_kind == .cm1) (cm1SubgroupSize(dev) orelse 0) else 0;
+        const selected_subgroup_size = if (family_kind == .cm1) cm1SubgroupSize(dev) else 0;
+        const required_subgroup_size = if (dev.canRequireSubgroupSize(selected_subgroup_size)) selected_subgroup_size else 0;
 
         pipeline.create_pipeline_by_name(
             dev,
@@ -1572,8 +1623,10 @@ pub const PipelineRegistry = struct {
             return false;
         }
 
+        pipeline_ptr.is_cm1 = family_kind == .cm1;
         pipeline_ptr.is_cm2 = family_kind == .cm2;
         slot.* = pipeline_ptr;
+        transferred = true;
         return true;
     }
 
@@ -1587,7 +1640,7 @@ pub const PipelineRegistry = struct {
         if (slot.*) |existing| {
             return existing;
         }
-        if (dev.getShader(config.shader_name) == null) {
+        if (!deviceHasShader(dev, config.shader_name)) {
             return error.ShaderNotFound;
         }
 
@@ -1608,14 +1661,15 @@ pub const PipelineRegistry = struct {
         if (map.get(key)) |existing| {
             return existing;
         }
-        if (dev.getShader(config.shader_name) == null) {
+        if (!deviceHasShader(dev, config.shader_name)) {
             return error.ShaderNotFound;
         }
 
         const pipeline_ptr = try self.createPipelineByNamePtr(dev, config, spec);
-        errdefer pipeline_ptr.deinit(dev, self.allocator);
-
+        var transferred = false;
+        defer if (!transferred) pipeline_ptr.deinit(dev, self.allocator);
         map.put(key, pipeline_ptr) catch return error.OutOfMemory;
+        transferred = true;
         return pipeline_ptr;
     }
 
@@ -1687,7 +1741,7 @@ pub const PipelineRegistry = struct {
         const effective_required_subgroup_size: u32 = if (required_subgroup_size != 0)
             required_subgroup_size
         else if (cm1_sg) |sg|
-            sg
+            (if (dev.canRequireSubgroupSize(sg)) sg else 0)
         else
             0;
 
@@ -1713,6 +1767,7 @@ pub const PipelineRegistry = struct {
             return false;
         };
         created.is_cm2 = is_cm2;
+        created.is_cm1 = use_coop_dims;
 
         return true;
     }
@@ -1723,8 +1778,8 @@ pub const PipelineRegistry = struct {
         var cm2_buf: [128]u8 = undefined;
         var cm1_buf: [128]u8 = undefined;
         var fp32_buf: [128]u8 = undefined;
-        const resolved = resolveVendorMatmulShaderNameFull(dev, "matmul_f16", &cm2_buf, &cm1_buf, &fp32_buf, true, false, deviceHasShader);
-        const shader_name = if (resolved) |r| r.name else "matmul_f16";
+        const resolved = resolveVendorMatmulShaderNameFull(dev, "matmul_f16", &cm2_buf, &cm1_buf, &fp32_buf, true, true, deviceHasShader) orelse return 0;
+        const shader_name = resolved.name;
 
         inline for (matmul_f16_load_specs) |spec| {
             if (self.createMatmulPipelineSlotByName(
@@ -1840,12 +1895,12 @@ pub const PipelineRegistry = struct {
                 const resolved_opt = blk: {
                     if (use_subgroup) {
                         if (resolveSubgroupMatmulIdShaderName(base_shader_name, &subgroup_base_buf)) |subgroup_base| {
-                            if (resolveVendorMatmulShaderNameFull(dev, subgroup_base, &cm2_name_buf, &cm1_name_buf, &fp32_name_buf, true, false, deviceHasShader)) |r| {
-                                if (r.kind == .cm2) break :blk r;
+                            if (resolveVendorMatmulShaderNameFull(dev, subgroup_base, &cm2_name_buf, &cm1_name_buf, &fp32_name_buf, true, true, deviceHasShader)) |resolved_subgroup| {
+                                break :blk resolved_subgroup;
                             }
                         }
                     }
-                    break :blk resolveVendorMatmulShaderNameFull(dev, base_shader_name, &cm2_name_buf, &cm1_name_buf, &fp32_name_buf, false, true, deviceHasShader);
+                    break :blk resolveVendorMatmulShaderNameFull(dev, base_shader_name, &cm2_name_buf, &cm1_name_buf, &fp32_name_buf, false, false, deviceHasShader);
                 };
                 if (resolved_opt) |resolved| {
                     var subgroup_name_buf: [160]u8 = undefined;
@@ -1855,11 +1910,12 @@ pub const PipelineRegistry = struct {
                         }
                         if (use_subgroup) {
                             if (resolveSubgroupMatmulIdShaderName(resolved.name, &subgroup_name_buf)) |subgroup_shader_name| {
-                                if (dev.getShader(subgroup_shader_name) == null) {
+                                if (!deviceHasShader(dev, subgroup_shader_name)) {
                                     break :blk .{ resolved.name, dev.subgroup_size, false, 0 };
                                 }
                                 const subgroup_size = matmulIdSubgroupSize16(dev);
-                                break :blk .{ subgroup_shader_name, subgroup_size, true, subgroup_size };
+                                const required_subgroup_size = if (dev.canRequireSubgroupSize(subgroup_size)) subgroup_size else 0;
+                                break :blk .{ subgroup_shader_name, subgroup_size, dev.subgroup_require_full_support, required_subgroup_size };
                             }
                         }
                         break :blk .{ resolved.name, dev.subgroup_size, false, 0 };
@@ -1895,25 +1951,22 @@ pub const PipelineRegistry = struct {
             return false;
         }
 
-        const subgroup_min_size_16 = (!dev.subgroup_size_control and dev.subgroup_size >= 16) or
-            (dev.subgroup_size_control and dev.subgroup_max_size >= 16);
+        if (!dev.kernel.matvec_backends.subgroup and !dev.kernel.matvec_backends.no_shmem) return false;
+        const subgroup_size_16 = dev.subgroup_size >= 16 or dev.canRequireSubgroupSize(16);
 
-        return dev.subgroup_ballot and dev.subgroup_require_full_support and subgroup_min_size_16;
+        return dev.subgroup_ballot and dev.subgroup_require_full_support and subgroup_size_16;
     }
 
     fn resolveSubgroupMatmulIdShaderName(base_shader_name: []const u8, buf: []u8) ?[]const u8 {
+        if (std.mem.startsWith(u8, base_shader_name, "matmul_id_subgroup_")) return base_shader_name;
         if (!std.mem.startsWith(u8, base_shader_name, "matmul_id_")) return null;
 
         return std.fmt.bufPrint(buf, "matmul_id_subgroup_{s}", .{base_shader_name["matmul_id_".len..]}) catch null;
     }
 
     fn matmulIdSubgroupSize16(dev: *const device_mod.VkDevice) u32 {
-        const mul_mat_subgroup_size = if (dev.vendor_id == 0x8086 and dev.subgroup_size_control)
-            dev.subgroup_min_size
-        else
-            dev.subgroup_size;
-
-        return @max(mul_mat_subgroup_size, 16);
+        const fallback = if (dev.canRequireSubgroupSize(16)) @as(u32, 16) else dev.subgroup_size;
+        return preferredWidth(dev, dev.kernel.matmul_id_simd, 16, fallback);
     }
 
     fn loadMatmulF32Pipelines(
@@ -1948,7 +2001,7 @@ pub const PipelineRegistry = struct {
         dev: *device_mod.VkDevice,
         src_type: ops.GgmlType,
     ) void {
-        if (!dev.coopmat2 or !dev.fp16) return;
+        if ((!dev.coopmat2 and !dev.coopmat_support) or !dev.fp16) return;
         const type_idx: usize = @backingInt(src_type);
         if (type_idx >= self.matmul_f16_input_attempted.len or self.matmul_f16_input_attempted[type_idx]) return;
         self.matmul_f16_input_attempted[type_idx] = true;
@@ -1979,8 +2032,7 @@ pub const PipelineRegistry = struct {
                     var cm2_buf: [128]u8 = undefined;
                     var cm1_buf: [128]u8 = undefined;
                     var fp32_buf: [128]u8 = undefined;
-                    // Match loadMatmulF16Pipelines: prefer cm2, else scalar (keep allow_cm1 = false).
-                    const resolved = resolveVendorMatmulShaderNameFull(dev, "matmul_f16_f16acc", &cm2_buf, &cm1_buf, &fp32_buf, true, false, deviceHasShader) orelse return;
+                    const resolved = resolveVendorMatmulShaderNameFull(dev, "matmul_f16_f16acc", &cm2_buf, &cm1_buf, &fp32_buf, true, true, deviceHasShader) orelse return;
                     inline for (matmul_f16_load_specs) |spec| {
                         _ = self.createMatmulPipelineSlotByName(
                             dev,
@@ -2053,19 +2105,27 @@ pub const PipelineRegistry = struct {
                 var cm2_name_buf: [128]u8 = undefined;
                 var cm1_name_buf: [128]u8 = undefined;
                 var fp32_name_buf: [128]u8 = undefined;
-                if (resolveVendorMatmulShaderNameFull(dev, spec.shader_name, cm2_name_buf[0..], cm1_name_buf[0..], fp32_name_buf[0..], true, false, deviceHasShader)) |resolved| {
-                    if (resolved.kind == .cm2) {
+                if (resolveVendorMatmulShaderNameFull(dev, spec.shader_name, cm2_name_buf[0..], cm1_name_buf[0..], fp32_name_buf[0..], true, true, deviceHasShader)) |resolved| {
+                    if (resolved.kind == .cm1 or resolved.kind == .cm2) {
+                        const wg_denoms = if (resolved.kind == .cm2)
+                            coopmat2WgDenoms(spec.variant, if (family_type.isQuantized()) .quant else .dense)
+                        else
+                            matmulVariantWgDenoms(spec.variant);
+                        const alignment = if (resolved.kind == .cm2)
+                            coopmat2Alignment(spec.variant)
+                        else
+                            matmulVariantAlignment(spec.variant);
                         const group = &@field(self.matmul_pipelines_f16, spec.family_field);
                         if (self.createVendorMatmulPipelineSlot(
                             dev,
                             &@field(group.*, spec.slot_field),
                             family_type,
-                            .cm2,
+                            resolved.kind,
                             spec.pipeline_name,
                             resolved.name,
                             spec.variant,
-                            coopmat2WgDenoms(spec.variant, if (family_type.isQuantized()) .quant else .dense),
-                            coopmat2Alignment(spec.variant),
+                            wg_denoms,
+                            alignment,
                             spec.aligned,
                         )) {
                             loaded_count += 1;
@@ -2136,12 +2196,10 @@ pub const PipelineRegistry = struct {
         return loaded_count;
     }
 
-    fn shouldForceMatVecBase(
-        dev: *const device_mod.VkDevice,
-        src0_type: ops.GgmlType,
-        env_force_base: bool,
-    ) bool {
-        return env_force_base or dev.force_matvec_base or (src0_type == .q6_k and dev.force_matvec_q6k_base);
+    fn shouldForceMatVecBase(dev: *const device_mod.VkDevice, src0_type: ops.GgmlType) bool {
+        const base_only = dev.kernel.matvec_backends.base and
+            !dev.kernel.matvec_backends.subgroup and !dev.kernel.matvec_backends.no_shmem;
+        return base_only or dev.kernel.matvec_base_types.has(src0_type);
     }
 
     fn resolveMulMatVecShaderName(
@@ -2153,34 +2211,36 @@ pub const PipelineRegistry = struct {
         subgroup_buf_secondary: []u8,
     ) DynamicPipelineCreateError![]const u8 {
         const trace = env.trace();
-        if (!force_base and tuning.use_subgroup_shader) {
-            const prefer_no_shmem = tuning.required_subgroup_size > 0 and tuning.wg_size == tuning.required_subgroup_size;
-            const primary_suffix: []const u8 = if (prefer_no_shmem) "_subgroup_no_shmem" else "_subgroup";
-            const secondary_suffix: []const u8 = if (prefer_no_shmem) "_subgroup" else "_subgroup_no_shmem";
-
-            const primary_name = try dynamicName(subgroup_buf_primary, "{s}{s}", .{ base_name, primary_suffix });
-            if (dev.getShader(primary_name) != null) {
-                return primary_name;
-            }
-
-            const secondary_name = try dynamicName(subgroup_buf_secondary, "{s}{s}", .{ base_name, secondary_suffix });
-            if (dev.getShader(secondary_name) != null) {
-                return secondary_name;
-            }
-
+        const backends = dev.kernel.matvec_backends;
+        if (force_base) {
+            if (!backends.base) return error.ShaderNotFound;
             if (trace.trace_pipeline_creation) {
-                std.debug.print("debug: subgroup shaders '{s}' and '{s}' not found, falling back to '{s}'\n", .{ primary_name, secondary_name, base_name });
+                std.debug.print("debug: forcing base matvec shader for '{s}' via device profile\n", .{base_name});
             }
             return base_name;
         }
+        if (tuning.use_subgroup_shader and (backends.subgroup or backends.no_shmem)) {
+            const prefer_no_shmem = backends.no_shmem and
+                (!backends.subgroup or (tuning.required_subgroup_size > 0 and tuning.wg_size == tuning.required_subgroup_size));
+            const first_suffix: []const u8 = if (prefer_no_shmem) "_subgroup_no_shmem" else "_subgroup";
+            const second_suffix: []const u8 = if (prefer_no_shmem) "_subgroup" else "_subgroup_no_shmem";
+            const first_allowed = if (prefer_no_shmem) backends.no_shmem else backends.subgroup;
+            const second_allowed = if (prefer_no_shmem) backends.subgroup else backends.no_shmem;
 
-        if (force_base and trace.trace_pipeline_creation) {
-            std.debug.print("debug: forcing base matvec shader for '{s}' via GGML_MATVEC_FORCE_BASE\n", .{base_name});
-        } else if (trace.trace_pipeline_creation) {
-            std.debug.print("debug: use_subgroup_shader=false for {s}, dev.subgroup_arithmetic={}\n", .{ base_name, dev.subgroup_arithmetic });
+            if (first_allowed) {
+                const first_name = try dynamicName(subgroup_buf_primary, "{s}{s}", .{ base_name, first_suffix });
+                if (deviceHasShader(dev, first_name)) return first_name;
+            }
+            if (second_allowed) {
+                const second_name = try dynamicName(subgroup_buf_secondary, "{s}{s}", .{ base_name, second_suffix });
+                if (deviceHasShader(dev, second_name)) return second_name;
+            }
         }
-
-        return base_name;
+        if (backends.base) return base_name;
+        if (trace.trace_pipeline_creation) {
+            std.debug.print("debug: no allowed matvec shader is available for '{s}'\n", .{base_name});
+        }
+        return error.ShaderNotFound;
     }
 
     fn ensureMulMatVecPipeline(
@@ -2192,14 +2252,17 @@ pub const PipelineRegistry = struct {
         n_cols: u32,
         m: u32,
         k: u32,
+        tuning_override: MatVecTuningOverride,
     ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
         if (n_cols == 0 or n_cols > ops.MUL_MAT_VEC_MAX_COLS) return null;
         if (src1_type == .q8_1 and !supportsQ8_1MatVecSrcType(src0_type)) return null;
 
-        const tuning = mulMatVecTuning(dev, src0_type, src1_type, m, k, false) orelse return null;
-        const force_base = shouldForceMatVecBase(dev, src0_type, env.trace().matvec_force_base);
-        const prefer_no_shmem = tuning.required_subgroup_size > 0 and tuning.wg_size == tuning.required_subgroup_size;
-        const key_flags: u32 = (@as(u32, @intFromBool(force_base)) << 3) |
+        const tuning = mulMatVecTuning(dev, src0_type, src1_type, m, k, false, tuning_override) orelse return null;
+        const force_base = shouldForceMatVecBase(dev, src0_type);
+        const prefer_no_shmem = dev.kernel.matvec_backends.no_shmem and
+            (!dev.kernel.matvec_backends.subgroup or (tuning.required_subgroup_size > 0 and tuning.wg_size == tuning.required_subgroup_size));
+        const key_flags: u32 = (@as(u32, @intCast(dev.kernel.matvec_backends.toRaw())) << 4) |
+            (@as(u32, @intFromBool(force_base)) << 3) |
             (@as(u32, @intFromBool(prefer_no_shmem)) << 2) |
             (@as(u32, @intFromBool(tuning.require_full_subgroups)) << 1) |
             @as(u32, @intFromBool(tuning.use_subgroup_shader));
@@ -2287,9 +2350,22 @@ pub const PipelineRegistry = struct {
         m: u32,
         k: u32,
     ) ?*pipeline.VkPipeline {
+        return self.getPipelineForMulMatVecWithOverride(src0_type, src1_type, dst_type, n_cols, m, k, .{});
+    }
+
+    pub fn getPipelineForMulMatVecWithOverride(
+        self: *PipelineRegistry,
+        src0_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+        n_cols: u32,
+        m: u32,
+        k: u32,
+        tuning_override: MatVecTuningOverride,
+    ) ?*pipeline.VkPipeline {
         return self.getEnsuredPipeline(
             ensureMulMatVecPipeline,
-            .{ src0_type, src1_type, dst_type, n_cols, m, k },
+            .{ src0_type, src1_type, dst_type, n_cols, m, k, tuning_override },
             "Failed to ensure mul_mat_vec pipeline for {s}/{s}->{s} cols={d} m={d} k={d}: {}",
             .{ typeToName(src0_type), typeToName(src1_type), typeToName(dst_type), n_cols, m, k },
         );
@@ -2303,14 +2379,17 @@ pub const PipelineRegistry = struct {
         dst_type: ops.GgmlType,
         m: u32,
         k: u32,
+        tuning_override: MatVecTuningOverride,
     ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
         if ((src1_type != .f32 and src1_type != .q8_1) or dst_type != .f32) return null;
         if (src1_type == .q8_1 and !supportsQ8_1MatVecSrcType(src0_type)) return null;
 
-        const tuning = mulMatVecTuning(dev, src0_type, src1_type, m, k, true) orelse return null;
-        const force_base = shouldForceMatVecBase(dev, src0_type, env.trace().matvec_force_base);
-        const prefer_no_shmem = tuning.required_subgroup_size > 0 and tuning.wg_size == tuning.required_subgroup_size;
-        const key_flags: u32 = (@as(u32, @intFromBool(force_base)) << 3) |
+        const tuning = mulMatVecTuning(dev, src0_type, src1_type, m, k, true, tuning_override) orelse return null;
+        const force_base = shouldForceMatVecBase(dev, src0_type);
+        const prefer_no_shmem = dev.kernel.matvec_backends.no_shmem and
+            (!dev.kernel.matvec_backends.subgroup or (tuning.required_subgroup_size > 0 and tuning.wg_size == tuning.required_subgroup_size));
+        const key_flags: u32 = (@as(u32, @intCast(dev.kernel.matvec_backends.toRaw())) << 4) |
+            (@as(u32, @intFromBool(force_base)) << 3) |
             (@as(u32, @intFromBool(prefer_no_shmem)) << 2) |
             (@as(u32, @intFromBool(tuning.require_full_subgroups)) << 1) |
             @as(u32, @intFromBool(tuning.use_subgroup_shader));
@@ -2386,9 +2465,21 @@ pub const PipelineRegistry = struct {
         m: u32,
         k: u32,
     ) ?*pipeline.VkPipeline {
+        return self.getPipelineForMulMatVecIdWithOverride(src0_type, src1_type, dst_type, m, k, .{});
+    }
+
+    pub fn getPipelineForMulMatVecIdWithOverride(
+        self: *PipelineRegistry,
+        src0_type: ops.GgmlType,
+        src1_type: ops.GgmlType,
+        dst_type: ops.GgmlType,
+        m: u32,
+        k: u32,
+        tuning_override: MatVecTuningOverride,
+    ) ?*pipeline.VkPipeline {
         return self.getEnsuredPipeline(
             ensureMulMatVecIdPipeline,
-            .{ src0_type, src1_type, dst_type, m, k },
+            .{ src0_type, src1_type, dst_type, m, k, tuning_override },
             "Failed to ensure mul_mat_vec_id pipeline for {s}/{s}->{s} m={d} k={d}: {}",
             .{ typeToName(src0_type), typeToName(src1_type), typeToName(dst_type), m, k },
         );
@@ -2398,17 +2489,11 @@ pub const PipelineRegistry = struct {
         self: *PipelineRegistry,
         dev: *device_mod.VkDevice,
     ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
-        const subgroup_size: u32 = if (dev.vendor_id == constants.VK_VENDOR_ID_INTEL and
-            dev.subgroup_size_control and
-            dev.subgroup_min_size <= 16 and
-            dev.subgroup_max_size >= 16)
-            16
-        else
-            dev.subgroup_size;
+        const subgroup_size = preferredWidth(dev, dev.kernel.quantize_simd, 8, if (dev.canRequireSubgroupSize(16)) 16 else dev.subgroup_size);
         if (subgroup_size == 0) return null;
 
         const can_pin = dev.canRequireSubgroupSize(subgroup_size);
-        const want_subgroup = dev.subgroup_clustered and
+        const want_subgroup = dev.kernel.quantize_backends.subgroup and subgroup_size >= 8 and dev.subgroup_clustered and
             dev.subgroup_require_full_support and
             (!dev.subgroup_size_control or can_pin) and
             dev.fitsComputeWorkgroupX(subgroup_size, if (can_pin) subgroup_size else 0);
@@ -2422,17 +2507,15 @@ pub const PipelineRegistry = struct {
             .use_subgroup = 1,
             .can_pin = @intFromBool(can_pin),
         });
-        if (want_subgroup) {
-            if (self.dynamic_pipelines.quantize_q8_1.get(key_subgroup)) |pipeline_ptr| {
-                return pipeline_ptr;
-            }
-        }
-        if (self.dynamic_pipelines.quantize_q8_1.get(key_base)) |pipeline_ptr| {
-            return pipeline_ptr;
-        }
-        const use_subgroup = want_subgroup and dev.getShader("quantize_q8_1_x4_subgroup") != null;
+        const use_subgroup = try selectQ8_1QuantizeSubgroup(
+            dev.kernel.quantize_backends,
+            want_subgroup,
+            deviceHasShader(dev, "quantize_q8_1_x4_subgroup"),
+        );
+        const key = if (use_subgroup) key_subgroup else key_base;
+        if (self.dynamic_pipelines.quantize_q8_1.get(key)) |pipeline_ptr| return pipeline_ptr;
+
         const shader_name: []const u8 = if (use_subgroup) "quantize_q8_1_x4_subgroup" else "quantize_q8_1_x4";
-        const key: u64 = if (use_subgroup) key_subgroup else key_base;
 
         var spec = shader.SpecializationConstants.init(self.allocator);
         defer spec.deinit();
@@ -2458,6 +2541,16 @@ pub const PipelineRegistry = struct {
         );
     }
 
+    fn selectQ8_1QuantizeSubgroup(
+        backends: device_profiles.QuantizeBackends,
+        can_use_subgroup: bool,
+        has_subgroup_shader: bool,
+    ) error{ShaderNotFound}!bool {
+        if (backends.subgroup and can_use_subgroup and has_subgroup_shader) return true;
+        if (backends.base) return false;
+        return error.ShaderNotFound;
+    }
+
     // `ggml_vk_get_quantize_pipeline` for the q8_1 x4 path used by MMVQ.
     pub fn getPipelineForQuantizeQ8_1(
         self: *PipelineRegistry,
@@ -2477,24 +2570,37 @@ pub const PipelineRegistry = struct {
     ) DynamicPipelineCreateError!?*pipeline.VkPipeline {
         if (gqa_ratio == 0 or gqa_ratio > 8) return null;
 
-        if (self.dynamic_pipelines.mul_mat_vec_p021.get(gqa_ratio)) |pipeline_ptr| {
-            return pipeline_ptr;
-        }
-
-        const shader_name: []const u8 = if (dev.subgroup_arithmetic and dev.subgroup_require_full_support)
-            "mul_mat_vec_p021_f16_f32_subgroup_add"
+        const backends = dev.kernel.p021_backends;
+        if (backends.isEmpty()) return null;
+        const subgroup_shader_name = "mul_mat_vec_p021_f16_f32_subgroup_add";
+        const subgroup_supported = dev.subgroup_arithmetic and dev.subgroup_require_full_support;
+        const use_subgroup = backends.subgroup and subgroup_supported and deviceHasShader(dev, subgroup_shader_name);
+        if (!use_subgroup and !backends.base) return error.ShaderNotFound;
+        const shader_name: []const u8 = if (use_subgroup)
+            subgroup_shader_name
         else
             "mul_mat_vec_p021_f16_f32";
 
-        const max_wg: u32 = @as(u32, 1) << @intCast(dev.max_workgroup_size_log2);
-        const subgroup_size: u32 = if (dev.vendor_id == constants.VK_VENDOR_ID_INTEL and
-            dev.subgroup_size_control and
-            dev.subgroup_min_size <= 16 and
-            dev.subgroup_max_size >= 16)
-            16
-        else
-            dev.subgroup_size;
+        const subgroup_size = preferredWidth(dev, dev.kernel.p021_simd, 8, if (dev.canRequireSubgroupSize(16)) 16 else dev.subgroup_size);
+        const max_wg: u32 = dev.maxComputeWorkgroupSizeX(if (use_subgroup) subgroup_size else 0);
         const block_size: u32 = @max(1, @min(max_wg, subgroup_size));
+        const req_sg: u32 = if (use_subgroup and dev.canRequireSubgroupSize(subgroup_size) and block_size == subgroup_size) subgroup_size else 0;
+        const P021Key = packed struct(u32) {
+            gqa_ratio: u4,
+            use_subgroup: u1,
+            block_size: u12,
+            req_sg: u12,
+            _pad: u3 = 0,
+        };
+        const key: u32 = @bitCast(P021Key{
+            .gqa_ratio = @intCast(gqa_ratio),
+            .use_subgroup = @intFromBool(use_subgroup),
+            .block_size = @intCast(@min(block_size, std.math.maxInt(u12))),
+            .req_sg = @intCast(@min(req_sg, std.math.maxInt(u12))),
+        });
+        if (self.dynamic_pipelines.mul_mat_vec_p021.get(key)) |pipeline_ptr| {
+            return pipeline_ptr;
+        }
 
         var spec = shader.SpecializationConstants.init(self.allocator);
         defer spec.deinit();
@@ -2503,11 +2609,12 @@ pub const PipelineRegistry = struct {
         return try self.ensureCachedDynamicPipeline(
             dev,
             &self.dynamic_pipelines.mul_mat_vec_p021,
-            gqa_ratio,
+            key,
             .{
                 .pipeline_name = shader_name,
                 .shader_name = shader_name,
                 .push_constant_size = @sizeOf(push_constants.MatVecP021PushConstants),
+                .required_subgroup_size = req_sg,
                 .parameter_count = 5,
                 .wg_denoms = .{ 1, 1, 1 },
                 .alignment = 1,
@@ -2595,15 +2702,15 @@ pub const PipelineRegistry = struct {
         src1_type: ops.GgmlType,
         m: u32,
         k: u32,
+        selected_width: u32,
     ) bool {
-        if (src1_type == .q8_1 and dev.vendor_id == constants.VK_VENDOR_ID_INTEL) {
-            return false;
-        }
-
-        const prefers_large_subgroup =
-            (dev.vendor_id == constants.VK_VENDOR_ID_NVIDIA and dev.architecture != .NVIDIA_PASCAL) or
-            dev.vendor_id == constants.VK_VENDOR_ID_INTEL;
-        if (!prefers_large_subgroup or k < 1024) return false;
+        if (dev.kernel.matvec_backends.no_shmem and !dev.kernel.matvec_backends.subgroup) return false;
+        const wg_setting = if (src1_type == .q8_1 and dev.kernel.matvec_wg_q8_1 != .auto)
+            dev.kernel.matvec_wg_q8_1
+        else
+            dev.kernel.matvec_wg;
+        if (wg_setting != .auto) return wg_setting == .large;
+        if (k < 1024 or (src1_type == .q8_1 and selected_width < 16)) return false;
 
         if (src0_type == .q6_k) {
             return m < 4096;
@@ -2613,59 +2720,30 @@ pub const PipelineRegistry = struct {
     }
 
     // "// mul mat vec" tuning (rm_stdq/rm_kq/rm_iq) and pipeline spec constants.
-    fn mulMatVecTuning(
+    pub fn mulMatVecTuning(
         dev: *const device_mod.VkDevice,
         src0_type: ops.GgmlType,
         src1_type: ops.GgmlType,
         m: u32,
         k: u32,
         is_mul_mat_id: bool,
+        tuning_override: MatVecTuningOverride,
     ) ?MulMatVecTuning {
-        var rm_stdq: u32 = 1;
-        var rm_kq: u32 = 2;
-        var rm_stdq_int: u32 = 1;
+        const narrow = dev.canRequireSubgroupSize(16) and dev.subgroup_min_size < 32;
+        const rm_stdq: u32 = if (narrow) 2 else 1;
+        const rm_kq: u32 = 2;
+        const rm_stdq_int = rm_stdq;
         const rm_kq_int: u32 = 1;
-
-        // Quant mat-vec row multiplier heuristics.
-        if (dev.vendor_id == constants.VK_VENDOR_ID_AMD) {
-            if (dev.architecture == .AMD_GCN) {
-                rm_stdq = 2;
-                rm_kq = 4;
-                rm_stdq_int = 4;
-            }
-        } else if (dev.vendor_id == constants.VK_VENDOR_ID_INTEL) {
-            rm_stdq = 2;
-            rm_stdq_int = 2;
-        }
         const rm_iq: u32 = 2 * rm_kq;
-
-        // Vendor uses subgroup implementations for mat-vec when supported.
-        //   const bool use_subgroups = device->subgroup_arithmetic && device->architecture != AMD_GCN;
-        const use_subgroups: bool = dev.subgroup_arithmetic and dev.architecture != .AMD_GCN;
-
-        // Match vendor subgroup sizing behavior used for specialization constant 0.
-        // Vendor uses `subgroup_size` for DMMV_WG_SIZE_SUBGROUP and `subgroup_size*4` for DMMV_WG_SIZE_LARGE.
-        // For Intel with subgroup size control, vendor forces 16 if available.
-        const subgroup_size_int: u32 = if (dev.vendor_id == constants.VK_VENDOR_ID_INTEL and dev.subgroup_size_control and dev.subgroup_min_size > 0)
-            dev.subgroup_min_size
-        else
-            dev.subgroup_size;
-        const subgroup_size: u32 = if (dev.vendor_id == constants.VK_VENDOR_ID_INTEL and dev.subgroup_size_control and dev.subgroup_min_size <= 16 and dev.subgroup_max_size >= 16)
-            16
-        else
-            dev.subgroup_size;
-        const subgroup_size16: u32 = @max(subgroup_size, 16);
-
-        // If we can use subgroup-based kernels, prefer the SUBGROUP variant for correctness.
-        // This mirrors vendor's DMMV_WG_SIZE_SUBGROUP choice.
-        const subgroup_size_16_available: bool = (subgroup_size >= 16) or (dev.subgroup_size_control and dev.subgroup_min_size <= 16 and dev.subgroup_max_size >= 16);
-
-        const use_rm_id_4: bool = is_mul_mat_id and src1_type == .q8_1 and switch (dev.architecture) {
-            .AMD_RDNA3 => dev.vendor_id == constants.VK_VENDOR_ID_AMD,
-            .NVIDIA_TURING, .NVIDIA_AMPERE, .NVIDIA_ADA_LOVELACE => dev.vendor_id == constants.VK_VENDOR_ID_NVIDIA,
-            else => false,
-        };
-        const rows_per_shader: u32 = if (src1_type == .q8_1)
+        const use_subgroups = dev.subgroup_arithmetic and dev.subgroup_require_full_support and
+            (dev.kernel.matvec_backends.subgroup or dev.kernel.matvec_backends.no_shmem);
+        const default_use_rm_id_4 = dev.kernel.mmvq_id_four_rows orelse false;
+        const use_rm_id_4: bool = if (is_mul_mat_id and src1_type == .q8_1) switch (tuning_override.rows_mode) {
+            .auto => default_use_rm_id_4,
+            .default_rows => false,
+            .four_rows => true,
+        } else false;
+        const default_rows: u32 = if (src1_type == .q8_1)
             if (use_rm_id_4) 4 else switch (src0_type) {
                 .q4_0, .q4_1, .q5_0, .q5_1, .q8_0 => 1 * rm_stdq_int,
                 .mxfp4 => 2 * rm_stdq_int,
@@ -2708,26 +2786,38 @@ pub const PipelineRegistry = struct {
             else => false,
         };
 
-        const subgroup_lane_count: u32 = if (src1_type == .q8_1)
-            subgroup_size_int
-        else if (use_16)
-            subgroup_size16
+        const q8 = src1_type == .q8_1;
+        const override_rows = if (q8)
+            (if (is_mul_mat_id) dev.kernel.mmvq_id_rows else dev.kernel.mmvq_rows)
         else
-            subgroup_size;
+            (if (is_mul_mat_id) dev.kernel.matvec_id_rows else dev.kernel.matvec_rows);
+        const rows_per_shader = override_rows orelse default_rows;
+        const min_width: u32 = if (use_16) 16 else 8;
+        const fallback: u32 = if (q8 and dev.subgroup_min_size >= 8 and dev.canRequireSubgroupSize(dev.subgroup_min_size))
+            dev.subgroup_min_size
+        else if (narrow) 16 else dev.subgroup_size;
+        const selected = preferredWidth(dev, if (q8) dev.kernel.mmvq_simd else dev.kernel.matvec_simd, min_width, fallback);
+        const subgroup_lane_count = @max(min_width, selected);
         const can_pin_subgroup: bool = dev.canRequireSubgroupSize(subgroup_lane_count);
         const subgroup_stage_ok: bool = !dev.subgroup_size_control or can_pin_subgroup;
-        const use_subgroups_for_type: bool = subgroup_stage_ok and (if (use_16) (use_subgroups and subgroup_size_16_available) else use_subgroups);
+        const use_subgroups_for_type = subgroup_stage_ok and use_subgroups and selected >= min_width;
         const required_subgroup_size: u32 = if (use_subgroups_for_type and can_pin_subgroup)
             subgroup_lane_count
         else
             0;
         const max_wg: u32 = dev.maxComputeWorkgroupSizeX(if (use_subgroups_for_type) subgroup_lane_count else 0);
+        const force_no_shmem = dev.kernel.matvec_backends.no_shmem and !dev.kernel.matvec_backends.subgroup;
+        const use_large_subgroup: bool = if (force_no_shmem) false else switch (tuning_override.wg_mode) {
+            .auto => shouldUseLargeSubgroupMatVec(dev, src0_type, src1_type, m, k, selected),
+            .subgroup => false,
+            .large => !force_no_shmem,
+        };
         const wg_size: u32 = if (use_subgroups_for_type)
             @max(
                 1,
                 @min(
                     max_wg,
-                    if (shouldUseLargeSubgroupMatVec(dev, src0_type, src1_type, m, k)) subgroup_lane_count * 4 else subgroup_lane_count,
+                    if (use_large_subgroup) subgroup_lane_count * 4 else subgroup_lane_count,
                 ),
             )
         else
@@ -3066,8 +3156,8 @@ pub const PipelineRegistry = struct {
             base_name;
 
         const chosen_name: []const u8 = blk: {
-            if (dev.getShader(shader_name) != null) break :blk shader_name;
-            if (want_rte and dev.getShader(base_name) != null) break :blk base_name;
+            if (deviceHasShader(dev, shader_name)) break :blk shader_name;
+            if (want_rte and deviceHasShader(dev, base_name)) break :blk base_name;
             break :blk "";
         };
         if (chosen_name.len == 0) return null;
@@ -3604,14 +3694,14 @@ pub const PipelineRegistry = struct {
                 0,
                 0,
                 block_size,
-                @intFromBool(dev.driver_id != .qualcomm_proprietary),
+                @intFromBool(dev.kernel.rms_unroll orelse dev.subgroup_arithmetic),
             }),
             .rms_norm_mul_block_size => |block_size| try spec.appendSlice(&.{
                 0,
                 1,
                 0,
                 block_size,
-                @intFromBool(dev.driver_id != .qualcomm_proprietary),
+                @intFromBool(dev.kernel.rms_unroll orelse dev.subgroup_arithmetic),
             }),
             .cumsum => try spec.appendSlice(&.{ 256, dev.subgroup_size }),
             .subgroup_size => try spec.append(@as(u32, @intCast(dev.subgroup_size))),
@@ -3647,7 +3737,8 @@ pub const PipelineRegistry = struct {
             std.log.warn("Failed to allocate {s} pipeline", .{pipeline_name});
             return false;
         };
-        errdefer pipeline_ptr.deinit(dev, self.allocator);
+        var transferred = false;
+        defer if (!transferred) pipeline_ptr.deinit(dev, self.allocator);
 
         var specializations = self.buildStaticPipelineSpecialization(dev, specialization) catch |err| {
             std.log.warn("Failed to build specialization constants for {s}: {}", .{ pipeline_name, err });
@@ -3679,13 +3770,21 @@ pub const PipelineRegistry = struct {
         }
 
         slot.* = pipeline_ptr;
+        transferred = true;
         return true;
     }
 
     fn resolveDeviceShaderName(dev: *const device_mod.VkDevice, shader_names: ResolvedShaderNames) ?[]const u8 {
+        // A direct base-name override is an explicit profile choice and takes
+        // precedence over the automatic RTE variant selection.
+        if (dev.kernel.shaderFor(shader_names.base)) |selected_name| {
+            return if (dev.getShader(selected_name) != null) selected_name else null;
+        }
+
         if (shader_names.rte) |rte_name| {
-            if (dev.float_controls_rte_fp16 and dev.getShader(rte_name) != null) {
-                return rte_name;
+            if (dev.float_controls_rte_fp16) {
+                const selected_name = dev.kernel.shaderFor(rte_name) orelse rte_name;
+                if (dev.getShader(selected_name) != null) return selected_name;
             }
         }
 
@@ -3696,23 +3795,36 @@ pub const PipelineRegistry = struct {
         return null;
     }
 
+    fn resolveStaticShaderData(
+        dev: *const device_mod.VkDevice,
+        source: pipeline_specs.StaticPipelineSource,
+        requested_name: []const u8,
+    ) ?shader.ShaderData {
+        if (dev.kernel.shaderFor(requested_name)) |selected_name| {
+            if (dev.getShader(selected_name)) |selected| return selected;
+            if (source == .embedded) {
+                const blob = embedded.getShader(selected_name) orelse return null;
+                return .{ .name = blob.name, .data = blob.data, .entrypoint = blob.entrypoint };
+            }
+            return null;
+        }
+
+        if (source == .embedded) {
+            if (dev.external_shaders.get(requested_name)) |external| return external;
+            const blob = embedded.getShader(requested_name) orelse return null;
+            return .{ .name = blob.name, .data = blob.data, .entrypoint = blob.entrypoint };
+        }
+
+        return dev.getShader(requested_name);
+    }
+
     fn loadStaticPipelineSpec(
         self: *PipelineRegistry,
         dev: *device_mod.VkDevice,
         comptime spec: StaticPipelineSpec,
     ) bool {
         const shader_name = spec.shader_name orelse spec.pipeline_name;
-        const shader_data = switch (spec.source) {
-            .embedded => blk: {
-                const shader_blob = embedded.getShader(shader_name) orelse return false;
-                break :blk shader.ShaderData{
-                    .name = shader_blob.name,
-                    .data = shader_blob.data,
-                    .entrypoint = shader_blob.entrypoint,
-                };
-            },
-            .device => dev.getShader(shader_name) orelse return false,
-        };
+        const shader_data = resolveStaticShaderData(dev, spec.source, shader_name) orelse return false;
 
         return self.createFixedPipelineSlot(
             dev,
@@ -3789,9 +3901,9 @@ pub const PipelineRegistry = struct {
     fn pipelineLoadConditionMet(dev: *const device_mod.VkDevice, comptime condition: PipelineLoadCondition) bool {
         return switch (condition) {
             .always => true,
-            .multi_add_shader_available => dev.getShader("multi_add_f32") != null,
+            .multi_add_shader_available => deviceHasShader(dev, "multi_add_f32"),
             .fp16_supported => dev.fp16,
-            .cumsum_supported => dev.getShader("cumsum_f32") != null and
+            .cumsum_supported => deviceHasShader(dev, "cumsum_f32") and
                 dev.subgroup_arithmetic and dev.subgroup_require_full_support and
                 dev.subgroup_size_control and
                 dev.subgroup_size >= dev.subgroup_min_size and
@@ -3800,7 +3912,7 @@ pub const PipelineRegistry = struct {
                 256 % dev.subgroup_size == 0 and
                 dev.properties.limits.max_compute_work_group_invocations >= 256 and
                 dev.properties.limits.max_compute_work_group_size[0] >= 256,
-            .rms_subgroups => rmsNormSubgroupsSupported(dev.vendor_id, dev.subgroup_arithmetic, dev.subgroup_require_full_support),
+            .rms_subgroups => rmsNormSubgroupsSupported(dev),
         };
     }
 
@@ -3839,7 +3951,7 @@ pub const PipelineRegistry = struct {
     /// 3. Registered dynamically via the shader registry
     ///
     /// Pipeline creation follows the vendor pattern:
-    /// - Subgroup size calculation based on GPU architecture
+    /// - Subgroup size calculation based on device limits and profile
     /// - Warptile specialization constants for matmul variants
     /// - L/M/S pipeline variants for different problem sizes
     pub fn loadShaders(self: *PipelineRegistry) !void {
@@ -3857,23 +3969,6 @@ pub const PipelineRegistry = struct {
             return;
         };
 
-        // Some shaders have minimum subgroup size requirements
-        const base_subgroup_size = dev.subgroup_size;
-        const subgroup_size_8 = @max(base_subgroup_size, 8);
-        const subgroup_size_16 = @max(base_subgroup_size, 16);
-        const subgroup_size_32 = @max(base_subgroup_size, 32);
-
-        // Intel-specific subgroup handling (vendor line 2728)
-        const mul_mat_subgroup_size = if (dev.vendor_id == 0x8086 and dev.subgroup_size_control)
-            dev.subgroup_min_size
-        else
-            base_subgroup_size;
-
-        _ = subgroup_size_8;
-        _ = subgroup_size_16;
-        _ = subgroup_size_32;
-        _ = mul_mat_subgroup_size;
-
         // =====================================================================
         // Load Embedded Shaders
         // =====================================================================
@@ -3890,49 +3985,15 @@ pub const PipelineRegistry = struct {
         // These are created on-demand from vendored shaders.
         // The vendor creates small/medium/large variants based on matrix size thresholds.
 
-        // f16 mat-mat pipelines (matmul_f16)
-        // Enable via explicit env or a lightweight self-test probe; allow opt-out via disable env.
-        const enable_matmul_f16 = blk: {
-            const t_env = env.trace();
-            if (t_env.disable_matmul_f16) break :blk false;
-            if (t_env.enable_matmul_f16) break :blk true;
-            break :blk self.matmulF16Probe(dev);
-        };
-
-        // Emit a single info log mirroring other feature self-tests.
-        // Example: "vk feature self-test: matmul_f16 probe OK" / "... failed"
-        const probe_log_once = struct {
-            var logged = false;
-        };
-        if (!probe_log_once.logged) {
-            probe_log_once.logged = true;
-            std.log.info("vk feature self-test: matmul_f16 probe {s}", .{if (enable_matmul_f16) "OK" else "failed"});
-        }
-
-        if (enable_matmul_f16) {
+        // Load only the matrix families requested by the resolved device profile.
+        if (dev.kernel.matmul_f16 orelse dev.fp16) {
             loaded_count += self.loadMatmulF16Pipelines(dev);
         }
 
         // f32 mat-mat pipelines.
         // Prefer the exact vendored family that matches the current device path:
         // coopmat1 -> scalar/fp16 -> scalar/fp32.
-        const enable_matmul_f32 = blk: {
-            const t_env = env.trace();
-            if (t_env.disable_matmul_f32) break :blk false;
-            if (t_env.enable_matmul_f32) break :blk true;
-            break :blk self.matmulF32Probe(dev);
-        };
-
-        // Emit a single info log mirroring other feature self-tests.
-        const f32_probe_log_once = struct {
-            var logged = false;
-        };
-        if (!f32_probe_log_once.logged) {
-            f32_probe_log_once.logged = true;
-            std.log.info("vk feature self-test: matmul_f32_f32 probe {s}", .{if (enable_matmul_f32) "OK" else "failed"});
-        }
-
-        if (enable_matmul_f32) {
+        if (dev.kernel.matmul_f32) {
             var base_cm2_buf: [96]u8 = undefined;
             var base_cm1_buf: [96]u8 = undefined;
             var base_fp32_buf: [96]u8 = undefined;
@@ -3966,115 +4027,11 @@ pub const PipelineRegistry = struct {
             const name: []const u8 = std.mem.sliceTo(&dev.properties.device_name, 0);
             std.log.debug("  Device: {s}", .{name});
         }
-        std.log.debug("  Subgroup size: {}", .{base_subgroup_size});
+        std.log.debug("  Subgroup size: {}", .{dev.subgroup_size});
 
         _ = vkd; // Will be used for more shader loading
 
         self.initialized = true;
-    }
-
-    /// Lightweight self-test: attempts to create a matmul_f16 pipeline and destroys it.
-    /// Returns true if creation succeeds, false otherwise. No dispatch is executed.
-    fn matmulF16Probe(self: *PipelineRegistry, dev: *device_mod.VkDevice) bool {
-        if (dev.getShader("matmul_f16") == null) return false;
-
-        // Use small-variant params; no specialization constants needed.
-        const wg_denoms = matmulVariantWgDenoms(.small);
-        const alignment_val = matmulVariantAlignment(.small);
-
-        var tmp = pipeline.VkPipeline{
-            .name = "matmul_f16_probe",
-            .push_constant_size = @sizeOf(push_constants.MatMatPushConstants),
-            .parameter_count = 3,
-            .wg_denoms = wg_denoms,
-            .alignment = alignment_val,
-        };
-
-        var spec = shader.SpecializationConstants.init(self.allocator);
-        defer spec.deinit();
-
-        const res = pipeline.create_pipeline_by_name(
-            dev,
-            &tmp,
-            "matmul_f16",
-            3,
-            @sizeOf(push_constants.MatMatPushConstants),
-            wg_denoms,
-            spec,
-            alignment_val,
-            false,
-            false,
-            0,
-            self.allocator,
-        );
-        if (res) |_| {
-            pipeline.destroy_pipeline(dev, &tmp);
-            return true;
-        } else |_| {
-            return false;
-        }
-    }
-
-    /// Probe for vendored F32 GEMM shader family.
-    /// Returns true if the selected vendor shader exists and can be compiled into a pipeline.
-    fn matmulF32Probe(self: *PipelineRegistry, dev: *device_mod.VkDevice) bool {
-        var base_cm2_buf: [96]u8 = undefined;
-        var base_cm1_buf: [96]u8 = undefined;
-        var base_fp32_buf: [96]u8 = undefined;
-        var aligned_cm2_buf: [128]u8 = undefined;
-        var aligned_cm1_buf: [128]u8 = undefined;
-        var aligned_fp32_buf: [128]u8 = undefined;
-        const family = resolveVendorF32MatmulShaderNames(dev, base_cm2_buf[0..], base_cm1_buf[0..], base_fp32_buf[0..], aligned_cm2_buf[0..], aligned_cm1_buf[0..], aligned_fp32_buf[0..]) orelse return false;
-
-        const variant: shader.PipelineVariant = if (matmulVariantEnabled(dev, .f32, .small))
-            .small
-        else if (matmulVariantEnabled(dev, .f32, .medium))
-            .medium
-        else if (matmulVariantEnabled(dev, .f32, .large))
-            .large
-        else
-            return false;
-
-        const wg_denoms = matmulVariantWgDenoms(variant);
-        const alignment_val = matmulVariantAlignment(variant);
-
-        var tmp = pipeline.VkPipeline{
-            .name = "matmul_f32_f32_probe",
-            .push_constant_size = @sizeOf(push_constants.MatMatPushConstants),
-            .parameter_count = 3,
-            .wg_denoms = wg_denoms,
-            .alignment = alignment_val,
-        };
-
-        var spec = buildVendorF32MatmulSpec(self.allocator, dev, family, variant) catch |err| {
-            std.log.debug("Failed to build probe specialization for shader '{s}': {s}", .{ family.base, @errorName(err) });
-            return false;
-        };
-        defer spec.deinit();
-
-        const require_full_subgroups = family.kind == .cm1;
-        const probe_required_subgroup_size: u32 = if (family.kind == .cm1) (cm1SubgroupSize(dev) orelse 0) else 0;
-
-        const res = pipeline.create_pipeline_by_name(
-            dev,
-            &tmp,
-            family.base,
-            3,
-            @sizeOf(push_constants.MatMatPushConstants),
-            wg_denoms,
-            spec,
-            alignment_val,
-            false,
-            require_full_subgroups,
-            probe_required_subgroup_size,
-            self.allocator,
-        );
-        if (res) |_| {
-            pipeline.destroy_pipeline(dev, &tmp);
-            return true;
-        } else |_| {
-            return false;
-        }
     }
 
     /// Load shaders from a directory on disk
@@ -4394,32 +4351,49 @@ test "RMS subgroup pipeline falls back to the regular module when unavailable" {
     );
 }
 
-test "RMS subgroup reduction matches vendor device predicate" {
-    try std.testing.expect(rmsNormSubgroupsSupported(constants.VK_VENDOR_ID_INTEL, true, true));
-    try std.testing.expect(rmsNormSubgroupsSupported(constants.VK_VENDOR_ID_NVIDIA, true, true));
-    try std.testing.expect(rmsNormSubgroupsSupported(constants.VK_VENDOR_ID_AMD, true, true));
-    try std.testing.expect(!rmsNormSubgroupsSupported(0x5143, true, true));
-    try std.testing.expect(!rmsNormSubgroupsSupported(constants.VK_VENDOR_ID_INTEL, true, false));
+test "RMS subgroup reduction respects capabilities and profile" {
+    var dev = device_mod.VkDevice.init(std.testing.allocator, 0);
+    dev.subgroup_arithmetic = true;
+    try std.testing.expect(!rmsNormSubgroupsSupported(&dev));
+    dev.subgroup_require_full_support = true;
+    dev.kernel.rms_backends = .{ .base = true, .subgroup = true };
+    try std.testing.expect(rmsNormSubgroupsSupported(&dev));
+    dev.kernel.rms_backends = .{ .base = true };
+    try std.testing.expect(!rmsNormSubgroupsSupported(&dev));
+    dev.kernel.rms_backends = .{ .subgroup = true };
+    dev.subgroup_arithmetic = false;
+    try std.testing.expect(!rmsNormSubgroupsSupported(&dev));
 }
 
-test "RMS block specialization matches vendor IDs and Qualcomm unroll policy" {
+test "RMS block specialization follows subgroup capability, not driver ID" {
     var registry = PipelineRegistry.init(std.testing.allocator, null);
     defer registry.deinit();
     var dev = try std.testing.allocator.create(device_mod.VkDevice);
     defer std.testing.allocator.destroy(dev);
     dev.* = undefined;
+    dev.kernel = .{};
     dev.driver_id = .intel_proprietary_windows;
+    dev.subgroup_arithmetic = true;
 
     var spec = try registry.buildStaticPipelineSpecialization(dev, .{ .rms_norm_block_size = 256 });
     defer spec.deinit();
     try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 256, 1 }, spec.values.items);
 
     dev.driver_id = .qualcomm_proprietary;
-    var qualcomm_spec = try registry.buildStaticPipelineSpecialization(dev, .{ .rms_norm_block_size = 128 });
-    defer qualcomm_spec.deinit();
-    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 128, 0 }, qualcomm_spec.values.items);
+    dev.subgroup_arithmetic = false;
+    var no_subgroup_spec = try registry.buildStaticPipelineSpecialization(dev, .{ .rms_norm_block_size = 128 });
+    defer no_subgroup_spec.deinit();
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 128, 0 }, no_subgroup_spec.values.items);
+
+    dev.subgroup_arithmetic = true;
+    dev.kernel.rms_unroll = false;
+    var override_spec = try registry.buildStaticPipelineSpecialization(dev, .{ .rms_norm_block_size = 128 });
+    defer override_spec.deinit();
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 128, 0 }, override_spec.values.items);
+    dev.kernel.rms_unroll = null;
 
     dev.driver_id = .nvidia_proprietary;
+    dev.subgroup_arithmetic = true;
     var mul_spec = try registry.buildStaticPipelineSpecialization(dev, .{ .rms_norm_mul_block_size = 512 });
     defer mul_spec.deinit();
     try std.testing.expectEqualSlices(u32, &.{ 0, 1, 0, 512, 1 }, mul_spec.values.items);
@@ -4500,47 +4474,87 @@ test "Q8_1 matvec source-type gating matches vendor families" {
     try std.testing.expect(!supportsQ8_1MatVecSrcType(.iq2_xs));
 }
 
-test "mulMatVecTuning uses vendor q8_1 row multipliers" {
+test "mulMatVecTuning profile widths respect shader and device limits" {
+    var dev = device_mod.VkDevice.init(std.testing.allocator, 0);
+    dev.subgroup_arithmetic = true;
+    dev.subgroup_require_full_support = true;
+    dev.subgroup_size_control = true;
+    dev.subgroup_required_size_stages_compute = true;
+    dev.subgroup_min_size = 8;
+    dev.subgroup_max_size = 32;
+    dev.max_workgroup_size_log2 = 8;
+    dev.kernel = .{ .simd = 8, .mmvq_simd = 32, .mmvq_id_rows = 2, .matvec_wg = .large, .matvec_backends = .{ .subgroup = true } };
+    const plain = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f32, 1024, 1024, false, .{}).?;
+    try std.testing.expectEqual(8, plain.required_subgroup_size);
+    try std.testing.expectEqual(32, plain.wg_size);
+    const kq = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .f32, 1024, 1024, false, .{}).?;
+    try std.testing.expectEqual(16, kq.required_subgroup_size);
+    const id = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .q8_1, 1024, 1024, true, .{}).?;
+    try std.testing.expectEqual(32, id.required_subgroup_size);
+    try std.testing.expectEqual(2, id.rows_per_shader);
+    dev.kernel.matvec_simd = 64;
+    try std.testing.expectEqual(16, preferredWidth(&dev, dev.kernel.matvec_simd, 8, 16));
+    dev.kernel.matvec_backends = .base_only;
+    try std.testing.expect(!PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .f32, 1024, 1024, false, .{}).?.use_subgroup_shader);
+}
+
+test "mulMatVecTuning uses identical row multipliers for identical capabilities" {
     var dev = device_mod.VkDevice.init(std.testing.allocator, 0);
     dev.vendor_id = constants.VK_VENDOR_ID_NVIDIA;
-    dev.architecture = .NVIDIA_AMPERE;
+    dev.subgroup_require_full_support = true;
     dev.subgroup_arithmetic = true;
     dev.subgroup_size = 32;
     dev.subgroup_size_control = false;
     dev.subgroup_min_size = 32;
     dev.subgroup_max_size = 32;
     dev.max_workgroup_size_log2 = 8;
+    dev.kernel.matvec_backends = .{ .subgroup = true };
 
-    const q4_f16 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f16, 4096, 4096, false) orelse return error.TestUnexpectedResult;
+    const q4_f16 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f16, 4096, 4096, false, .{}) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 2), q4_f16.rows_per_shader);
 
-    const q4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, false) orelse return error.TestUnexpectedResult;
+    const q4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, false, .{}) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 1), q4_q8_1.rows_per_shader);
 
-    const q2k_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q2_k, .q8_1, 4096, 4096, false) orelse return error.TestUnexpectedResult;
+    const q2k_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q2_k, .q8_1, 4096, 4096, false, .{}) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 2), q2k_q8_1.rows_per_shader);
 
-    const q4k_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .q8_1, 4096, 4096, false) orelse return error.TestUnexpectedResult;
+    const q4k_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .q8_1, 4096, 4096, false, .{}) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 1), q4k_q8_1.rows_per_shader);
 
-    const q4_id_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, true) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u32, 4), q4_id_q8_1.rows_per_shader);
+    const q4_id_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, true, .{}) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), q4_id_q8_1.rows_per_shader);
 
-    const q4_id_f16 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f16, 4096, 4096, true) orelse return error.TestUnexpectedResult;
+    dev.kernel.mmvq_id_four_rows = true;
+    const q4_id_q8_1_four = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, true, .{}) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 4), q4_id_q8_1_four.rows_per_shader);
+
+    const q4_id_f16 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f16, 4096, 4096, true, .{}) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 2), q4_id_f16.rows_per_shader);
 
     dev.vendor_id = constants.VK_VENDOR_ID_AMD;
-    dev.architecture = .AMD_RDNA3;
-    const rdna3_id_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .q8_1, 4096, 4096, true) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u32, 4), rdna3_id_q8_1.rows_per_shader);
-    const rdna3_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .q8_1, 4096, 4096, false) orelse return error.TestUnexpectedResult;
+    const amd_id_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .q8_1, 4096, 4096, true, .{}) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 4), amd_id_q8_1.rows_per_shader);
+    dev.kernel.mmvq_id_four_rows = false;
+    const amd_id_q8_1_default = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .q8_1, 4096, 4096, true, .{}) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), amd_id_q8_1_default.rows_per_shader);
+    dev.kernel.mmvq_id_four_rows = true;
+    const rdna3_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .q8_1, 4096, 4096, false, .{}) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 1), rdna3_q8_1.rows_per_shader);
+
+    // Explicit call-site overrides take precedence over profile defaults.
+    const rdna3_id_def = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .q8_1, 4096, 4096, true, .{ .wg_mode = .large, .rows_mode = .default_rows }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), rdna3_id_def.rows_per_shader);
+    try std.testing.expectEqual(@as(u32, 128), rdna3_id_def.wg_size);
+    const rdna3_id_sg = PipelineRegistry.mulMatVecTuning(&dev, .q4_k, .q8_1, 4096, 4096, true, .{ .wg_mode = .subgroup, .rows_mode = .four_rows }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 4), rdna3_id_sg.rows_per_shader);
+    try std.testing.expectEqual(@as(u32, 32), rdna3_id_sg.wg_size);
 }
 
-test "mulMatVecTuning keeps Intel q8_1 multiplier parity" {
+test "mulMatVecTuning selects legal widths on variable and fixed subgroups" {
     var dev = device_mod.VkDevice.init(std.testing.allocator, 0);
     dev.vendor_id = constants.VK_VENDOR_ID_INTEL;
-    dev.architecture = .INTEL_OTHER;
+    dev.subgroup_require_full_support = true;
     dev.subgroup_arithmetic = true;
     dev.subgroup_size = 32;
     dev.subgroup_size_control = true;
@@ -4548,34 +4562,34 @@ test "mulMatVecTuning keeps Intel q8_1 multiplier parity" {
     dev.subgroup_min_size = 16;
     dev.subgroup_max_size = 32;
     dev.max_workgroup_size_log2 = 8;
+    dev.kernel.matvec_backends = .{ .subgroup = true };
 
-    const q4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, false) orelse return error.TestUnexpectedResult;
+    const q4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, false, .{}) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 2), q4_q8_1.rows_per_shader);
     try std.testing.expectEqual(@as(u32, 16), q4_q8_1.required_subgroup_size);
 
-    const q4_id_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, true) orelse return error.TestUnexpectedResult;
+    const q4_id_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, true, .{}) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 2), q4_id_q8_1.rows_per_shader);
 
-    const q4_f16 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f16, 4096, 4096, false) orelse return error.TestUnexpectedResult;
+    const q4_f16 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .f16, 4096, 4096, false, .{}) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 4), q4_f16.rows_per_shader);
 
     // Without compute stage support for required_subgroup_size, fall back instead of pinning.
     dev.subgroup_required_size_stages_compute = false;
-    const no_pin = PipelineRegistry.mulMatVecTuning(&dev, .mxfp4, .q8_1, 4096, 4096, false) orelse return error.TestUnexpectedResult;
+    const no_pin = PipelineRegistry.mulMatVecTuning(&dev, .mxfp4, .q8_1, 4096, 4096, false, .{}) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!no_pin.use_subgroup_shader);
     try std.testing.expectEqual(@as(u32, 0), no_pin.required_subgroup_size);
 
     // q8_1 MXFP4 uses subgroup_size_int (not use_16) on subgroup_size=8 devices.
     dev.vendor_id = constants.VK_VENDOR_ID_NVIDIA;
-    dev.architecture = .NVIDIA_PASCAL;
     dev.subgroup_size = 8;
     dev.subgroup_size_control = false;
     dev.subgroup_min_size = 8;
     dev.subgroup_max_size = 8;
-    const mxfp4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .mxfp4, .q8_1, 4096, 4096, false) orelse return error.TestUnexpectedResult;
+    const mxfp4_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .mxfp4, .q8_1, 4096, 4096, false, .{}) orelse return error.TestUnexpectedResult;
     try std.testing.expect(mxfp4_q8_1.use_subgroup_shader);
     try std.testing.expectEqual(@as(u32, 8), mxfp4_q8_1.wg_size);
-    const pascal_id_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, true) orelse return error.TestUnexpectedResult;
+    const pascal_id_q8_1 = PipelineRegistry.mulMatVecTuning(&dev, .q4_0, .q8_1, 4096, 4096, true, .{}) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 1), pascal_id_q8_1.rows_per_shader);
 }
 
@@ -4744,7 +4758,7 @@ test "PipelineRegistry binary lookup returns add_f16 when loaded" {
     try std.testing.expect(reg.getPipelineForBinaryOp(.add, .f16, .f16, .f16) == reg.pipelines.pipeline_add_f16.?);
 }
 
-test "pipeline_registry: clearMulMatVecDynamic clears cached pipelines" {
+test "registry: clearMulMatVecDynamic clears cached pipelines" {
     const allocator = std.testing.allocator;
     var reg = PipelineRegistry.init(allocator, null);
     defer reg.deinit();
@@ -4760,29 +4774,28 @@ test "pipeline_registry: clearMulMatVecDynamic clears cached pipelines" {
     try std.testing.expectEqual(@as(usize, 0), reg.dynamic_pipelines.mul_mat_vec.count());
 }
 
-test "pipeline_registry: Q6_K guard only forces base shader for Q6_K" {
+test "registry: profile selects base matvec shader globally or per quant type" {
     const allocator = std.testing.allocator;
     var dev = device_mod.VkDevice.init(allocator, 0);
     defer dev.deinit();
 
-    dev.force_matvec_q6k_base = true;
-    try std.testing.expect(PipelineRegistry.shouldForceMatVecBase(&dev, .q6_k, false));
-    try std.testing.expect(!PipelineRegistry.shouldForceMatVecBase(&dev, .q4_0, false));
-    try std.testing.expect(!PipelineRegistry.shouldForceMatVecBase(&dev, .q4_k, false));
-    try std.testing.expect(PipelineRegistry.shouldForceMatVecBase(&dev, .q4_0, true));
-
-    dev.force_matvec_q6k_base = false;
-    dev.force_matvec_base = true;
-    try std.testing.expect(PipelineRegistry.shouldForceMatVecBase(&dev, .q4_0, false));
+    dev.kernel.matvec_backends = .base_only;
+    try std.testing.expect(PipelineRegistry.shouldForceMatVecBase(&dev, .q4_k));
+    dev.kernel.matvec_backends = .all;
+    try std.testing.expect(!PipelineRegistry.shouldForceMatVecBase(&dev, .q6_k));
+    dev.kernel.matvec_base_types = device_profiles.QuantTypeMask.bit(.q6_k);
+    try std.testing.expect(PipelineRegistry.shouldForceMatVecBase(&dev, .q6_k));
+    try std.testing.expect(!PipelineRegistry.shouldForceMatVecBase(&dev, .q4_k));
 }
 
-test "pipeline_registry: resolveVendorMatmulShaderPair falls back to scalar when only one variant has cm1" {
+test "registry: resolveVendorMatmulShaderPair falls back to scalar when only one variant has cm1" {
     const allocator = std.testing.allocator;
     var dev = device_mod.VkDevice.init(allocator, 0);
     defer dev.deinit();
 
     dev.coopmat_support = true;
     dev.fp16 = true;
+    dev.kernel.matmul_backends = .all;
     const Lookup = struct {
         fn call(_: *const device_mod.VkDevice, name: []const u8) bool {
             return std.mem.eql(u8, name, "matmul_f32_f32_cm1") or
@@ -4814,12 +4827,13 @@ test "pipeline_registry: resolveVendorMatmulShaderPair falls back to scalar when
     try std.testing.expectEqualStrings("matmul_f32_f32_aligned", pair.aligned);
 }
 
-test "pipeline_registry: resolveVendorMatmulShaderPair prefers cm2 and gates bf16 on coopmat2_bf16_support" {
+test "registry: resolveVendorMatmulShaderPair prefers cm2 and gates bf16 on coopmat2_bf16_support" {
     const allocator = std.testing.allocator;
     var dev = device_mod.VkDevice.init(allocator, 0);
     defer dev.deinit();
 
     dev.coopmat2 = true;
+    dev.kernel.matmul_backends = .all;
     dev.coopmat2_bf16_support = false;
     dev.coopmat_support = true;
     dev.coopmat_bf16_support = true;
@@ -4870,7 +4884,51 @@ test "pipeline_registry: resolveVendorMatmulShaderPair prefers cm2 and gates bf1
     try std.testing.expectEqualStrings("matmul_bf16_aligned_cm2", cm2_pair.aligned);
 }
 
-test "pipeline_registry: coopmat2 tile specs match dense, quant, and quant_id layouts" {
+test "registry: explicit matmul profile selects its cooperative matrix family" {
+    var dev = device_mod.VkDevice.init(std.testing.allocator, 0);
+    defer dev.deinit();
+    dev.coopmat2 = true;
+    dev.coopmat_support = true;
+    dev.fp16 = true;
+
+    const Lookup = struct {
+        fn call(_: *const device_mod.VkDevice, name: []const u8) bool {
+            return std.mem.eql(u8, name, "matmul_f32_f32_cm1") or
+                std.mem.eql(u8, name, "matmul_f32_f32");
+        }
+    };
+    var cm2_buf: [128]u8 = undefined;
+    var cm1_buf: [128]u8 = undefined;
+    var fp32_buf: [128]u8 = undefined;
+
+    dev.kernel.matmul_backends = .{ .cm1 = true };
+    const cm1 = PipelineRegistry.resolveVendorMatmulShaderNameFull(
+        &dev,
+        "matmul_f32_f32",
+        &cm2_buf,
+        &cm1_buf,
+        &fp32_buf,
+        true,
+        true,
+        Lookup.call,
+    ) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(PipelineRegistry.VendorF32MatmulKind.cm1, cm1.kind);
+
+    dev.kernel.matmul_backends = .{ .cm2 = true };
+    const cm2_strict = PipelineRegistry.resolveVendorMatmulShaderNameFull(
+        &dev,
+        "matmul_f32_f32",
+        &cm2_buf,
+        &cm1_buf,
+        &fp32_buf,
+        true,
+        true,
+        Lookup.call,
+    );
+    try std.testing.expect(cm2_strict == null);
+}
+
+test "registry: coopmat2 tile specs match dense, quant, and quant_id layouts" {
     const allocator = std.testing.allocator;
 
     try std.testing.expectEqual([3]u32{ 32, 64, 1 }, PipelineRegistry.coopmat2WgDenoms(.small, .quant));
@@ -4891,7 +4949,7 @@ test "pipeline_registry: coopmat2 tile specs match dense, quant, and quant_id la
     try std.testing.expectEqualSlices(u32, &.{ 256, 128, 128, 32, 1, 32 }, qid_large.data());
 }
 
-test "pipeline_registry: lazy matmul_f16 and matmul_id attempted masks are idempotent" {
+test "registry: lazy matmul_f16 and matmul_id attempted masks are idempotent" {
     const allocator = std.testing.allocator;
     var reg = PipelineRegistry.init(allocator, null);
     defer reg.deinit();
@@ -4926,7 +4984,17 @@ test "pipeline_registry: lazy matmul_f16 and matmul_id attempted masks are idemp
     try std.testing.expect(!reg.matmul_id_attempted[1][mxfp4_idx]);
 }
 
-test "pipeline_registry: packed dynamic key layouts match bit shifts" {
+test "registry: Q8_1 quantizer cache key follows selected shader mode" {
+    try std.testing.expect(try PipelineRegistry.selectQ8_1QuantizeSubgroup(.all, true, true));
+    try std.testing.expect(!(try PipelineRegistry.selectQ8_1QuantizeSubgroup(.all, true, false)));
+    try std.testing.expect(!(try PipelineRegistry.selectQ8_1QuantizeSubgroup(.base_only, true, true)));
+    try std.testing.expectError(
+        error.ShaderNotFound,
+        PipelineRegistry.selectQ8_1QuantizeSubgroup(.{ .subgroup = true }, false, true),
+    );
+}
+
+test "registry: packed dynamic key layouts match bit shifts" {
     try std.testing.expectEqual((@as(u32, 5) << 2) | 2, topkMoePipelineKey(5, .late_softmax));
     try std.testing.expectEqual((@as(u64, 17) << 32) | 9, solveTriPipelineKey(17, 9));
 
@@ -4962,7 +5030,7 @@ test "pipeline_registry: packed dynamic key layouts match bit shifts" {
     try std.testing.expectEqual((@as(u64, 1) << 33) | (@as(u64, 1) << 32) | 32, q8_key);
 }
 
-test "pipeline_registry: resolveFlashAttnShader selects cm1, f16acc, and scalar fallbacks" {
+test "registry: resolveFlashAttnShader selects cm1, f16acc, and scalar fallbacks" {
     const hasAll = struct {
         fn call(_: *const device_mod.VkDevice, _: []const u8) bool {
             return true;
@@ -4974,6 +5042,8 @@ test "pipeline_registry: resolveFlashAttnShader selects cm1, f16acc, and scalar 
     dev.subgroup_size = 32;
     dev.coopmat1_fa_support = true;
     dev.coopmat_support_16x16x16_f16acc = true;
+    dev.kernel.flash_attn_backends = .{ .scalar = true, .cm1 = true };
+    dev.kernel.flash_attn_f16acc = null;
 
     const cm1_f16acc = resolveFlashAttnShader(&dev, .f16, 64, 64, 16, false, hasAll).?;
     try std.testing.expectEqualStrings("flash_attn_f32_f16_f16_f16acc_cm1", cm1_f16acc.shader_name);
@@ -4996,13 +5066,25 @@ test "pipeline_registry: resolveFlashAttnShader selects cm1, f16acc, and scalar 
     try std.testing.expect(!decode_scalar.use_cm1 and !decode_scalar.use_f16acc);
     try std.testing.expectEqual(@as(u32, 1), decode_scalar.br);
 
+    // A CM1-only profile is strict: decode cannot silently use scalar.
+    dev.kernel.flash_attn_backends = .{ .cm1 = true };
+    try std.testing.expect(resolveFlashAttnShader(&dev, .f16, 64, 64, 1, true, hasAll) == null);
+
+    // With both backends allowed, unavailable CM1 f16acc can fall back to scalar.
+    dev.kernel.flash_attn_backends = .all;
+    dev.kernel.flash_attn_f16acc = true;
+    dev.coopmat_support_16x16x16_f16acc = false;
+    const scalar_f16acc = resolveFlashAttnShader(&dev, .f16, 64, 64, 16, false, hasAll).?;
+    try std.testing.expectEqualStrings("flash_attn_f32_f16_f16_f16acc", scalar_f16acc.shader_name);
+    try std.testing.expect(!scalar_f16acc.use_cm1 and scalar_f16acc.use_f16acc);
+
     // Unsupported KV type / non-multiple-of-16 head dim rejected cleanly.
     try std.testing.expect(resolveFlashAttnShader(&dev, .q4_0, 64, 64, 16, false, hasAll) == null);
     try std.testing.expect(resolveFlashAttnShader(&dev, .f16, 48, 48, 16, false, hasAll) != null);
     try std.testing.expect(resolveFlashAttnShader(&dev, .f16, 40, 40, 16, false, hasAll) == null);
 }
 
-test "PipelineRegistry shouldUseMatmulF16Acc matches vendor rules" {
+test "PipelineRegistry f16acc is profile-controlled and capability-limited" {
     var dev = device_mod.VkDevice.init(std.testing.allocator, 0);
     dev.fp16 = true;
 
@@ -5011,6 +5093,8 @@ test "PipelineRegistry shouldUseMatmulF16Acc matches vendor rules" {
     try std.testing.expect(!PipelineRegistry.shouldUseMatmulF16Acc(&dev, .bf16, .bf16, true));
     try std.testing.expect(!PipelineRegistry.shouldUseMatmulF16Acc(&dev, .q4_k, .q8_1, true));
     try std.testing.expect(!PipelineRegistry.shouldUseMatmulF16Acc(&dev, .q4_k, .bf16, true));
+    try std.testing.expect(!PipelineRegistry.shouldUseMatmulF16Acc(&dev, .f16, .f16, true));
+    dev.kernel.matmul_f16acc = null;
 
     // Scalar device with fp16 enables f16acc for f16 and quant.
     try std.testing.expect(PipelineRegistry.shouldUseMatmulF16Acc(&dev, .f16, .f16, true));
@@ -5043,6 +5127,7 @@ test "PipelineRegistry f16acc lookup prefers f16acc slot and falls back cleanly"
     dev.fp16 = true;
     dev.coopmat_support = true;
     dev.coopmat_acc_f16_support = true;
+    dev.kernel.matmul_f16acc = null;
 
     var reg = PipelineRegistry.init(allocator, &dev);
     defer reg.deinit();
@@ -5079,94 +5164,44 @@ test "PipelineRegistry applyQuantizedMatmulBk sets BK=32 only for non-cm2 quanti
     try std.testing.expectEqual(@as(u32, 32), quant_spec.values.items[3]);
 }
 
-test "PipelineRegistry cm1 subgroup sizing is capability-based and enables q5_k cm1" {
+test "PipelineRegistry cm1 width uses the smallest supported size unless overridden" {
     const allocator = std.testing.allocator;
-    const alwaysHasShader = struct {
-        fn has(_: *const device_mod.VkDevice, _: []const u8) bool {
-            return true;
-        }
-    }.has;
-
     var dev = device_mod.VkDevice.init(allocator, 0);
     dev.coopmat_support = true;
     dev.coopmat_m = 8;
     dev.coopmat_n = 8;
-    dev.coopmat_k = 16;
-    dev.fp16 = true;
     dev.subgroup_size = 32;
     dev.subgroup_min_size = 8;
     dev.subgroup_max_size = 32;
     dev.subgroup_size_control = true;
     dev.subgroup_required_size_stages_compute = true;
-
-    // [8..32] + 8x8 coopmat picks SIMD8 (smallest legal power-of-2 width).
-    try std.testing.expectEqual(@as(?u32, 8), PipelineRegistry.cm1SubgroupSize(&dev));
-
-    var cm2_buf: [160]u8 = undefined;
-    var cm1_buf: [160]u8 = undefined;
-    var fp32_buf: [160]u8 = undefined;
-    const resolved_sg8 = PipelineRegistry.resolveVendorMatmulShaderNameFull(&dev, "matmul_q5_k_f32_aligned", &cm2_buf, &cm1_buf, &fp32_buf, false, true, alwaysHasShader) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(PipelineRegistry.VendorF32MatmulKind.cm1, resolved_sg8.kind);
-    try std.testing.expectEqualStrings("matmul_q5_k_f32_aligned_cm1", resolved_sg8.name);
-
-    const family: PipelineRegistry.VendorMatmulShaderNames = .{ .kind = .cm1, .base = "matmul_q5_k_f32_cm1", .aligned = "matmul_q5_k_f32_aligned_cm1" };
-    var spec_s = try PipelineRegistry.buildVendorF32MatmulSpec(allocator, &dev, family, .small);
-    defer spec_s.deinit();
-    try std.testing.expectEqualSlices(u32, &.{ 32, 32, 32, 16, 8, 32, 2, 8, 8, 16, 8 }, spec_s.values.items);
-
-    var spec_m = try PipelineRegistry.buildVendorF32MatmulSpec(allocator, &dev, family, .medium);
-    defer spec_m.deinit();
-    try std.testing.expectEqual(@as(u32, 8), spec_m.values.items[4]);
-    try std.testing.expectEqual(@as(u32, 32), spec_m.values.items[5]);
-    try std.testing.expectEqual(@as(u32, 8), spec_m.values.items[10]);
-
-    var spec_l = try PipelineRegistry.buildVendorF32MatmulSpec(allocator, &dev, family, .large);
-    defer spec_l.deinit();
-    try std.testing.expectEqual(@as(u32, 16), spec_l.values.items[4]);
-    try std.testing.expectEqual(@as(u32, 64), spec_l.values.items[5]);
-    try std.testing.expectEqual(@as(u32, 8), spec_l.values.items[10]);
-
-    // [16..32] (Xe2) or 16x16 coopmat picks SIMD16.
-    dev.subgroup_min_size = 16;
-    try std.testing.expectEqual(@as(?u32, 16), PipelineRegistry.cm1SubgroupSize(&dev));
-    var spec_s16 = try PipelineRegistry.buildVendorF32MatmulSpec(allocator, &dev, family, .small);
-    defer spec_s16.deinit();
-    try std.testing.expectEqualSlices(u32, &.{ 64, 32, 32, 16, 16, 16, 2, 8, 8, 16, 16 }, spec_s16.values.items);
-
-    dev.subgroup_min_size = 8;
-    dev.coopmat_n = 16;
-    try std.testing.expectEqual(@as(?u32, 16), PipelineRegistry.cm1SubgroupSize(&dev));
-    dev.coopmat_n = 8;
-
-    // Fixed wave32/wave64 devices stay unpinned at default subgroup_size.
-    dev.subgroup_min_size = 32;
-    try std.testing.expectEqual(@as(?u32, null), PipelineRegistry.cm1SubgroupSize(&dev));
-    dev.subgroup_min_size = 8;
-    dev.coopmat_m = 32;
-    try std.testing.expectEqual(@as(?u32, null), PipelineRegistry.cm1SubgroupSize(&dev));
-    dev.coopmat_m = 8;
+    try std.testing.expectEqual(@as(u32, 8), cm1SubgroupSize(&dev));
+    dev.kernel.cm1_simd = 8;
+    try std.testing.expectEqual(@as(u32, 8), cm1SubgroupSize(&dev));
+    dev.coopmat_m = 16;
+    try std.testing.expectEqual(@as(u32, 16), cm1SubgroupSize(&dev));
+    dev.kernel.cm1_simd = 16;
+    try std.testing.expectEqual(@as(u32, 16), cm1SubgroupSize(&dev));
     dev.subgroup_size_control = false;
-    try std.testing.expectEqual(@as(?u32, null), PipelineRegistry.cm1SubgroupSize(&dev));
-
-    // warptileSmallStandard matches vendor BLOCK_SIZE/WM scaling for subgroup_size=16.
-    var small16 = try shader.SpecializationConstants.warptileSmallStandard(allocator, 16, 8, 8, 16);
-    defer small16.deinit();
-    try std.testing.expectEqualSlices(u32, &.{ 32, 32, 32, 16, 16, 32, 2, 8, 8, 16, 16 }, small16.values.items);
+    try std.testing.expectEqual(@as(u32, 32), cm1SubgroupSize(&dev));
 }
 
-test "PipelineRegistry selectMulMatFromGroup caps large tile on cm1 SIMD8 devices" {
-    var dev: device_mod.VkDevice = undefined;
+test "PipelineRegistry uses medium tiles for minimum-size CM1 subgroups" {
+    var dev = device_mod.VkDevice.init(std.testing.allocator, 0);
+    defer dev.deinit();
     dev.subgroup_size_control = true;
     dev.subgroup_size = 32;
     dev.subgroup_min_size = 8;
     dev.subgroup_max_size = 32;
     dev.subgroup_required_size_stages_compute = true;
+    dev.coopmat_support = true;
     dev.subgroup_require_full_support = true;
     dev.coopmat_m = 8;
     dev.coopmat_n = 8;
 
     var med_cm1: pipeline.VkPipeline = .{
         .name = "matmul_q4_k_f32_cm1",
+        .is_cm1 = true,
         .is_cm2 = false,
         .push_constant_size = 0,
         .parameter_count = 0,
@@ -5183,6 +5218,7 @@ test "PipelineRegistry selectMulMatFromGroup caps large tile on cm1 SIMD8 device
     };
     var large_pip: pipeline.VkPipeline = .{
         .name = "matmul_q4_k_f32_cm1",
+        .is_cm1 = true,
         .is_cm2 = false,
         .push_constant_size = 0,
         .parameter_count = 0,
@@ -5191,6 +5227,7 @@ test "PipelineRegistry selectMulMatFromGroup caps large tile on cm1 SIMD8 device
     };
     var small_pip: pipeline.VkPipeline = .{
         .name = "matmul_q4_k_f32_cm1",
+        .is_cm1 = true,
         .is_cm2 = false,
         .push_constant_size = 0,
         .parameter_count = 0,
@@ -5206,6 +5243,10 @@ test "PipelineRegistry selectMulMatFromGroup caps large tile on cm1 SIMD8 device
     const mp_cm1: pipeline.VkMatmulPipeline = .{ .s = &small_pip, .m = &med_cm1, .l = &large_pip };
     try std.testing.expectEqual(@as(?*pipeline.VkPipeline, &med_cm1), reg.selectMulMatFromGroup(&mp_cm1, 2048, 512, 2048));
 
+    dev.kernel.cm1_simd = 16;
+    try std.testing.expectEqual(@as(?*pipeline.VkPipeline, &large_pip), reg.selectMulMatFromGroup(&mp_cm1, 2048, 512, 2048));
+    dev.kernel.cm1_simd = null;
+
     // Scalar pipelines keep large tile selection.
     const mp_scalar: pipeline.VkMatmulPipeline = .{ .s = &small_pip, .m = &med_scalar, .l = &large_pip };
     try std.testing.expectEqual(@as(?*pipeline.VkPipeline, &large_pip), reg.selectMulMatFromGroup(&mp_scalar, 2048, 512, 2048));
@@ -5213,4 +5254,105 @@ test "PipelineRegistry selectMulMatFromGroup caps large tile on cm1 SIMD8 device
     // Fixed wave32/Xe2 devices keep large tile selection.
     dev.subgroup_min_size = 16;
     try std.testing.expectEqual(@as(?*pipeline.VkPipeline, &large_pip), reg.selectMulMatFromGroup(&mp_cm1, 2048, 512, 2048));
+}
+
+test "PipelineRegistry configured matmul tile falls back for unsupported shapes" {
+    var dev = device_mod.VkDevice.init(std.testing.allocator, 0);
+    defer dev.deinit();
+    dev.kernel.matmul_tile = .small;
+
+    var small: pipeline.VkPipeline = .{
+        .name = "small",
+        .is_cm2 = false,
+        .push_constant_size = 0,
+        .parameter_count = 0,
+        .wg_denoms = .{ 32, 32, 1 },
+        .alignment = 32,
+    };
+    var medium: pipeline.VkPipeline = .{
+        .name = "medium",
+        .is_cm2 = false,
+        .push_constant_size = 0,
+        .parameter_count = 0,
+        .wg_denoms = .{ 64, 64, 1 },
+        .alignment = 64,
+    };
+    var large: pipeline.VkPipeline = .{
+        .name = "large",
+        .is_cm2 = false,
+        .push_constant_size = 0,
+        .parameter_count = 0,
+        .wg_denoms = .{ 128, 128, 1 },
+        .alignment = 128,
+    };
+    const group: pipeline.VkMatmulPipeline = .{ .s = &small, .m = &medium, .l = &large };
+
+    try std.testing.expectEqual(@as(?*pipeline.VkPipeline, &medium), PipelineRegistry.preferredTile(&dev, &group, 97, 35, 2048));
+    try std.testing.expectEqual(@as(?*pipeline.VkPipeline, &small), PipelineRegistry.preferredTile(&dev, &group, 96, 64, 2048));
+}
+
+test "PipelineRegistry static embedded shader honors profile alias" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var dev = device_mod.VkDevice.init(allocator, 0);
+    defer dev.deinit();
+
+    const shader_name = try allocator.dupe(u8, "replacement_add_f32");
+    const shader_bytes = try allocator.dupe(u8, "profile shader bytes");
+    try dev.external_shaders.put(allocator, shader_name, .{ .name = shader_name, .data = shader_bytes });
+
+    const requested_name = "add_f32";
+    const override = &dev.kernel.shader_overrides[0];
+    @memcpy(override.key[0..requested_name.len], requested_name);
+    @memcpy(override.value[0..shader_name.len], shader_name);
+    override.key_len = @intCast(requested_name.len);
+    override.value_len = @intCast(shader_name.len);
+    dev.kernel.shader_override_count = 1;
+
+    const selected = PipelineRegistry.resolveStaticShaderData(&dev, .embedded, requested_name).?;
+    try std.testing.expectEqualStrings(shader_name, selected.name);
+}
+
+test "PipelineRegistry resolved device shader overrides precede availability selection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var dev = device_mod.VkDevice.init(allocator, 0);
+    defer dev.deinit();
+    dev.float_controls_rte_fp16 = true;
+
+    const register = struct {
+        fn call(device: *device_mod.VkDevice, a: std.mem.Allocator, name: []const u8) !void {
+            const owned_name = try a.dupe(u8, name);
+            const bytes = try a.dupe(u8, "shader bytes");
+            try device.external_shaders.put(a, owned_name, .{ .name = owned_name, .data = bytes });
+        }
+    }.call;
+    try register(&dev, allocator, "base_rte");
+    try register(&dev, allocator, "base_replacement");
+    try register(&dev, allocator, "rte_replacement");
+
+    const names: ResolvedShaderNames = .{ .base = "base", .rte = "base_rte" };
+    try std.testing.expectEqualStrings("base_rte", PipelineRegistry.resolveDeviceShaderName(&dev, names).?);
+
+    // An explicit base mapping wins even if the RTE variant is available and
+    // the original base shader is not present.
+    var override = &dev.kernel.shader_overrides[0];
+    @memcpy(override.key[0..4], "base");
+    @memcpy(override.value[0..16], "base_replacement");
+    override.key_len = 4;
+    override.value_len = 16;
+    dev.kernel.shader_override_count = 1;
+    try std.testing.expectEqualStrings("base_replacement", PipelineRegistry.resolveDeviceShaderName(&dev, names).?);
+
+    // RTE mappings are also resolved before availability checks.
+    dev.kernel.shader_override_count = 0;
+    override = &dev.kernel.shader_overrides[0];
+    @memcpy(override.key[0..8], "base_rte");
+    @memcpy(override.value[0..15], "rte_replacement");
+    override.key_len = 8;
+    override.value_len = 15;
+    dev.kernel.shader_override_count = 1;
+    try std.testing.expectEqualStrings("rte_replacement", PipelineRegistry.resolveDeviceShaderName(&dev, names).?);
 }

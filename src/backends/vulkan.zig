@@ -14,6 +14,7 @@ pub const vk = @import("vulkan/core/vk.zig");
 pub const env = @import("vulkan/env.zig");
 
 // Device management domain
+pub const device_profiles = @import("vulkan/device/profiles.zig");
 pub const instance = @import("vulkan/device/instance.zig");
 pub const device = @import("vulkan/device/device.zig");
 pub const device_init = @import("vulkan/device/device_init.zig");
@@ -28,7 +29,7 @@ pub const transfer = @import("vulkan/memory/transfer.zig");
 
 // Pipeline & shader domain
 pub const pipeline = @import("vulkan/pipeline/pipeline.zig");
-pub const pipeline_registry = @import("vulkan/pipeline/pipeline_registry.zig");
+pub const pipeline_registry = @import("vulkan/pipeline/registry.zig");
 pub const shader = @import("vulkan/pipeline/shader.zig");
 pub const descriptor = @import("vulkan/pipeline/descriptor.zig");
 pub const push_constants = @import("vulkan/pipeline/push_constants.zig");

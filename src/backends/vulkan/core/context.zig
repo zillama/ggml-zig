@@ -4,8 +4,7 @@
 const std = @import("std");
 const vk_mod = @import("vk.zig");
 const env = @import("../env.zig");
-const autotune_staging = @import("autotune_staging.zig");
-const autotune_gpu_mem = @import("autotune_gpu_mem.zig");
+const device_profiles = @import("../device/profiles.zig");
 const vk = vk_mod.vk;
 const device_mod = @import("../device/device.zig");
 const queue_mod = @import("../device/queue.zig");
@@ -56,41 +55,31 @@ pub const VkStagingMemset = struct {
     }
 };
 
-const StagingTune = autotune_staging.StagingTune;
-
 const ResolvedStagingConfig = struct {
     enable_parallel: bool,
     min_bytes: usize,
     max_threads: usize,
 };
 
-fn resolveMemcpyStagingConfig(tune: ?StagingTune) ResolvedStagingConfig {
-    const cfg = env.config();
-    const enable_parallel: bool = cfg.parallel_staging_memcpy orelse
-        (cfg.autotune and tune != null and tune.?.enable_memcpy_parallel);
-    const min_bytes: usize = @intCast(cfg.parallel_staging_min_bytes orelse
-        (if (cfg.autotune and tune != null) @as(u64, tune.?.min_bytes) else 8 * 1024 * 1024));
-    const max_threads_cfg: usize = @intCast(cfg.parallel_staging_max_threads orelse
-        (if (cfg.autotune and tune != null) @as(u64, tune.?.max_threads) else 8));
+fn resolveMemcpyStagingConfig(cfg: device_profiles.DeviceConfig) ResolvedStagingConfig {
+    const enable_parallel = cfg.parallel_staging_memcpy orelse false;
+    const min_bytes: usize = @intCast(cfg.parallel_staging_min_bytes orelse 8 * 1024 * 1024);
+    const max_threads_cfg: usize = @intCast(cfg.parallel_staging_max_threads orelse 8);
     const max_threads: usize = @min(@as(usize, 8), @max(@as(usize, 1), max_threads_cfg));
 
     return .{ .enable_parallel = enable_parallel, .min_bytes = min_bytes, .max_threads = max_threads };
 }
 
-fn resolveMemsetStagingConfig(tune: ?StagingTune) ResolvedStagingConfig {
-    const cfg = env.config();
-    const enable_parallel: bool = cfg.parallel_staging_memset orelse
-        (cfg.autotune and tune != null and tune.?.enable_memset_parallel);
-    const min_bytes: usize = @intCast(cfg.parallel_staging_min_bytes orelse
-        (if (cfg.autotune and tune != null) @as(u64, tune.?.min_bytes) else 8 * 1024 * 1024));
-    const max_threads_cfg: usize = @intCast(cfg.parallel_staging_max_threads orelse
-        (if (cfg.autotune and tune != null) @as(u64, tune.?.max_threads) else 8));
+fn resolveMemsetStagingConfig(cfg: device_profiles.DeviceConfig) ResolvedStagingConfig {
+    const enable_parallel = cfg.parallel_staging_memset orelse false;
+    const min_bytes: usize = @intCast(cfg.parallel_staging_min_bytes orelse 8 * 1024 * 1024);
+    const max_threads_cfg: usize = @intCast(cfg.parallel_staging_max_threads orelse 8);
     const max_threads: usize = @min(@as(usize, 8), @max(@as(usize, 1), max_threads_cfg));
     return .{ .enable_parallel = enable_parallel, .min_bytes = min_bytes, .max_threads = max_threads };
 }
 
-fn executeStagingMemcpyOps(tune: ?StagingTune, memcpys: []const VkStagingMemcpy) void {
-    const cfg = resolveMemcpyStagingConfig(tune);
+fn executeStagingMemcpyOps(memcpys: []const VkStagingMemcpy, vk_cfg: device_profiles.DeviceConfig) void {
+    const cfg = resolveMemcpyStagingConfig(vk_cfg);
     if (!cfg.enable_parallel or memcpys.len < 4) {
         for (memcpys) |op| op.execute();
         return;
@@ -143,8 +132,8 @@ fn executeStagingMemcpyOps(tune: ?StagingTune, memcpys: []const VkStagingMemcpy)
     }
 }
 
-fn executeStagingMemsetOps(tune: ?StagingTune, memsets: []const VkStagingMemset) void {
-    const cfg = resolveMemsetStagingConfig(tune);
+fn executeStagingMemsetOps(memsets: []const VkStagingMemset, vk_cfg: device_profiles.DeviceConfig) void {
+    const cfg = resolveMemsetStagingConfig(vk_cfg);
     if (!cfg.enable_parallel or memsets.len < 4) {
         for (memsets) |op| op.execute();
         return;
@@ -308,12 +297,6 @@ pub const VkContext = struct {
     out_memcpys: std.ArrayList(VkStagingMemcpy),
     memsets: std.ArrayList(VkStagingMemset),
 
-    // Optional, best-effort tuning for host-side staging operations.
-    // Only populated when GGML_VK_AUTOTUNE is set and the user hasn't
-    // explicitly configured the staging knobs via env vars.
-    staging_tune: ?StagingTune = null,
-    staging_tune_attempted: bool = false,
-
     // Command pool for recording and submitting commands
     p: ?*queue_mod.VkCommandPool = null,
 
@@ -323,6 +306,8 @@ pub const VkContext = struct {
 
     // Optional pointer to the owning device's queue mutex for per-device serialization.
     queue_api_mutex: ?*std.Io.Mutex = null,
+    // Per-device Vulkan config, set by the backend after device creation.
+    device_tuning: ?*const device_profiles.DeviceConfig = null,
 
     // Cached dispatch trace flags (updated once per graph compute).
     trace_descriptor_updates: bool = false,
@@ -337,8 +322,6 @@ pub const VkContext = struct {
             .out_memcpys = std.ArrayList(VkStagingMemcpy).empty,
             .memsets = std.ArrayList(VkStagingMemset).empty,
 
-            .staging_tune = null,
-            .staging_tune_attempted = false,
             .allocator = allocator,
         };
     }
@@ -922,50 +905,6 @@ pub fn ctx_begin(
     device: vk.Device,
     vkd: vk.DeviceWrapper,
 ) !void {
-    // Lazy staging tuning (needs a device for GPU upload bandwidth measurement).
-    if (!ctx.staging_tune_attempted) {
-        ctx.staging_tune_attempted = true;
-
-        const cfg = env.config();
-        const need_staging_tune = cfg.autotune and
-            !(cfg.parallel_staging_memcpy != null or cfg.parallel_staging_memset != null or
-                cfg.parallel_staging_min_bytes != null or cfg.parallel_staging_max_threads != null);
-
-        if (need_staging_tune) {
-            // CPU-side tune first.
-            var tuned = autotune_staging.autotune(ctx.allocator);
-
-            // Try GPU upload bandwidth to decide if parallel staging is worth it.
-            if (tuned != null) {
-                // Best-effort: locate the VkDevice struct backing this logical device.
-                if (device_mod.findDeviceByLogicalDevice(device)) |real_dev| {
-                    const gpu = try autotune_gpu_mem.autotune(real_dev, ctx.allocator);
-                    if (gpu) |g| {
-                        const cpu_bw = tuned.?.cpu_memcpy_bw_best_Bps;
-                        const gpu_up = g.upload_bw_Bps;
-
-                        // If GPU upload is very slow relative to CPU memcpy, CPU staging isn't the bottleneck;
-                        // be conservative to avoid chewing CPU.
-                        if (cpu_bw > 0 and gpu_up > 0 and (gpu_up / cpu_bw) < 0.25) {
-                            tuned.?.enable_memcpy_parallel = false;
-                            tuned.?.enable_memset_parallel = false;
-                            tuned.?.max_threads = 1;
-                            tuned.?.min_bytes = @max(tuned.?.min_bytes, 16 * 1024 * 1024);
-                        }
-                    }
-                }
-            }
-
-            if (tuned != null) {
-                ctx.staging_tune = tuned;
-                std.log.debug(
-                    "vk: autotune staging tune: enable={}, min_bytes={}, max_threads={}",
-                    .{ tuned.?.enable_memcpy_parallel, tuned.?.min_bytes, tuned.?.max_threads },
-                );
-            }
-        }
-    }
-
     // End any existing submission
     if (ctx.s != null) {
         try ctx_end(ctx, vkd);
@@ -991,7 +930,8 @@ pub fn ctx_begin(
 // Parameters:
 //   ctx: vk_context with accumulated staging operations
 pub fn execute_staging_memcpys(ctx: *VkContext) void {
-    executeStagingMemcpyOps(ctx.staging_tune, ctx.in_memcpys.items);
+    const cfg: device_profiles.DeviceConfig = if (ctx.device_tuning) |tuning| tuning.* else .{};
+    executeStagingMemcpyOps(ctx.in_memcpys.items, cfg);
     ctx.in_memcpys.clearRetainingCapacity();
 }
 
@@ -1006,14 +946,16 @@ pub fn execute_staging_memcpys(ctx: *VkContext) void {
 // Parameters:
 //   ctx: vk_context with accumulated memset operations
 pub fn execute_staging_memsets(ctx: *VkContext) void {
-    executeStagingMemsetOps(ctx.staging_tune, ctx.memsets.items);
+    const cfg: device_profiles.DeviceConfig = if (ctx.device_tuning) |tuning| tuning.* else .{};
+    executeStagingMemsetOps(ctx.memsets.items, cfg);
     ctx.memsets.clearRetainingCapacity();
 }
 
 // Staging order: input memcpys first, then memsets.
 pub fn execute_staging_inputs(ctx: *VkContext) void {
-    executeStagingMemcpyOps(ctx.staging_tune, ctx.in_memcpys.items);
-    executeStagingMemsetOps(ctx.staging_tune, ctx.memsets.items);
+    const cfg: device_profiles.DeviceConfig = if (ctx.device_tuning) |tuning| tuning.* else .{};
+    executeStagingMemcpyOps(ctx.in_memcpys.items, cfg);
+    executeStagingMemsetOps(ctx.memsets.items, cfg);
     ctx.in_memcpys.clearRetainingCapacity();
     ctx.memsets.clearRetainingCapacity();
 }
@@ -1029,7 +971,8 @@ pub fn execute_staging_inputs(ctx: *VkContext) void {
 // Parameters:
 //   ctx: vk_context with accumulated output staging operations
 pub fn execute_staging_output_memcpys(ctx: *VkContext) void {
-    executeStagingMemcpyOps(ctx.staging_tune, ctx.out_memcpys.items);
+    const cfg: device_profiles.DeviceConfig = if (ctx.device_tuning) |tuning| tuning.* else .{};
+    executeStagingMemcpyOps(ctx.out_memcpys.items, cfg);
     ctx.out_memcpys.clearRetainingCapacity();
 }
 
@@ -1141,65 +1084,19 @@ pub fn sync_compute_buffers(
 extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern fn unsetenv(name: [*:0]const u8) c_int;
 
-test "staging memcpy config uses AUTOTUNE tune when env unset" {
-    const a = std.testing.allocator;
-
-    const var_autotune = try a.dupeSentinel(u8, "GGML_VK_AUTOTUNE", 0);
-    defer a.free(var_autotune);
-    const var_memcpy = try a.dupeSentinel(u8, "GGML_VK_PARALLEL_STAGING_MEMCPY", 0);
-    defer a.free(var_memcpy);
-    const var_min_bytes = try a.dupeSentinel(u8, "GGML_VK_PARALLEL_STAGING_MIN_BYTES", 0);
-    defer a.free(var_min_bytes);
-    const var_max_threads = try a.dupeSentinel(u8, "GGML_VK_PARALLEL_STAGING_MAX_THREADS", 0);
-    defer a.free(var_max_threads);
-    const val_1 = try a.dupeSentinel(u8, "1", 0);
-    defer a.free(val_1);
-
-    defer _ = unsetenv(var_autotune.ptr);
-    defer _ = unsetenv(var_memcpy.ptr);
-    defer _ = unsetenv(var_min_bytes.ptr);
-    defer _ = unsetenv(var_max_threads.ptr);
-
-    _ = setenv(var_autotune.ptr, val_1.ptr, 1);
-
-    const tune: StagingTune = .{ .enable_memcpy_parallel = true, .enable_memset_parallel = false, .min_bytes = 1234, .max_threads = 7 };
-    const cfg = resolveMemcpyStagingConfig(tune);
-    try std.testing.expect(cfg.enable_parallel);
-    try std.testing.expectEqual(@as(usize, 1234), cfg.min_bytes);
-    try std.testing.expectEqual(@as(usize, 7), cfg.max_threads);
+test "staging memcpy config uses static defaults without benchmark tuning" {
+    const cfg = resolveMemcpyStagingConfig(.{});
+    try std.testing.expect(!cfg.enable_parallel);
+    try std.testing.expectEqual(@as(usize, 8 * 1024 * 1024), cfg.min_bytes);
+    try std.testing.expectEqual(@as(usize, 8), cfg.max_threads);
 }
 
-test "staging memcpy config env overrides AUTOTUNE tune" {
-    const a = std.testing.allocator;
-
-    const var_autotune = try a.dupeSentinel(u8, "GGML_VK_AUTOTUNE", 0);
-    defer a.free(var_autotune);
-    const var_memcpy = try a.dupeSentinel(u8, "GGML_VK_PARALLEL_STAGING_MEMCPY", 0);
-    defer a.free(var_memcpy);
-    const var_min_bytes = try a.dupeSentinel(u8, "GGML_VK_PARALLEL_STAGING_MIN_BYTES", 0);
-    defer a.free(var_min_bytes);
-    const var_max_threads = try a.dupeSentinel(u8, "GGML_VK_PARALLEL_STAGING_MAX_THREADS", 0);
-    defer a.free(var_max_threads);
-
-    const val_1 = try a.dupeSentinel(u8, "1", 0);
-    defer a.free(val_1);
-    const val_777 = try a.dupeSentinel(u8, "777", 0);
-    defer a.free(val_777);
-    const val_3 = try a.dupeSentinel(u8, "3", 0);
-    defer a.free(val_3);
-
-    defer _ = unsetenv(var_autotune.ptr);
-    defer _ = unsetenv(var_memcpy.ptr);
-    defer _ = unsetenv(var_min_bytes.ptr);
-    defer _ = unsetenv(var_max_threads.ptr);
-
-    _ = setenv(var_autotune.ptr, val_1.ptr, 1);
-    _ = setenv(var_memcpy.ptr, val_1.ptr, 1);
-    _ = setenv(var_min_bytes.ptr, val_777.ptr, 1);
-    _ = setenv(var_max_threads.ptr, val_3.ptr, 1);
-
-    const tune: StagingTune = .{ .enable_memcpy_parallel = false, .enable_memset_parallel = false, .min_bytes = 1234, .max_threads = 7 };
-    const cfg = resolveMemcpyStagingConfig(tune);
+test "staging memcpy config uses explicit device profile settings" {
+    const cfg = resolveMemcpyStagingConfig(.{
+        .parallel_staging_memcpy = true,
+        .parallel_staging_min_bytes = 777,
+        .parallel_staging_max_threads = 3,
+    });
     try std.testing.expect(cfg.enable_parallel);
     try std.testing.expectEqual(@as(usize, 777), cfg.min_bytes);
     try std.testing.expectEqual(@as(usize, 3), cfg.max_threads);

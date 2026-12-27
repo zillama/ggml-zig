@@ -7,10 +7,10 @@
 // - Runtime function pointer loading via vulkan-zig
 
 const std = @import("std");
+const profiles = @import("profiles.zig");
 const vk_mod = @import("../core/vk.zig");
 const vk = vk_mod.vk;
 const device_mod = @import("device.zig");
-const constants = @import("../core/constants.zig");
 const env = @import("../env.zig");
 const queue_mod = @import("queue.zig");
 const vendored_shaders = @import("../pipeline/shaders/embedded_vendored.zig");
@@ -36,6 +36,8 @@ pub const VkInstance = struct {
 
     /// Physical devices enumerated from the instance
     physical_devices: []vk.PhysicalDevice = &.{},
+    /// Owned by this instance until deinit; indices refer to the visible device list.
+    layer_rules: []profiles.LayerRule = &.{},
 
     /// Allocator for dynamic arrays
     allocator: std.mem.Allocator,
@@ -50,6 +52,7 @@ pub const VkInstance = struct {
     }
 
     pub fn deinit(self: *VkInstance) void {
+        self.allocator.free(self.layer_rules);
         self.device_indices.deinit(self.allocator);
         self.device_supports_membudget.deinit(self.allocator);
         if (self.physical_devices.len > 0) {
@@ -283,7 +286,7 @@ pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
     std.log.debug("ggml_vulkan: Found {} Vulkan devices:", .{instance.device_indices.items.len});
 
     // Check memory budget extension support for each device
-    for (instance.device_indices.items) |dev_idx| {
+    for (instance.device_indices.items, 0..) |dev_idx, visible_idx| {
         const phys_device = instance.physical_devices[dev_idx];
 
         // Enumerate device extensions
@@ -321,10 +324,39 @@ pub fn instanceInit(allocator: std.mem.Allocator) InstanceError!void {
         // Print device info
         const props = vki.getPhysicalDeviceProperties(phys_device);
         const name = std.mem.sliceTo(&props.device_name, 0);
-        std.log.info("ggml_vulkan: Device {}: {s} (type: {s})", .{ dev_idx, name, @tagName(props.device_type) });
+        std.log.info("ggml_vulkan: Device {}: {s} (type: {s}, physical: {})", .{ visible_idx, name, @tagName(props.device_type), dev_idx });
     }
 
+    if (env.config().split_layers) |spec| {
+        const n = instance.device_indices.items.len;
+        const identities = allocator.alloc(profiles.DeviceIdentity, n) catch return error.OutOfMemory;
+        defer allocator.free(identities);
+        for (instance.device_indices.items, 0..) |physical, i| {
+            const props = vki.getPhysicalDeviceProperties(instance.physical_devices[physical]);
+            const form: profiles.DeviceForm = if (props.device_type == .integrated_gpu) .igpu else .dgpu;
+            identities[i] = profiles.DeviceIdentity.fromIds(
+                i,
+                props.vendor_id,
+                props.device_id,
+                @fromBackingInt(@intCast(0)),
+                form,
+                false,
+                0,
+                0,
+            );
+        }
+        instance.layer_rules = profiles.parseLayers(allocator, spec, identities) catch |err| blk: {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            std.log.warn("GGML_VK_SPLIT_LAYERS ignored: {s} ({s})", .{ spec, @errorName(err) });
+            break :blk &.{};
+        };
+    }
     vk_instance_initialized = true;
+}
+
+pub fn manualLayerDevice(layer: u32) ?usize {
+    const inst = getInstance() orelse return null;
+    return profiles.deviceForLayer(inst.layer_rules, layer);
 }
 
 fn parseVisibleDevicesEnv(

@@ -274,43 +274,6 @@ pub fn selectMatmulPipeline(
 }
 
 // =============================================================================
-// Shader Subgroup Size Selection
-// =============================================================================
-
-// Returns recommended subgroup size for a given shader based on architecture.
-// Some shaders perform better with specific subgroup sizes on certain GPUs.
-
-pub const GpuArchitecture = enum {
-    unknown,
-    amd_gcn,
-    amd_rdna1,
-    amd_rdna2,
-    amd_rdna3,
-    nvidia_turing,
-    nvidia_ampere,
-    nvidia_ada,
-    intel_arc,
-    apple_m1,
-    apple_m2,
-    apple_m3,
-};
-
-// Returns 0 if no specific requirement, otherwise the recommended subgroup size
-pub fn getSubgroupSize(shader_name: []const u8, arch: GpuArchitecture) u32 {
-    _ = shader_name; // Some shaders have specific requirements
-
-    // Default subgroup sizes per architecture
-    return switch (arch) {
-        .amd_gcn => 64, // GCN always uses 64-wide wavefronts
-        .amd_rdna1, .amd_rdna2, .amd_rdna3 => 32, // RDNA prefers 32 (wave32)
-        .nvidia_turing, .nvidia_ampere, .nvidia_ada => 32, // NVIDIA uses 32-wide warps
-        .intel_arc => 16, // Intel Arc subgroup size
-        .apple_m1, .apple_m2, .apple_m3 => 32, // Apple GPU subgroup size
-        .unknown => 0, // Let driver decide
-    };
-}
-
-// =============================================================================
 // Specialization Constants
 // =============================================================================
 

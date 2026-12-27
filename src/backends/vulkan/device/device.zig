@@ -1,14 +1,16 @@
 const std = @import("std");
-const constants = @import("../core/constants.zig");
 const queue = @import("queue.zig");
 const vk_mod = @import("../core/vk.zig");
 const vk = vk_mod.vk;
 const ggml = @import("../../../ggml.zig");
-const pipeline_registry = @import("../pipeline/pipeline_registry.zig");
+const pipeline_registry = @import("../pipeline/registry.zig");
 const descriptor = @import("../pipeline/descriptor.zig");
 const vendored_shaders = @import("../pipeline/shaders/embedded_vendored.zig");
 const shader = @import("../pipeline/shader.zig");
 const suballocator_mod = @import("../memory/suballocator.zig");
+const env = @import("../env.zig");
+const device_profiles = @import("profiles.zig");
+const disk_cache = @import("../pipeline/cache.zig");
 
 // Refactor: Full port of vk_device_struct with Zig-native types.
 // TODO: The original struct has ~300 fields including all pipeline variants.
@@ -25,7 +27,6 @@ pub const VkDevice = struct {
 
     // -- Device properties --
     properties: vk.PhysicalDeviceProperties = undefined, // vk::PhysicalDeviceProperties
-    architecture: constants.VkDeviceArchitecture = .OTHER,
     vendor_id: u32 = 0, // VK_VENDOR_ID_*
     // Use 0 as "unknown/unset" since VK_DRIVER_ID values start at 1
     driver_id: vk.DriverId = @fromBackingInt(@intCast(0)), // vk::DriverId (default=unknown)
@@ -108,7 +109,6 @@ pub const VkDevice = struct {
     vulkan_memory_model: bool = false, // vulkanMemoryModel (Vulkan 1.2)
 
     // -- Fusion and optimization --
-    add_rms_fusion: bool = false, // !disable_fusion && subgroup_arithmetic
     partials_binding_alignment: u32 = 4, // max(4, minStorageBufferOffsetAlignment)
     disable_fusion: bool = false, // GGML_VK_DISABLE_FUSION
     disable_host_visible_vidmem: bool = false, // GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM
@@ -118,12 +118,6 @@ pub const VkDevice = struct {
     disable_split_k: bool = false, // GGML_VK_DISABLE_SPLIT_K
     force_split_k: u32 = 0, // GGML_VK_FORCE_SPLIT_K (0 = heuristic)
     trace_buffers: bool = false, // GGML_TRACE_BUFFERS (cached at device init)
-
-    // -- Matvec correctness guard --
-    // If set, force non-subgroup mul_mat_vec shaders for this device (or only Q6_K).
-    force_matvec_base: bool = false,
-    force_matvec_q6k_base: bool = false,
-    matvec_q6k_self_tested: bool = false,
 
     // If set, disable the permuted-0213 fastpath (mul_mat_vec_p021*). This is a
     // correctness fallback: on some stacks the p021 kernel can miscompile or
@@ -135,9 +129,6 @@ pub const VkDevice = struct {
     integer_dot_product_4x8_signed_accelerated: bool = false,
     integer_dot_product_4x8_unsigned_accelerated: bool = false,
     integer_dot_product_4x8_mixed_accelerated: bool = false,
-
-    // -- MMVQ mode: 0=default, 1=force, -1=disable --
-    mmvq_mode: i32 = 0,
 
     // -- Workgroup and dispatch limits (0 = unknown/unset for unit-test mocks) --
     max_workgroup_size_log2: u32 = 10, // floor(log2(maxComputeWorkGroupInvocations))
@@ -156,6 +147,11 @@ pub const VkDevice = struct {
     queue_api_mutex: std.Io.Mutex = .init,
     suballocator: suballocator_mod.MemorySuballocator = undefined,
     pipeline_cache: vk.PipelineCache = .null_handle,
+    pipeline_cache_dirty: bool = false,
+    pipeline_cache_generation: u64 = 0,
+    // String fields borrow the process environment, never the profile decode buffer.
+    tuning: device_profiles.DeviceConfig = .{},
+    kernel: device_profiles.Kernel = .{},
     pipeline_cache_mutex: std.Io.Mutex = .init,
 
     // -- Cooperative matrix support --
@@ -208,6 +204,8 @@ pub const VkDevice = struct {
     // Vendored shader registry (global process-wide cache, shared across devices).
     shader_registry: ?*const vendored_shaders.VendoredShaderRegistry = null,
     shader_registry_initialized: bool = false,
+    external_shaders: std.StringHashMapUnmanaged(shader.ShaderData) = .empty,
+    profile_shaders_loaded: bool = false,
 
     // NOTE: Pipeline storage, sync_staging buffer, buffer_type, pinned_memory vectors
     // are omitted for now - will be added as pipeline/buffer modules are ported.
@@ -386,6 +384,7 @@ pub const VkDevice = struct {
             }
 
             if (self.pipeline_cache != .null_handle) {
+                self.savePipelineCacheToDisk(vkd);
                 vkd.destroyPipelineCache(self.device, self.pipeline_cache, null);
                 self.pipeline_cache = .null_handle;
             }
@@ -405,7 +404,70 @@ pub const VkDevice = struct {
         } else {
             self.suballocator.deinit(null, .null_handle);
         }
+        var external = self.external_shaders.iterator();
+        while (external.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.data);
+        }
+        self.external_shaders.deinit(self.allocator);
         self.* = undefined;
+    }
+
+    fn savePipelineCacheToDisk(self: *VkDevice, vkd: vk.DeviceWrapper) void {
+        if (self.pipeline_cache == .null_handle) return;
+        if (self.tuning.disable_pipeline_cache_disk) return;
+        std.Io.Threaded.mutexLockUncancelable(&self.pipeline_cache_mutex);
+        if (!self.pipeline_cache_dirty) {
+            std.Io.Threaded.mutexUnlock(&self.pipeline_cache_mutex);
+            return;
+        }
+        const cache_dir = disk_cache.resolveCacheDir(self.allocator, null) orelse {
+            std.Io.Threaded.mutexUnlock(&self.pipeline_cache_mutex);
+            return;
+        };
+        defer self.allocator.free(cache_dir);
+
+        var key_buf: [96]u8 = undefined;
+        const key = disk_cache.formatDeviceCacheKey(&key_buf, .{
+            .vendor_id = self.vendor_id,
+            .device_id = self.properties.device_id,
+            .driver_version = self.properties.driver_version,
+            .has_device_uuid = self.has_device_uuid,
+            .device_uuid = self.device_uuid,
+        });
+        if (key.len == 0) {
+            std.Io.Threaded.mutexUnlock(&self.pipeline_cache_mutex);
+            return;
+        }
+
+        var name_buf: [128]u8 = undefined;
+        const filename = std.fmt.bufPrint(&name_buf, "vk_pipe_{s}.bin", .{key}) catch {
+            std.Io.Threaded.mutexUnlock(&self.pipeline_cache_mutex);
+            return;
+        };
+
+        const cache_generation = self.pipeline_cache_generation;
+        const data = vkd.getPipelineCacheDataAlloc(self.device, self.pipeline_cache, self.allocator) catch |err| {
+            std.Io.Threaded.mutexUnlock(&self.pipeline_cache_mutex);
+            std.log.debug("ggml_vulkan: getPipelineCacheDataAlloc failed for {s}: {s}", .{ filename, @errorName(err) });
+            return;
+        };
+        std.Io.Threaded.mutexUnlock(&self.pipeline_cache_mutex);
+        defer self.allocator.free(data);
+
+        if (data.len == 0 or data.len > disk_cache.max_pipeline_bytes) {
+            std.log.debug("ggml_vulkan: skipping pipeline cache persist for {s}: size={d}", .{ filename, data.len });
+            return;
+        }
+        disk_cache.writeCacheFileAtomic(cache_dir, filename, data) catch |err| {
+            std.log.debug("ggml_vulkan: failed to persist pipeline cache {s}: {s}", .{ filename, @errorName(err) });
+            return;
+        };
+        std.Io.Threaded.mutexLockUncancelable(&self.pipeline_cache_mutex);
+        if (self.pipeline_cache_generation == cache_generation) {
+            self.pipeline_cache_dirty = false;
+        }
+        std.Io.Threaded.mutexUnlock(&self.pipeline_cache_mutex);
     }
 
     /// Initialize the compile-time embedded vendored shader registry for this device.
@@ -418,9 +480,32 @@ pub const VkDevice = struct {
         self.shader_registry_initialized = true;
     }
 
+    /// Load profile-selected SPIR-V files before pipeline construction.
+    /// Overrides must preserve the selected pipeline's descriptor, push-constant,
+    /// and specialization ABI. SPIR-V structure is validated here; Vulkan validates capabilities.
+    pub fn loadProfileShaderPaths(self: *VkDevice) !void {
+        if (self.profile_shaders_loaded) return;
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        const io = threaded.io();
+        for (self.kernel.shader_paths[0..self.kernel.shader_path_count]) |entry| {
+            if (entry.path_len == 0) continue;
+            const name = entry.key[0..entry.key_len];
+            const path = entry.path[0..entry.path_len];
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(disk_cache.max_pipeline_bytes));
+            errdefer self.allocator.free(bytes);
+            const data = shader.ShaderData{ .name = name, .data = bytes };
+            try data.isValidSpirV();
+            const owned_name = try self.allocator.dupe(u8, name);
+            errdefer self.allocator.free(owned_name);
+            try self.external_shaders.put(self.allocator, owned_name, .{ .name = owned_name, .data = bytes });
+        }
+        self.profile_shaders_loaded = true;
+    }
+
     /// Get a shader by name from vendored shader registry
     /// Returns shader.ShaderData compatible with pipeline creation
     pub fn getShader(self: *const VkDevice, name: []const u8) ?shader.ShaderData {
+        if (self.external_shaders.get(name)) |external| return external;
         const shader_data = vendored_shaders.getShader(self.shader_registry, name) orelse return null;
 
         // Convert vendored_shaders.ShaderData -> pipeline/shader.zig ShaderData
@@ -430,6 +515,13 @@ pub const VkDevice = struct {
             .data = shader_data.data,
             .entrypoint = shader_data.entrypoint,
         };
+    }
+
+    /// MMVQ uses packed signed 4x8 integer dot products. Keep the fast path
+    /// disabled unless Vulkan reports an accelerated signed or mixed mode.
+    pub fn supportsMmvqIntegerDot(self: *const VkDevice) bool {
+        return self.integer_dot_product and
+            (self.integer_dot_product_4x8_signed_accelerated or self.integer_dot_product_4x8_mixed_accelerated);
     }
 };
 
@@ -543,17 +635,6 @@ pub fn setDevice(idx: usize, device: *VkDevice) void {
 /// Get the number of initialized devices
 pub fn getDeviceCount() usize {
     return vk_devices_count;
-}
-
-/// Find a device by its logical VkDevice handle.
-/// Returns null if not found.
-pub fn findDeviceByLogicalDevice(handle: vk.Device) ?*VkDevice {
-    if (handle == .null_handle) return null;
-    for (0..vk_devices_count) |i| {
-        const dev = vk_devices_storage[i] orelse continue;
-        if (dev.device == handle) return dev;
-    }
-    return null;
 }
 
 /// Cleanup all cached devices

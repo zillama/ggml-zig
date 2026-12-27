@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const layer_split = @import("../../core/layer_split.zig");
+const layer_split = @import("../../memory/layer_split.zig");
 
 test "layer_split: parseFixedSplitSpec integer counts" {
     const allocator = std.testing.allocator;

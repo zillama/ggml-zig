@@ -25,9 +25,9 @@ const push_constants = h.push_constants;
 const graph = h.graph;
 const device_mod = h.device_mod;
 const pipeline = h.pipeline;
+const pipeline_registry = h.pipeline_registry;
 const OpError = h.OpError;
 const dispatchCpy = @import("tensor.zig").dispatchCpy;
-const constants = @import("../../core/constants.zig");
 const utils = @import("../../utils.zig");
 
 const toVkType = h.toVkType;
@@ -41,10 +41,12 @@ const calcStandardElements = h.calcStandardElements;
 const getPipelineForMulMat = h.getPipelineForMulMat;
 const getPipelineForMulMatId = h.getPipelineForMulMatId;
 const getPipelineForMulMatVec = h.getPipelineForMulMatVec;
+const getPipelineForMulMatVecWithOverride = h.getPipelineForMulMatVecWithOverride;
 const getPipelineForCopy = h.getPipelineForCopy;
 const getPipelineForCopyTensors = h.getPipelineForCopyTensors;
 const getPipelineForQuantizeQ8_1 = h.getPipelineForQuantizeQ8_1;
 const getPipelineForMulMatVecId = h.getPipelineForMulMatVecId;
+const getPipelineForMulMatVecIdWithOverride = h.getPipelineForMulMatVecIdWithOverride;
 const getPipelineForMulMatVecP021 = h.getPipelineForMulMatVecP021;
 const getPipelineForMulMatVecNC = h.getPipelineForMulMatVecNC;
 const getBufferInfo = h.getBufferInfo;
@@ -741,7 +743,32 @@ fn matVecNcDispatchElements(ne01: i64, ne03: i64, ne12: i64) [3]u32 {
     };
 }
 
+const device_profiles = @import("../../device/profiles.zig");
 const supportsQ8_1MatVecSrcType = ops.supportsQ8_1MatVecSrcType;
+
+fn mmvqLegal(dev: *const device_mod.VkDevice, src0_type: ops.GgmlType, k: u32) bool {
+    return dev.supportsMmvqIntegerDot() and supportsQ8_1MatVecSrcType(src0_type) and
+        k != 0 and k % src0_type.blockSize() == 0 and k % ops.GgmlType.q8_1.blockSize() == 0;
+}
+
+// Profile-controlled Q8_1 vector path with optional per-dtype and batch gates.
+fn canTryMmvq(dev: *const device_mod.VkDevice, m: u32, n: u32, k: u32, src0_type: ops.GgmlType) bool {
+    if (m == 0 or n == 0 or !mmvqLegal(dev, src0_type, k) or !dev.kernel.mmvq_types.has(src0_type)) return false;
+    const shape_types = if (n == 1) dev.kernel.mmvq_n1_types else dev.kernel.mmvq_batch_types;
+    if (!shape_types.has(src0_type)) return false;
+    if (dev.kernel.mmvq_max_m) |max_m| {
+        if (m > max_m) return false;
+    }
+    if (dev.kernel.mmvq_max_k) |max_k| {
+        if (k > max_k) return false;
+    }
+    if (dev.kernel.mmvq_batch_override and n > 1) return true;
+    if (n < (dev.kernel.mmvq_min_n orelse 0)) return false;
+    if (m < (dev.kernel.mmvq_min_m orelse 0)) return false;
+    if (dev.kernel.mmvq_always_types.has(src0_type)) return true;
+    if (k < (dev.kernel.mmvq_min_k orelse 0)) return false;
+    return true;
+}
 
 fn shouldUseMmvq(
     dev: *const device_mod.VkDevice,
@@ -750,51 +777,7 @@ fn shouldUseMmvq(
     k: u32,
     src0_type: ops.GgmlType,
 ) bool {
-    if (dev.mmvq_mode == 1) return true;
-    if (dev.mmvq_mode == -1) return false;
-
-    if (dev.vendor_id == constants.VK_VENDOR_ID_ARM) return false;
-    // q6_k only has 2-byte alignment; vendor enables MMVQ for q6_k only on Intel.
-    if (src0_type == .q6_k and dev.vendor_id != constants.VK_VENDOR_ID_INTEL) return false;
-    if (n > 1) return true;
-
-    switch (dev.vendor_id) {
-        constants.VK_VENDOR_ID_NVIDIA => {
-            if (src0_type == .q2_k or src0_type == .q3_k) {
-                return true;
-            }
-            if (k <= 4096) return false;
-
-            return switch (src0_type) {
-                .mxfp4, .q8_0 => dev.architecture == .NVIDIA_PASCAL,
-                else => true,
-            };
-        },
-        constants.VK_VENDOR_ID_AMD => {
-            if (k < 2048) return false;
-
-            return switch (src0_type) {
-                .q8_0 => dev.architecture == .AMD_GCN,
-                else => true,
-            };
-        },
-        constants.VK_VENDOR_ID_INTEL => {
-            if (dev.driver_id == .intel_proprietary_windows) {
-                return false;
-            }
-            if (k < 2048) return false;
-
-            return switch (src0_type) {
-                .q4_0, .q5_1, .iq4_xs => false,
-                else => true,
-            };
-        },
-        constants.VK_VENDOR_ID_QUALCOMM => return false,
-        else => {
-            _ = m;
-            return true;
-        },
-    }
+    return canTryMmvq(dev, m, n, k, src0_type);
 }
 
 fn shouldUseMulMatVecIdPath(
@@ -831,9 +814,7 @@ fn shouldUseMulMatIdQuantizeY(
     // `ggml_vk_mul_mat_id_q_f16` quantize_y gate, with an extra row-alignment
     // guard so the current contiguous Q8_1 scratch layout stays well-defined.
     const q8_1_block_size: i64 = @intCast(ops.GgmlType.q8_1.blockSize());
-    _ = m;
-
-    return dev.integer_dot_product and
+    return canTryMmvq(dev, m, @intCast(src1.dims[2]), @intCast(src1.dims[0]), src0_type) and
         src0_type != .bf16 and
         src1_type == .f32 and
         dst_type == .f32 and
@@ -851,10 +832,8 @@ fn shouldUseMulMatVecIdQuantizeY(
     src1: *const graph.GgmlTensor,
     src1_type: ops.GgmlType,
 ) bool {
-    // `ggml_vk_mul_mat_vec_id_q_f16` quantize_y gate.
+    // Quantize only when explicitly selected and the Q8_1 dispatch is legal.
     return src1_type == .f32 and
-        supportsQ8_1MatVecSrcType(src0_type) and
-        dev.integer_dot_product and
         @constCast(src1).is_contiguous() and
         isDim01ContiguousTensor(src1) and
         @mod(src1.dims[0] * src1.dims[1], 4) == 0 and
@@ -1387,6 +1366,7 @@ fn dispatchMulMatNoMSplit(
         if (src0_type == .f16 and src1_type == .f32 and dst_type == .f32 and
             !dev.disable_p021 and
             !ctx.trace.disable_p021 and
+            !dev.kernel.p021_backends.isEmpty() and
             p021_check.shouldUseP021(s0, s1))
         {
             // DEBUG: Log KQ matmul using P021 path
@@ -1902,20 +1882,22 @@ fn dispatchMulMatNoMSplit(
         else
             1;
 
+        if (src1_type == .q8_1 and (use_nc_path or dst_type != .f32 or !s1.is_contiguous() or
+            !mmvqLegal(dev, src0_type, @intCast(ne10)))) return OpError.NoPipeline;
         var effective_src1_type = src1_type;
-        const can_try_mmvq = !use_nc_path and
+        const can_q8_1_base = !use_nc_path and
             global_buf_ctx != null and
             src1_type == .f32 and
             dst_type == .f32 and
             s1.is_contiguous() and
-            dev.integer_dot_product and
+            canTryMmvq(dev, @intCast(ne01), @intCast(ne11), @intCast(ne10), src0_type) and
             q8_1X4SupportsElements(tensorNElements(s1)) and
-            @mod(ne11 * ne10, 4) == 0 and
-            shouldUseMmvq(dev, @intCast(ne01), @intCast(ne11), @intCast(ne10), src0_type);
+            @mod(ne11 * ne10, 4) == 0;
+        const can_try_mmvq = can_q8_1_base and shouldUseMmvq(dev, @intCast(ne01), @intCast(ne11), @intCast(ne10), src0_type);
         var cached_q8_vec_pip: ?*pipeline.VkPipeline = null;
         var cached_q8_quant_pip: ?*pipeline.VkPipeline = null;
         if (can_try_mmvq) {
-            const probed_vec = getPipelineForMulMatVec(ctx, src0_type, .q8_1, dst_type, n_cols_for_pipeline, @intCast(ne0), @intCast(ne00));
+            const probed_vec = getPipelineForMulMatVecWithOverride(ctx, src0_type, .q8_1, dst_type, n_cols_for_pipeline, @intCast(ne0), @intCast(ne00), .{});
             if (probed_vec != null) {
                 if (getPipelineForQuantizeQ8_1(ctx)) |probed_quant| {
                     effective_src1_type = .q8_1;
@@ -1933,7 +1915,7 @@ fn dispatchMulMatNoMSplit(
         else if (cached_q8_vec_pip) |p|
             p
         else
-            getPipelineForMulMatVec(ctx, src0_type, effective_src1_type, dst_type, n_cols_for_pipeline, @intCast(ne0), @intCast(ne00)) orelse {
+            getPipelineForMulMatVecWithOverride(ctx, src0_type, effective_src1_type, dst_type, n_cols_for_pipeline, @intCast(ne0), @intCast(ne00), .{}) orelse {
                 std.debug.print("ERROR: getMulMatVec returned null! src0_type={} src1_type={} dst_type={} n_cols_requested={}\n", .{ src0_type, effective_src1_type, dst_type, n_cols_for_pipeline });
                 return OpError.NoPipeline;
             };
@@ -2087,12 +2069,11 @@ fn dispatchMulMatNoMSplit(
             use_scratch = staged_any or copy_back_dst;
         }
 
-        if (!use_nc_path and effective_src1_type == .q8_1 and global_buf_ctx != null) {
+        if (cached_q8_quant_pip) |q8_pip| {
             recordMatVecRegularQ8_1QuantizedY();
 
             s1_temp = makeContigScratchAsType(s1, .Q8_1);
             const scratch_size: u64 = @intCast(s1_temp.nbytes());
-            const q8_pip = cached_q8_quant_pip orelse getPipelineForQuantizeQ8_1(ctx) orelse return OpError.NoPipeline;
             const s1_src_info = s1_buf;
             const s1_src_size: u64 = @intCast(s1.nbytes());
             const reuse_q8_1 = canReusePreallocYQ8_1(ctx, s1, s1_src_info, s1_src_size, scratch_size, q8_pip);
@@ -3519,7 +3500,8 @@ fn dispatchMulMatVecId(
     const ne20 = dst.dims[0];
     const ne21 = dst.dims[1];
 
-    if (nei1 != 1) return OpError.NoPipeline;
+    if (nei1 != 1 or dst_type != .f32) return OpError.NoPipeline;
+    if (src1_type == .q8_1 and !mmvqLegal(dev, src0_type, @intCast(ne10))) return OpError.NoPipeline;
 
     var effective_s0: *graph.GgmlTensor = s0;
     var effective_src0_buf: ?vk.DescriptorBufferInfo = null;
@@ -3544,12 +3526,24 @@ fn dispatchMulMatVecId(
         effective_src0_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
     }
 
-    const quantize_y = shouldUseMulMatVecIdQuantizeY(dev, src0_type, @intCast(ne01), s1, src1_type);
+    const can_q8_1_id = src1_type == .f32 and
+        canTryMmvq(dev, @intCast(ne01), @intCast(s1.dims[2]), @intCast(ne10), src0_type) and
+        @constCast(s1).is_contiguous() and
+        isDim01ContiguousTensor(s1) and
+        @mod(s1.dims[0] * s1.dims[1], 4) == 0 and
+        q8_1X4SupportsElements(tensorNElements(s1));
+    const wants_quantize_y = can_q8_1_id and shouldUseMulMatVecIdQuantizeY(dev, src0_type, @intCast(ne01), s1, src1_type);
 
+    const q8_quant = if (wants_quantize_y) getPipelineForQuantizeQ8_1(ctx) else null;
+    const q8_vec = if (q8_quant != null)
+        getPipelineForMulMatVecIdWithOverride(ctx, src0_type, .q8_1, dst_type, @intCast(ne20), @intCast(ne00), .{})
+    else
+        null;
+    const quantize_y = q8_vec != null;
     if (quantize_y) {
         var scratch_s1 = makeContigScratchAsType(s1, .Q8_1);
         const scratch_size: u64 = @intCast(scratch_s1.nbytes());
-        const q8_pip = getPipelineForQuantizeQ8_1(ctx) orelse return OpError.NoPipeline;
+        const q8_pip = q8_quant.?;
         const s1_src_info = getBufferInfo(s1, dev);
         const s1_src_size: u64 = @intCast(s1.nbytes());
         const reuse_q8_1 = canReusePreallocYQ8_1(ctx, s1, s1_src_info, s1_src_size, scratch_size, q8_pip);
@@ -3570,7 +3564,7 @@ fn dispatchMulMatVecId(
         effective_src1_buf = descriptorInfoFromSubbuffer(scratch_buf, 0, scratch_size);
     }
 
-    const p = getPipelineForMulMatVecId(ctx, src0_type, effective_src1_type, dst_type, @intCast(ne20), @intCast(ne00)) orelse
+    const p = q8_vec orelse getPipelineForMulMatVecIdWithOverride(ctx, src0_type, effective_src1_type, dst_type, @intCast(ne20), @intCast(ne00), .{}) orelse
         return OpError.NoPipeline;
 
     const src1_type_size = getTypeSize(effective_src1_type);
@@ -3977,57 +3971,95 @@ test "shouldUseMulMatVecIdPath rejects unsupported Q8_1 source family" {
     try testing.expect(!shouldUseMulMatVecIdPath(src0, src1, ids, .bf16, .q8_1, .f32, 0));
 }
 
-test "shouldUseMmvq honors explicit mode overrides" {
-    var dev: device_mod.VkDevice = undefined;
-    dev.mmvq_mode = 1;
+test "MMVQ profile respects hardware, minima, shader and block requirements" {
+    var dev = device_mod.VkDevice.init(testing.allocator, 0);
+    dev.kernel.mmvq_types = .all;
+    dev.kernel.mmvq_min_k = 4096;
+    dev.kernel.mmvq_min_m = 512;
+    dev.integer_dot_product = false;
+    try testing.expect(!shouldUseMmvq(&dev, 32, 1, 128, .q4_0));
+    dev.integer_dot_product = true;
+    try testing.expect(!shouldUseMmvq(&dev, 32, 1, 128, .q4_0));
+    dev.integer_dot_product_4x8_signed_accelerated = true;
+    try testing.expect(!shouldUseMmvq(&dev, 32, 1, 128, .q4_0));
+    dev.kernel.mmvq_min_k = 0;
+    dev.kernel.mmvq_min_m = 0;
     try testing.expect(shouldUseMmvq(&dev, 32, 1, 128, .q4_0));
+    try testing.expect(!shouldUseMmvq(&dev, 32, 1, 128, .f32));
+    try testing.expect(!shouldUseMmvq(&dev, 32, 4, 4096, .iq4_xs));
+    try testing.expect(!shouldUseMmvq(&dev, 32, 8, 48, .q4_0));
+    try testing.expect(!shouldUseMmvq(&dev, 32, 1, 128, .q6_k));
+    try testing.expect(!shouldUseMmvq(&dev, 32, 1, 0, .q4_0));
 
-    dev.mmvq_mode = -1;
+    dev.kernel.mmvq_types = .empty;
     try testing.expect(!shouldUseMmvq(&dev, 4096, 4, 8192, .q4_0));
 }
 
-test "shouldUseMmvq matches representative vendor heuristics" {
-    var nvidia = device_mod.VkDevice.init(testing.allocator, 0);
-    nvidia.mmvq_mode = 0;
-    nvidia.vendor_id = constants.VK_VENDOR_ID_NVIDIA;
-    nvidia.architecture = .NVIDIA_TURING;
-    try testing.expect(shouldUseMmvq(&nvidia, 1024, 4, 1024, .q4_0));
-    try testing.expect(!shouldUseMmvq(&nvidia, 1024, 1, 4096, .q4_0));
-    try testing.expect(shouldUseMmvq(&nvidia, 1024, 1, 8192, .q2_k));
-
-    var intel = device_mod.VkDevice.init(testing.allocator, 0);
-    intel.mmvq_mode = 0;
-    intel.vendor_id = constants.VK_VENDOR_ID_INTEL;
-    intel.architecture = .OTHER;
-    try testing.expect(!shouldUseMmvq(&intel, 1024, 1, 1024, .q8_0));
-    try testing.expect(!shouldUseMmvq(&intel, 1024, 1, 4096, .q4_0));
-    try testing.expect(!shouldUseMmvq(&intel, 1024, 1, 4096, .iq4_xs));
-    try testing.expect(shouldUseMmvq(&intel, 1024, 1, 4096, .q8_0));
-    try testing.expect(shouldUseMmvq(&intel, 1024, 1, 4096, .q6_k));
-    try testing.expect(shouldUseMmvq(&intel, 1024, 1, 4096, .q3_k));
-    try testing.expect(shouldUseMmvq(&intel, 1024, 1, 4096, .mxfp4));
-
-    intel.driver_id = .intel_proprietary_windows;
-    try testing.expect(!shouldUseMmvq(&intel, 1024, 1, 4096, .q8_0));
-
-    try testing.expect(!shouldUseMmvq(&nvidia, 1024, 1, 4096, .q6_k));
-    try testing.expect(shouldUseMmvq(&nvidia, 1024, 1, 1024, .q3_k));
-    try testing.expect(!shouldUseMmvq(&nvidia, 1024, 1, 8192, .mxfp4));
-
-    var arm = device_mod.VkDevice.init(testing.allocator, 0);
-    arm.mmvq_mode = 0;
-    arm.vendor_id = constants.VK_VENDOR_ID_ARM;
-    arm.architecture = .OTHER;
-    try testing.expect(!shouldUseMmvq(&arm, 1024, 4, 8192, .q4_0));
-
-    var qualcomm = device_mod.VkDevice.init(testing.allocator, 0);
-    qualcomm.mmvq_mode = 0;
-    qualcomm.vendor_id = constants.VK_VENDOR_ID_QUALCOMM;
-    qualcomm.architecture = .OTHER;
-    try testing.expect(!shouldUseMmvq(&qualcomm, 1024, 1, 8192, .q4_0));
+test "MMVQ is off by default and profile enables supported work" {
+    var dev = device_mod.VkDevice.init(testing.allocator, 0);
+    dev.integer_dot_product = true;
+    try testing.expect(!shouldUseMmvq(&dev, 4096, 4, 8192, .q4_0));
+    dev.integer_dot_product_4x8_signed_accelerated = true;
+    dev.kernel.mmvq_types = .all;
+    try testing.expect(shouldUseMmvq(&dev, 32, 1, 128, .q4_0));
+    try testing.expect(shouldUseMmvq(&dev, 128, 1, 256, .q6_k));
+    try testing.expect(shouldUseMmvq(&dev, 128, 1, 32, .q8_0));
+    dev.kernel.mmvq_types = .empty;
+    try testing.expect(!shouldUseMmvq(&dev, 128, 1, 8192, .q4_0));
 }
 
-test "shouldUseMulMatIdQuantizeY matches vendor base restrictions" {
+test "MMVQ decode and batched masks select independent type sets" {
+    var dev = device_mod.VkDevice.init(testing.allocator, 0);
+    dev.integer_dot_product = true;
+    dev.integer_dot_product_4x8_signed_accelerated = true;
+    dev.kernel.mmvq_types = .all;
+    dev.kernel.mmvq_n1_types = device_profiles.QuantTypeMask.bit(.q4_0);
+    dev.kernel.mmvq_batch_types = device_profiles.QuantTypeMask.bit(.q6_k);
+
+    try testing.expect(shouldUseMmvq(&dev, 128, 1, 4096, .q4_0));
+    try testing.expect(!shouldUseMmvq(&dev, 128, 1, 4096, .q6_k));
+    try testing.expect(!shouldUseMmvq(&dev, 128, 4, 4096, .q4_0));
+    try testing.expect(shouldUseMmvq(&dev, 128, 4, 4096, .q6_k));
+}
+
+test "MMVQ profile minima constrain batches" {
+    var dev = device_mod.VkDevice.init(testing.allocator, 0);
+    dev.integer_dot_product = true;
+    dev.integer_dot_product_4x8_signed_accelerated = true;
+    dev.kernel.mmvq_types = .all;
+    dev.kernel.mmvq_min_k = 1024;
+    try testing.expect(shouldUseMmvq(&dev, 128, 1, 1024, .q4_0));
+    try testing.expect(shouldUseMmvq(&dev, 64, 1, 1024, .q4_0));
+    dev.kernel.mmvq_min_m = 64;
+    try testing.expect(shouldUseMmvq(&dev, 64, 1, 1024, .q4_0));
+    try testing.expect(!shouldUseMmvq(&dev, 63, 4, 1024, .q4_0));
+    try testing.expect(!shouldUseMmvq(&dev, 64, 4, 992, .q4_0));
+}
+
+test "MMVQ type and maximum dimensions constrain batch overrides" {
+    var dev = device_mod.VkDevice.init(testing.allocator, 0);
+    dev.integer_dot_product = true;
+    dev.integer_dot_product_4x8_signed_accelerated = true;
+    dev.kernel.mmvq_types = .all;
+    dev.kernel.mmvq_batch_override = true;
+    dev.kernel.mmvq_min_k = 4096;
+    dev.kernel.mmvq_types = device_profiles.QuantTypeMask.fromRaw(
+        device_profiles.QuantTypeMask.bit(.q4_0).toRaw() |
+            device_profiles.QuantTypeMask.bit(.q6_k).toRaw(),
+    );
+    dev.kernel.mmvq_max_m = 256;
+    dev.kernel.mmvq_max_k = 8192;
+
+    try testing.expect(shouldUseMmvq(&dev, 128, 4, 1024, .q4_0));
+    try testing.expect(!shouldUseMmvq(&dev, 128, 4, 1024, .q8_0));
+    try testing.expect(!shouldUseMmvq(&dev, 257, 4, 4096, .q4_0));
+    try testing.expect(!shouldUseMmvq(&dev, 128, 4, 8448, .q4_0));
+
+    dev.kernel.mmvq_types = .empty;
+    try testing.expect(!shouldUseMmvq(&dev, 128, 4, 4096, .q4_0));
+}
+
+test "shouldUseMulMatIdQuantizeY follows explicit MMVQ profile and legality" {
     const allocator = testing.allocator;
     const ctx = try ggml.ggml_init(allocator, .{ .mem_size = 1024 * 1024, .no_alloc = false, .pool_allocator = null });
     defer ggml.ggml_free(ctx);
@@ -4035,10 +4067,12 @@ test "shouldUseMulMatIdQuantizeY matches vendor base restrictions" {
     // 128 elements keeps the local Q8_1 X4 scratch constraint (ne % 128 == 0) satisfied so
     // this test exercises only the vendor base restrictions.
     const src1 = ggml.ggml_new_tensor_3d(ctx, .F32, 32, 4, 1);
-    var dev: device_mod.VkDevice = undefined;
-    dev.mmvq_mode = 1;
+    var dev = device_mod.VkDevice.init(testing.allocator, 0);
+    defer dev.deinit();
     dev.integer_dot_product = true;
+    dev.integer_dot_product_4x8_signed_accelerated = true;
     dev.coopmat2 = false;
+    dev.kernel.mmvq_types = .all;
 
     try testing.expect(shouldUseMulMatIdQuantizeY(&dev, .q4_0, 2, src1, .f32, .f32));
 
@@ -4058,10 +4092,12 @@ test "shouldUseMulMatIdQuantizeY keeps local q8_1 row alignment guard" {
     defer ggml.ggml_free(ctx);
 
     const misaligned_src1 = ggml.ggml_new_tensor_3d(ctx, .F32, 36, 1, 1);
-    var dev: device_mod.VkDevice = undefined;
-    dev.mmvq_mode = 1;
+    var dev = device_mod.VkDevice.init(testing.allocator, 0);
+    defer dev.deinit();
     dev.integer_dot_product = true;
+    dev.integer_dot_product_4x8_signed_accelerated = true;
     dev.coopmat2 = false;
+    dev.kernel.mmvq_types = .all;
 
     try testing.expect(!shouldUseMulMatIdQuantizeY(&dev, .q4_0, 1, misaligned_src1, .f32, .f32));
 }
@@ -4074,34 +4110,30 @@ test "shouldUseMulMatIdQuantizeY does not depend on MMVQ batch heuristic" {
     const src1_single = ggml.ggml_new_tensor_3d(ctx, .F32, 1024, 1, 1);
     const src1_multi = ggml.ggml_new_tensor_3d(ctx, .F32, 1024, 1, 4);
 
-    var nvidia: device_mod.VkDevice = undefined;
-    nvidia.mmvq_mode = 0;
-    nvidia.vendor_id = constants.VK_VENDOR_ID_NVIDIA;
-    nvidia.architecture = .NVIDIA_TURING;
-    nvidia.integer_dot_product = true;
-    nvidia.coopmat2 = false;
-
-    try testing.expect(shouldUseMulMatIdQuantizeY(&nvidia, .q4_0, 1024, src1_single, .f32, .f32));
-    try testing.expect(shouldUseMulMatIdQuantizeY(&nvidia, .q4_0, 1024, src1_multi, .f32, .f32));
+    var dev = device_mod.VkDevice.init(testing.allocator, 0);
+    defer dev.deinit();
+    dev.integer_dot_product = true;
+    dev.integer_dot_product_4x8_signed_accelerated = true;
+    dev.kernel.mmvq_types = .all;
+    dev.kernel.mmvq_min_k = 0;
+    try testing.expect(shouldUseMulMatIdQuantizeY(&dev, .q4_0, 1024, src1_single, .f32, .f32));
+    try testing.expect(shouldUseMulMatIdQuantizeY(&dev, .q4_0, 1024, src1_multi, .f32, .f32));
 }
 
-test "shouldUseMulMatIdQuantizeY allows q6_k without MMVQ" {
+test "shouldUseMulMatIdQuantizeY allows q6_k with explicit profile" {
     const allocator = testing.allocator;
     const ctx = try ggml.ggml_init(allocator, .{ .mem_size = 1024 * 1024, .no_alloc = false, .pool_allocator = null });
     defer ggml.ggml_free(ctx);
 
     const src1 = ggml.ggml_new_tensor_3d(ctx, .F32, 256, 1, 1);
-    var nvidia: device_mod.VkDevice = undefined;
-    nvidia.mmvq_mode = 0;
-    nvidia.vendor_id = constants.VK_VENDOR_ID_NVIDIA;
-    nvidia.architecture = .NVIDIA_AMPERE;
-    nvidia.integer_dot_product = true;
-    nvidia.coopmat2 = false;
-
-    try testing.expect(shouldUseMulMatIdQuantizeY(&nvidia, .q6_k, 8, src1, .f32, .f32));
+    var dev = device_mod.VkDevice.init(testing.allocator, 0);
+    dev.integer_dot_product = true;
+    dev.integer_dot_product_4x8_signed_accelerated = true;
+    dev.kernel.mmvq_types = .all;
+    try testing.expect(shouldUseMulMatIdQuantizeY(&dev, .q6_k, 8, src1, .f32, .f32));
 }
 
-test "shouldUseMulMatVecIdQuantizeY uses src1 batch dimension for MMVQ heuristic" {
+test "shouldUseMulMatVecIdQuantizeY uses explicit profile for either batch shape" {
     const allocator = testing.allocator;
     const ctx = try ggml.ggml_init(allocator, .{ .mem_size = 1024 * 1024, .no_alloc = false, .pool_allocator = null });
     defer ggml.ggml_free(ctx);
@@ -4109,15 +4141,14 @@ test "shouldUseMulMatVecIdQuantizeY uses src1 batch dimension for MMVQ heuristic
     const src1_single = ggml.ggml_new_tensor_3d(ctx, .F32, 1024, 1, 1);
     const src1_multi = ggml.ggml_new_tensor_3d(ctx, .F32, 1024, 1, 4);
 
-    var nvidia: device_mod.VkDevice = undefined;
-    nvidia.mmvq_mode = 0;
-    nvidia.vendor_id = constants.VK_VENDOR_ID_NVIDIA;
-    nvidia.architecture = .NVIDIA_TURING;
-    nvidia.integer_dot_product = true;
-    nvidia.coopmat2 = false;
-
-    try testing.expect(!shouldUseMulMatVecIdQuantizeY(&nvidia, .q4_0, 1024, src1_single, .f32));
-    try testing.expect(shouldUseMulMatVecIdQuantizeY(&nvidia, .q4_0, 1024, src1_multi, .f32));
+    var dev = device_mod.VkDevice.init(testing.allocator, 0);
+    dev.integer_dot_product = true;
+    dev.integer_dot_product_4x8_signed_accelerated = true;
+    dev.kernel.mmvq_types = .all;
+    try testing.expect(shouldUseMulMatVecIdQuantizeY(&dev, .q4_0, 1024, src1_single, .f32));
+    try testing.expect(shouldUseMulMatVecIdQuantizeY(&dev, .q4_0, 1024, src1_multi, .f32));
+    dev.kernel.mmvq_min_k = 2048;
+    try testing.expect(!shouldUseMulMatVecIdQuantizeY(&dev, .q4_0, 1024, src1_multi, .f32));
 }
 
 test "shouldStageMulMatIdSrc1ToF16 matches local staged fallback subset" {
@@ -4977,7 +5008,7 @@ test "dispatchMulMat q4_0 f16acc matches f32acc and CPU reference" {
 
     const dev = ctx.vk_backend.device orelse return error.SkipZigTest;
     const gctx = ctx.vk_backend.compute_ctx orelse return error.SkipZigTest;
-    const expects_f16acc = @import("../../pipeline/pipeline_registry.zig").PipelineRegistry.shouldUseMatmulF16Acc(dev, .q4_0, .f32, true);
+    const expects_f16acc = @import("../../pipeline/registry.zig").PipelineRegistry.shouldUseMatmulF16Acc(dev, .q4_0, .f32, true);
 
     const K: i64 = 256;
     const M: i64 = 64;
@@ -5077,7 +5108,6 @@ fn verifyDispatchMulMatQ5KShape(
     M: i64,
     N: i64,
     K: i64,
-    expect_intel_cm1: bool,
 ) !void {
     const gctx = ctx.vk_backend.compute_ctx orelse return error.SkipZigTest;
     const BlockQ5K = @import("../../../../types.zig").BlockQ5_K;
@@ -5141,9 +5171,6 @@ fn verifyDispatchMulMatQ5KShape(
 
     const p = getPipelineForMulMat(gctx, .q5_k, .f32, @intCast(M), @intCast(N), @intCast(K), false) orelse return error.NoPipeline;
     try testing.expect(std.mem.indexOf(u8, p.name, "q5_k") != null);
-    if (expect_intel_cm1) {
-        try testing.expect(p.alignment >= 32 or std.mem.indexOf(u8, p.name, "cm1") != null or p.wg_denoms[0] >= 32);
-    }
 
     const a = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .Q5_K, K, M);
     const x = ggml.ggml_new_tensor_2d(ctx.ggml_ctx, .F32, K, N);
@@ -5182,13 +5209,10 @@ test "dispatchMulMat mat-mat q5_k matches CPU reference" {
     };
     defer ctx.deinit();
 
-    const dev = ctx.vk_backend.device orelse return error.SkipZigTest;
-    const expect_intel_cm1 = dev.vendor_id == constants.VK_VENDOR_ID_INTEL and
-        dev.coopmat_support and
-        dev.canRequireSubgroupSize(16);
+    if (ctx.vk_backend.device == null) return error.SkipZigTest;
 
-    try verifyDispatchMulMatQ5KShape(allocator, &ctx, 128, 128, 512, expect_intel_cm1);
-    try verifyDispatchMulMatQ5KShape(allocator, &ctx, 97, 35, 256, expect_intel_cm1);
+    try verifyDispatchMulMatQ5KShape(allocator, &ctx, 128, 128, 512);
+    try verifyDispatchMulMatQ5KShape(allocator, &ctx, 97, 35, 256);
 }
 
 test "dispatchCpy contig_cpy_f32_f32 handles unrolled and tail elements" {

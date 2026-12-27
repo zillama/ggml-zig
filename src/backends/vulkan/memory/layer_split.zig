@@ -1,9 +1,5 @@
 const std = @import("std");
-
-// Ported conceptually from vendor/llama.cpp/src/llama-model.cpp: `llama_model::load_tensors` layer assignment
-// Note: vendor uses proportional splits (by free memory) for distributing GPU layers.
-// This module implements a simpler v1 policy: contiguous layer ranges assigned in device priority order,
-// using a fit-first strategy given per-layer memory cost estimates.
+// Plans contiguous model-layer ranges across Vulkan devices using per-layer memory estimates.
 
 pub const LayerSplitRange = struct {
     /// Visible device index (after applying GGML_VK_VISIBLE_DEVICES filtering and ordering).

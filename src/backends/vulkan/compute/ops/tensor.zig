@@ -966,12 +966,14 @@ pub fn dispatchCpy(
         if (getPipelineForCopyTranspose(ctx, type_size)) |pip| {
             const dev = ctx.device orelse return OpError.NoDevice;
             const limits = dev.properties.limits.max_compute_work_group_count;
+            const wg_x_raw: u64 = std.math.divCeil(u64, @intCast(dst.dims[0]), 32) catch 1;
             const wg_x: u32 = @min(
-                @as(u32, @intCast(std.math.divCeil(u64, @intCast(dst.dims[0]), 32) catch 1)),
+                @as(u32, @intCast(@min(wg_x_raw, std.math.maxInt(u32)))),
                 limits[0],
             );
+            const wg_y_raw: u64 = std.math.divCeil(u64, @intCast(dst.dims[1]), 32) catch 1;
             const wg_y: u32 = @min(
-                @as(u32, @intCast(std.math.divCeil(u64, @intCast(dst.dims[1]), 32) catch 1)),
+                @as(u32, @intCast(@min(wg_y_raw, std.math.maxInt(u32)))),
                 limits[1],
             );
             const wg_z_raw: u64 = @as(u64, @intCast(dst.dims[2])) * @as(u64, @intCast(dst.dims[3]));

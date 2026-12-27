@@ -85,6 +85,7 @@ pub const ParseRule = union(enum) {
     bool_val: bool,
     u64_val: u64,
     min1_u64_val: u64,
+    bounded_u64_val: struct { default: u64, min: u64, max: u64 },
     usize_val: usize,
     str_val,
 };
@@ -148,6 +149,7 @@ pub fn Schema(
                 .bool_val => |default| parseBoolValue(val, default),
                 .u64_val => |default| std.fmt.parseInt(u64, val, 10) catch default,
                 .min1_u64_val => |default| @max(1, std.fmt.parseInt(u64, val, 10) catch default),
+                .bounded_u64_val => |bounds| @min(bounds.max, @max(bounds.min, std.fmt.parseInt(u64, val, 10) catch bounds.default)),
                 .usize_val => |default| std.fmt.parseInt(usize, val, 10) catch default,
                 .str_val => val,
             };

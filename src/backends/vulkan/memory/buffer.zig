@@ -1889,10 +1889,6 @@ pub const BufferWriteManyResult = struct {
 pub fn bufferWriteManySync(regions: []const BufferWriteRegion) !BufferWriteManyResult {
     if (regions.len == 0) return .{ .submits = 0, .bytes = 0 };
 
-    // Default to 64 MiB batches; override with env var when debugging/perf tuning.
-    const batch_mib: u64 = env.config().write_batch_mib;
-    const max_batch_bytes: u64 = @max(@as(u64, 1), batch_mib) * 1024 * 1024;
-
     var total_bytes: u64 = 0;
     var submit_count: u32 = 0;
 
@@ -1925,6 +1921,8 @@ pub fn bufferWriteManySync(regions: []const BufferWriteRegion) !BufferWriteManyR
     }.call;
 
     const dev = pickDev(regions) orelse return error.NoDevice;
+    // Batch size follows the device that owns the staged destinations.
+    const max_batch_bytes: u64 = @max(@as(u64, 1), dev.tuning.write_batch_mib) * 1024 * 1024;
     const vkd = dev.vkd orelse return error.NoDeviceWrapper;
     const queue = syncQueue(dev).queue;
     if (queue == .null_handle) return error.NoQueue;
@@ -2053,14 +2051,6 @@ pub fn bufferWriteManySync(regions: []const BufferWriteRegion) !BufferWriteManyR
 pub fn bufferWriteManySyncPipelined(regions: []const BufferWriteRegion) !BufferWriteManyResult {
     if (regions.len == 0) return .{ .submits = 0, .bytes = 0 };
 
-    // Default to 64 MiB batches; override with env var when debugging/perf tuning.
-    const batch_mib: u64 = env.config().write_batch_mib;
-    const max_batch_bytes: u64 = @max(@as(u64, 1), batch_mib) * 1024 * 1024;
-
-    // Default to 2 lanes (double-buffer); cap at 4 to keep memory bounded.
-    const lane_count_env: u64 = env.config().write_pipeline_lanes;
-    const lane_count: usize = @intCast(@min(@as(u64, 4), @max(@as(u64, 1), lane_count_env)));
-
     var total_bytes: u64 = 0;
     var submit_count: u32 = 0;
 
@@ -2093,6 +2083,9 @@ pub fn bufferWriteManySyncPipelined(regions: []const BufferWriteRegion) !BufferW
     }.call;
 
     const dev = pickDev(regions) orelse return error.NoDevice;
+    // Batch size and staging lanes follow the device that owns the destinations.
+    const max_batch_bytes: u64 = @max(@as(u64, 1), dev.tuning.write_batch_mib) * 1024 * 1024;
+    const lane_count: usize = @intCast(@min(@as(u64, 4), @max(@as(u64, 1), dev.tuning.write_pipeline_lanes)));
     const vkd = dev.vkd orelse return error.NoDeviceWrapper;
 
     const staging_size = transferStagingSize(max_batch_bytes, regions);
@@ -2472,8 +2465,7 @@ pub fn bufferCopyHostStagedManySyncPipelined(
     const dst_queue = syncQueue(dst_dev).queue;
     if (src_queue == .null_handle or dst_queue == .null_handle) return error.NoQueue;
 
-    const lane_count_env: u64 = env.config().migration_pipeline_lanes;
-    const lane_count: usize = @intCast(@min(@as(u64, 4), @max(@as(u64, 1), lane_count_env)));
+    const lane_count: usize = @intCast(@min(@as(u64, 4), @max(@as(u64, 1), dst_dev.tuning.migration_pipeline_lanes)));
 
     const staging_size = transferStagingSize(max_batch_bytes, regions);
     if (staging_size == 0) return .{ .src_submits = 0, .dst_submits = 0, .bytes = 0 };

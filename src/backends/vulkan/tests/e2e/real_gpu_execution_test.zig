@@ -4222,19 +4222,13 @@ test "e2e: backendGraphCompute ARGSORT large path matches reference" {
     _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
     defer backend_mod.deinitRegistry();
 
-    if (!backend_mod.deviceSupportsOp(0, .argsort)) {
-        return error.SkipZigTest;
-    }
-
-    const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
-    if (!dev.vulkan_memory_model) {
-        return error.SkipZigTest;
-    }
-
-    if (buffer_context.getGlobalContext() == null) {
-        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
-    }
-    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+    const picked = try findDeviceAndContext(allocator, {}, struct {
+        fn ok(dev: *const device_mod.VkDevice, _: void) bool {
+            return backend_mod.deviceSupportsOp(dev.idx, .argsort) and dev.vulkan_memory_model;
+        }
+    }.ok);
+    const dev = picked.dev;
+    const buf_ctx = picked.buf_ctx;
 
     const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
     defer ggml.ggml_free(ggml_ctx);
@@ -4265,7 +4259,7 @@ test "e2e: backendGraphCompute ARGSORT large path matches reference" {
 
     try allocateGraphBuffersForTest(allocator, buf_ctx, &cgraph);
 
-    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    const vk_backend = backend_mod.backendVkInit(allocator, picked.idx) catch return error.SkipZigTest;
     defer backend_mod.backendVkFree(allocator, vk_backend);
     try backend_mod.backendGraphCompute(vk_backend, @ptrCast(&cgraph));
 
@@ -5856,9 +5850,11 @@ test "e2e: backendGraphCompute executes add graph on two devices" {
         a.data = @ptrCast(host_a.ptr);
         b.data = @ptrCast(host_b.ptr);
 
+        _ = try buf_ctx.allocateForTensorLocal(a);
+        _ = try buf_ctx.allocateForTensorLocal(b);
+        _ = try buf_ctx.allocateForTensorLocal(out);
         _ = try buf_ctx.allocateAndUpload(a);
         _ = try buf_ctx.allocateAndUpload(b);
-        _ = try buf_ctx.allocateForTensor(out);
 
         var cgraph = try ggml.ggml_cgraph.init(allocator, 32);
         defer cgraph.deinit(allocator);
@@ -5928,10 +5924,12 @@ test "e2e: backendGraphCompute migrates cross-device inputs (true multi-device)"
     // Allocate `a` on device 0, `b` on device 1, and `out` on device 0.
     if (!buffer_context.setActiveDevice(0)) return error.SkipZigTest;
     const buf_ctx0 = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+    _ = try buf_ctx0.allocateForTensorLocal(a);
     _ = try buf_ctx0.allocateAndUpload(a);
 
     if (!buffer_context.setActiveDevice(1)) return error.SkipZigTest;
     const buf_ctx1 = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+    _ = try buf_ctx1.allocateForTensorLocal(b);
     _ = try buf_ctx1.allocateAndUpload(b);
 
     // Sanity: verify `b` is actually present on device 1.
@@ -5944,7 +5942,7 @@ test "e2e: backendGraphCompute migrates cross-device inputs (true multi-device)"
     }
 
     if (!buffer_context.setActiveDevice(0)) return error.SkipZigTest;
-    _ = try buf_ctx0.allocateForTensor(out);
+    _ = try buf_ctx0.allocateForTensorLocal(out);
 
     // Ensure the initial ownership is device 1 so the backend must migrate.
     try std.testing.expectEqual(@as(?usize, 1), buffer_context.getTensorDeviceIdx(b));
@@ -6354,7 +6352,70 @@ fn hasCachedPipelinePrefix(map: anytype, prefix: []const u8) bool {
     return false;
 }
 
-test "E2E: Q6_K matvec K=2048 exercises MMVQ on Intel and matches CPU" {
+const MmvqProbe = struct {
+    src0_type: ops.GgmlType,
+    m: u32,
+    n: u32,
+    k: u32,
+};
+
+fn deviceProfileSupportsMmvq(dev: *const device_mod.VkDevice, probe: MmvqProbe) bool {
+    if (!dev.supportsMmvqIntegerDot() or !dev.kernel.mmvq_types.has(probe.src0_type)) return false;
+    const shape_types = if (probe.n == 1) dev.kernel.mmvq_n1_types else dev.kernel.mmvq_batch_types;
+    if (!shape_types.has(probe.src0_type)) return false;
+    const blk = probe.src0_type.blockSize();
+    if (blk == 0 or probe.k == 0 or probe.k % blk != 0 or probe.k % ops.GgmlType.q8_1.blockSize() != 0) return false;
+    if (!ops.supportsQ8_1MatVecSrcType(probe.src0_type)) return false;
+    if (dev.kernel.mmvq_max_m) |max_m| {
+        if (probe.m > max_m) return false;
+    }
+    if (dev.kernel.mmvq_max_k) |max_k| {
+        if (probe.k > max_k) return false;
+    }
+    if (dev.kernel.mmvq_batch_override and probe.n > 1) return true;
+    if (probe.n < (dev.kernel.mmvq_min_n orelse 0)) return false;
+    if (probe.m < (dev.kernel.mmvq_min_m orelse 0)) return false;
+    if (dev.kernel.mmvq_always_types.has(probe.src0_type)) return true;
+    if (probe.k < (dev.kernel.mmvq_min_k orelse 0)) return false;
+    if (dev.kernel.mmvq_max_k) |max_k| {
+        if (probe.k > max_k) return false;
+    }
+    return true;
+}
+
+fn findDeviceAndContext(
+    allocator: std.mem.Allocator,
+    ctx_arg: anytype,
+    comptime predicate: fn (*const device_mod.VkDevice, @TypeOf(ctx_arg)) bool,
+) !struct { idx: usize, dev: *device_mod.VkDevice, buf_ctx: *buffer_context.BufferContext } {
+    const count = instance.getDeviceCount();
+    for (0..count) |idx| {
+        const dev = device_init.getDevice(allocator, idx) catch continue;
+        if (!predicate(dev, ctx_arg)) continue;
+        if (buffer_context.getContextForDevice(idx) == null) {
+            buffer_context.initGlobalContext(allocator, dev) catch continue;
+        }
+        if (!buffer_context.setActiveDevice(idx)) continue;
+        const buf_ctx = buffer_context.getContextForDevice(idx) orelse continue;
+        return .{ .idx = idx, .dev = dev, .buf_ctx = buf_ctx };
+    }
+    return error.SkipZigTest;
+}
+
+fn findDevice(
+    allocator: std.mem.Allocator,
+    ctx_arg: anytype,
+    comptime predicate: fn (*const device_mod.VkDevice, @TypeOf(ctx_arg)) bool,
+) !struct { idx: usize, dev: *device_mod.VkDevice } {
+    const count = instance.getDeviceCount();
+    for (0..count) |idx| {
+        const dev = device_init.getDevice(allocator, idx) catch continue;
+        if (predicate(dev, ctx_arg)) return .{ .idx = idx, .dev = dev };
+    }
+    return error.SkipZigTest;
+}
+
+test "E2E: Q6_K matvec K=2048 exercises profile-enabled MMVQ and matches CPU" {
     const allocator = std.testing.allocator;
     instance.instanceInit(allocator) catch return error.SkipZigTest;
     defer instance.instanceDeinit();
@@ -6362,17 +6423,18 @@ test "E2E: Q6_K matvec K=2048 exercises MMVQ on Intel and matches CPU" {
     _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
     defer backend_mod.deinitRegistry();
 
-    if (buffer_context.getGlobalContext() == null) {
-        const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
-        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
-    }
-    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+    const K: usize = 2048;
+    const M: usize = 4;
+    const picked = try findDeviceAndContext(
+        allocator,
+        MmvqProbe{ .src0_type = .q6_k, .m = @intCast(M), .n = 1, .k = @intCast(K) },
+        deviceProfileSupportsMmvq,
+    );
+    const buf_ctx = picked.buf_ctx;
 
     const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
     defer ggml.ggml_free(ggml_ctx);
 
-    const K: usize = 2048;
-    const M: usize = 4;
     const w = ggml.ggml_new_tensor_2d(ggml_ctx, .Q6_K, @intCast(K), @intCast(M));
     const x = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(K), 1);
     const y = ggml.ggml_mul_mat(ggml_ctx, w, x);
@@ -6423,17 +6485,16 @@ test "E2E: Q6_K matvec K=2048 exercises MMVQ on Intel and matches CPU" {
     defer cgraph.deinit(allocator);
     try cgraph.build_forward_expand(y);
 
-    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    const vk_backend = backend_mod.backendVkInit(allocator, picked.idx) catch return error.SkipZigTest;
     defer backend_mod.backendVkFree(allocator, vk_backend);
 
     try backend_mod.backendGraphCompute(vk_backend, @ptrCast(&cgraph));
 
-    if (buf_ctx.device.integer_dot_product and buf_ctx.device.pipeline_registry_initialized) {
-        try std.testing.expect(hasCachedPipelinePrefix(
-            &buf_ctx.device.pipeline_registry.dynamic_pipelines.mul_mat_vec,
-            "mul_mat_vec_q6_k_q8_1_f32",
-        ));
-    }
+    try std.testing.expect(picked.dev.pipeline_registry_initialized);
+    try std.testing.expect(hasCachedPipelinePrefix(
+        &picked.dev.pipeline_registry.dynamic_pipelines.mul_mat_vec,
+        "mul_mat_vec_q6_k_q8_1_f32",
+    ));
 
     const result = try readTensorF32(y, buf_ctx);
     defer allocator.free(result);
@@ -6454,17 +6515,18 @@ test "E2E: MXFP4 matvec K=2048 exercises MMVQ and matches CPU" {
     _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
     defer backend_mod.deinitRegistry();
 
-    if (buffer_context.getGlobalContext() == null) {
-        const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
-        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
-    }
-    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+    const K: usize = 2048;
+    const M: usize = 4;
+    const picked = try findDeviceAndContext(
+        allocator,
+        MmvqProbe{ .src0_type = .mxfp4, .m = @intCast(M), .n = 1, .k = @intCast(K) },
+        deviceProfileSupportsMmvq,
+    );
+    const buf_ctx = picked.buf_ctx;
 
     const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
     defer ggml.ggml_free(ggml_ctx);
 
-    const K: usize = 2048;
-    const M: usize = 4;
     const w = ggml.ggml_new_tensor_2d(ggml_ctx, .MXFP4, @intCast(K), @intCast(M));
     const x = ggml.ggml_new_tensor_2d(ggml_ctx, .F32, @intCast(K), 1);
     const y = ggml.ggml_mul_mat(ggml_ctx, w, x);
@@ -6503,17 +6565,16 @@ test "E2E: MXFP4 matvec K=2048 exercises MMVQ and matches CPU" {
     defer cgraph.deinit(allocator);
     try cgraph.build_forward_expand(y);
 
-    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    const vk_backend = backend_mod.backendVkInit(allocator, picked.idx) catch return error.SkipZigTest;
     defer backend_mod.backendVkFree(allocator, vk_backend);
 
     try backend_mod.backendGraphCompute(vk_backend, @ptrCast(&cgraph));
 
-    if (buf_ctx.device.integer_dot_product and buf_ctx.device.pipeline_registry_initialized) {
-        try std.testing.expect(hasCachedPipelinePrefix(
-            &buf_ctx.device.pipeline_registry.dynamic_pipelines.mul_mat_vec,
-            "mul_mat_vec_mxfp4_q8_1_f32",
-        ));
-    }
+    try std.testing.expect(picked.dev.pipeline_registry_initialized);
+    try std.testing.expect(hasCachedPipelinePrefix(
+        &picked.dev.pipeline_registry.dynamic_pipelines.mul_mat_vec,
+        "mul_mat_vec_mxfp4_q8_1_f32",
+    ));
 
     const result = try readTensorF32(y, buf_ctx);
     defer allocator.free(result);
@@ -6535,20 +6596,20 @@ test "E2E: MXFP4 mul_mat_vec_id K=2048 exercises MMVQ and matches CPU" {
     _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
     defer backend_mod.deinitRegistry();
 
-    if (buffer_context.getGlobalContext() == null) {
-        const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
-        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
-    }
-    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
-
-    const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
-    defer ggml.ggml_free(ggml_ctx);
-
     const K: usize = 2048;
     const M: usize = 4;
     const N: usize = 2;
     const expert_count: usize = 2;
     const expert_slots: usize = 1;
+    const picked = try findDeviceAndContext(
+        allocator,
+        MmvqProbe{ .src0_type = .mxfp4, .m = @intCast(M), .n = @intCast(N), .k = @intCast(K) },
+        deviceProfileSupportsMmvq,
+    );
+    const buf_ctx = picked.buf_ctx;
+
+    const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
+    defer ggml.ggml_free(ggml_ctx);
 
     const w = ggml.ggml_new_tensor_3d(ggml_ctx, .MXFP4, @intCast(K), @intCast(M), @intCast(expert_count));
     const x = ggml.ggml_new_tensor_3d(ggml_ctx, .F32, @intCast(K), @intCast(N), @intCast(expert_slots));
@@ -6600,17 +6661,16 @@ test "E2E: MXFP4 mul_mat_vec_id K=2048 exercises MMVQ and matches CPU" {
     defer cgraph.deinit(allocator);
     try cgraph.build_forward_expand(y);
 
-    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    const vk_backend = backend_mod.backendVkInit(allocator, picked.idx) catch return error.SkipZigTest;
     defer backend_mod.backendVkFree(allocator, vk_backend);
 
     try backend_mod.backendGraphCompute(vk_backend, @ptrCast(&cgraph));
 
-    if (buf_ctx.device.integer_dot_product and buf_ctx.device.pipeline_registry_initialized) {
-        try std.testing.expect(hasCachedPipelinePrefix(
-            &buf_ctx.device.pipeline_registry.dynamic_pipelines.mul_mat_vec_id,
-            "mul_mat_vec_id_mxfp4_q8_1_f32",
-        ));
-    }
+    try std.testing.expect(picked.dev.pipeline_registry_initialized);
+    try std.testing.expect(hasCachedPipelinePrefix(
+        &picked.dev.pipeline_registry.dynamic_pipelines.mul_mat_vec_id,
+        "mul_mat_vec_id_mxfp4_q8_1_f32",
+    ));
 
     const result = try readTensorF32(y, buf_ctx);
     defer allocator.free(result);
@@ -6632,8 +6692,12 @@ test "E2E: suballocator packs small buffers into shared slab and frees cleanly" 
     instance.instanceInit(allocator) catch return error.SkipZigTest;
     defer instance.instanceDeinit();
 
-    const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
-    if (dev.disable_suballocation) return error.SkipZigTest;
+    const picked = try findDevice(allocator, {}, struct {
+        fn ok(dev: *const device_mod.VkDevice, _: void) bool {
+            return !dev.disable_suballocation;
+        }
+    }.ok);
+    const dev = picked.dev;
 
     const count: usize = 32;
     var bufs: [count]*buffer.VkBuffer = undefined;
@@ -6677,11 +6741,12 @@ test "E2E: F32 matmul split_k K=4096 matches CPU" {
     _ = backend_mod.getRegistry(allocator) catch return error.SkipZigTest;
     defer backend_mod.deinitRegistry();
 
-    if (buffer_context.getGlobalContext() == null) {
-        const dev = device_init.getDevice(allocator, 0) catch return error.SkipZigTest;
-        buffer_context.initGlobalContext(allocator, dev) catch return error.SkipZigTest;
-    }
-    const buf_ctx = buffer_context.getGlobalContext() orelse return error.SkipZigTest;
+    const picked = try findDeviceAndContext(allocator, {}, struct {
+        fn ok(dev: *const device_mod.VkDevice, _: void) bool {
+            return !dev.disable_split_k;
+        }
+    }.ok);
+    const buf_ctx = picked.buf_ctx;
 
     const ggml_ctx = ggml.ggml_init(allocator, .{ .mem_size = 16 * 1024 * 1024, .no_alloc = false, .pool_allocator = null }) catch return error.SkipZigTest;
     defer ggml.ggml_free(ggml_ctx);
@@ -6693,7 +6758,7 @@ test "E2E: F32 matmul split_k K=4096 matches CPU" {
     };
     const K: usize = 4096;
 
-    const vk_backend = backend_mod.backendVkInit(allocator, 0) catch return error.SkipZigTest;
+    const vk_backend = backend_mod.backendVkInit(allocator, picked.idx) catch return error.SkipZigTest;
     defer backend_mod.backendVkFree(allocator, vk_backend);
     try std.testing.expect(buf_ctx.device.pipeline_registry_initialized);
     try std.testing.expect(buf_ctx.device.pipeline_registry.getPipelineForMulMatSplitKReduce() != null);

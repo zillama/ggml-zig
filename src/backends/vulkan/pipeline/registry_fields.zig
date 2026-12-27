@@ -1,4 +1,4 @@
-// Registry field-layout metadata extracted from pipeline_registry.zig.
+// Registry field-layout metadata used by registry.zig.
 // This file intentionally covers registry storage and teardown groupings,
 // not shader/pipeline specification metadata.
 
@@ -242,7 +242,7 @@ fn containsName(names: []const []const u8, needle: []const u8) bool {
     return false;
 }
 
-test "pipeline_registry_fields: fixed pipeline slots default to null" {
+test "registry_fields: fixed pipeline slots default to null" {
     const pipelines: Pipelines = .{};
 
     inline for (fixed_pipeline_slot_names) |field_name| {
@@ -250,7 +250,7 @@ test "pipeline_registry_fields: fixed pipeline slots default to null" {
     }
 }
 
-test "pipeline_registry_fields: matmul groups start empty" {
+test "registry_fields: matmul groups start empty" {
     const matmul_groups: MatmulPipelines = .{};
 
     inline for (matmul_pipeline_field_specs) |spec| {
@@ -258,7 +258,7 @@ test "pipeline_registry_fields: matmul groups start empty" {
     }
 }
 
-test "pipeline_registry_fields: metadata keeps fusion and dynamic cache entries" {
+test "registry_fields: metadata keeps fusion and dynamic cache entries" {
     var saw_mul_mat_vec = false;
     var saw_mul_mat_vec_id = false;
     var saw_quantize_q8_1 = false;

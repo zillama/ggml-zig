@@ -1,4 +1,4 @@
-// Pipeline spec metadata extracted from pipeline_registry.zig.
+// Pipeline spec metadata used by registry.zig.
 // and fixed pipeline lookup patterns.
 
 const std = @import("std");
@@ -1149,12 +1149,12 @@ pub const load_groups = [_]PipelineLoadGroup{
     },
 };
 
-test "pipeline_specs: flash attention op name preserves vendor alias" {
+test "specs: flash attention op name preserves vendor alias" {
     try std.testing.expectEqualStrings("flash_attn", opToName(.flash_attn_ext));
     try std.testing.expectEqualStrings("add", opToName(.add));
 }
 
-test "pipeline_specs: multi add specs share shader blob with increasing specialization" {
+test "specs: multi add specs share shader blob with increasing specialization" {
     try std.testing.expectEqual(@as(usize, 7), multi_add_pipeline_specs.len);
 
     for (multi_add_pipeline_specs, 0..) |spec, index| {
@@ -1169,7 +1169,7 @@ test "pipeline_specs: multi add specs share shader blob with increasing speciali
     }
 }
 
-test "pipeline_specs: load groups keep fusion and fp16 gating explicit" {
+test "specs: load groups keep fusion and fp16 gating explicit" {
     try std.testing.expectEqual(PipelineLoadCondition.multi_add_shader_available, load_groups[1].condition);
 
     var has_fp16_group = false;
@@ -1216,7 +1216,7 @@ test "pipeline_specs: load groups keep fusion and fp16 gating explicit" {
     }
 }
 
-test "pipeline_specs: RMS variants match vendor block sizes and shader names" {
+test "specs: RMS variants match vendor block sizes and shader names" {
     try std.testing.expectEqual(@as(usize, 3), rms_norm_pipeline_specs.len);
     try std.testing.expectEqual(@as(usize, 3), rms_norm_subgroup_pipeline_specs.len);
 
@@ -1232,7 +1232,7 @@ test "pipeline_specs: RMS variants match vendor block sizes and shader names" {
     }
 }
 
-test "pipeline_specs: matmul helpers expose expected denoms and alignment" {
+test "specs: matmul helpers expose expected denoms and alignment" {
     try std.testing.expectEqual([3]u32{ 128, 128, 1 }, matmulVariantWgDenoms(.large));
     try std.testing.expectEqual([3]u32{ 64, 64, 1 }, matmulVariantWgDenoms(.medium));
     try std.testing.expectEqual([3]u32{ 32, 32, 1 }, matmulVariantWgDenoms(.small));
@@ -1242,7 +1242,7 @@ test "pipeline_specs: matmul helpers expose expected denoms and alignment" {
     try std.testing.expectEqual(@as(u32, 32), matmulVariantAlignment(.small));
 }
 
-test "pipeline_specs: matmul_id F32-input specs keep four-descriptor contract" {
+test "specs: matmul_id F32-input specs keep four-descriptor contract" {
     try std.testing.expectEqual(
         @as(usize, matmul_id_f32_input_family_fields.len * typed_matmul_slot_specs.len),
         matmul_id_f32_input_load_specs.len,
@@ -1254,7 +1254,7 @@ test "pipeline_specs: matmul_id F32-input specs keep four-descriptor contract" {
     }
 }
 
-test "pipeline_specs: matmul_id additional input specs keep four-descriptor contract" {
+test "specs: matmul_id additional input specs keep four-descriptor contract" {
     try std.testing.expectEqual(
         @as(usize, matmul_id_f16_input_families.len * typed_matmul_slot_specs.len),
         matmul_id_f16_input_load_specs.len,
@@ -1282,12 +1282,12 @@ test "pipeline_specs: matmul_id additional input specs keep four-descriptor cont
     }
 }
 
-test "pipeline_specs: matmul_id special families keep vendor shader names" {
+test "specs: matmul_id special families keep vendor shader names" {
     try std.testing.expect(std.mem.eql(u8, matmul_id_f16_input_load_specs[typed_matmul_slot_specs.len].shader_name, "matmul_id_f16"));
     try std.testing.expect(std.mem.eql(u8, matmul_id_bf16_input_load_specs[0].shader_name, "matmul_id_bf16"));
 }
 
-test "pipeline_specs: matmul F32-input specs keep three-descriptor contract" {
+test "specs: matmul F32-input specs keep three-descriptor contract" {
     try std.testing.expectEqual(
         @as(usize, matmul_f32_input_family_fields.len * typed_matmul_slot_specs.len),
         matmul_f32_input_load_specs.len,
@@ -1299,7 +1299,7 @@ test "pipeline_specs: matmul F32-input specs keep three-descriptor contract" {
     }
 }
 
-test "pipeline_specs: matmul Q8_1-input specs keep three-descriptor contract" {
+test "specs: matmul Q8_1-input specs keep three-descriptor contract" {
     try std.testing.expectEqual(
         @as(usize, matmul_q8_1_input_families.len * typed_matmul_slot_specs.len),
         matmul_q8_1_input_load_specs.len,

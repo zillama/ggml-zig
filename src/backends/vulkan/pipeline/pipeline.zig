@@ -151,6 +151,7 @@ pub const VkPipeline = struct {
     max_work_group_count: [3]u32 = .{ 0, 0, 0 }, // Cached from VkDevice (0 = unknown/unset)
     alignment: u32, // Renamed from 'align' (reserved keyword in Zig)
     initialized: bool = false,
+    is_cm1: bool = false, // Compiled from a VK_KHR_cooperative_matrix (*_cm1) shader
     is_cm2: bool = false, // Compiled from a VK_NV_cooperative_matrix2 (*_cm2) shader
     needed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false), // Request compilation
     compiled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false), // Compilation complete
@@ -411,7 +412,12 @@ pub fn create_pipeline(
         if (dev.pipeline_cache != .null_handle) {
             std.Io.Threaded.mutexLockUncancelable(&dev.pipeline_cache_mutex);
             defer std.Io.Threaded.mutexUnlock(&dev.pipeline_cache_mutex);
-            break :blk vkd.createComputePipelines(dev.device, dev.pipeline_cache, &infos, null, &pipelines);
+            const res = vkd.createComputePipelines(dev.device, dev.pipeline_cache, &infos, null, &pipelines);
+            if (res) |_| {
+                dev.pipeline_cache_dirty = true;
+                dev.pipeline_cache_generation +%= 1;
+            } else |_| {}
+            break :blk res;
         }
         break :blk vkd.createComputePipelines(dev.device, .null_handle, &infos, null, &pipelines);
     };
@@ -781,9 +787,10 @@ pub fn create_pipeline_by_name(
     required_subgroup_size: u32,
     allocator: std.mem.Allocator,
 ) !void {
+    const selected_shader_name = dev.kernel.shaderFor(shader_name) orelse shader_name;
     // Look up shader from device registry
-    const shader_data = dev.getShader(shader_name) orelse {
-        std.log.err("ggml_vulkan: Shader '{s}' not found in device registry", .{shader_name});
+    const shader_data = dev.getShader(selected_shader_name) orelse {
+        std.log.err("ggml_vulkan: Shader '{s}' selected for '{s}' not found in device registry", .{ selected_shader_name, shader_name });
         return error.ShaderNotFound;
     };
 
@@ -791,7 +798,7 @@ pub fn create_pipeline_by_name(
     try create_pipeline_from_shader(
         dev,
         p,
-        shader_name,
+        selected_shader_name,
         shader_data,
         parameter_count,
         push_constant_size,

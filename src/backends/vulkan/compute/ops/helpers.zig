@@ -11,7 +11,7 @@ pub const ops = @import("../ops.zig");
 pub const device_mod = @import("../../device/device.zig");
 pub const context_mod = @import("../../core/context.zig");
 pub const pipeline = @import("../../pipeline/pipeline.zig");
-pub const pipeline_registry = @import("../../pipeline/pipeline_registry.zig");
+pub const pipeline_registry = @import("../../pipeline/registry.zig");
 pub const buffer = @import("../../memory/buffer.zig");
 pub const descriptor = @import("../../pipeline/descriptor.zig");
 pub const push_constants = @import("../../pipeline/push_constants.zig");
@@ -709,6 +709,20 @@ pub fn getPipelineForMulMatVec(
     return registry.getPipelineForMulMatVec(src0_type, src1_type, dst_type, n_cols, m, k);
 }
 
+pub fn getPipelineForMulMatVecWithOverride(
+    ctx: *graph.GraphComputeContext,
+    src0_type: ops.GgmlType,
+    src1_type: ops.GgmlType,
+    dst_type: ops.GgmlType,
+    n_cols: u32,
+    m: u32,
+    k: u32,
+    tuning_override: pipeline_registry.MatVecTuningOverride,
+) ?*pipeline.VkPipeline {
+    const registry = pipeline_registry.getRegistryFromContext(ctx) orelse return null;
+    return registry.getPipelineForMulMatVecWithOverride(src0_type, src1_type, dst_type, n_cols, m, k, tuning_override);
+}
+
 pub fn getPipelineForMulMatVecId(
     ctx: *graph.GraphComputeContext,
     src0_type: ops.GgmlType,
@@ -719,6 +733,19 @@ pub fn getPipelineForMulMatVecId(
 ) ?*pipeline.VkPipeline {
     const registry = pipeline_registry.getRegistryFromContext(ctx) orelse return null;
     return registry.getPipelineForMulMatVecId(src0_type, src1_type, dst_type, m, k);
+}
+
+pub fn getPipelineForMulMatVecIdWithOverride(
+    ctx: *graph.GraphComputeContext,
+    src0_type: ops.GgmlType,
+    src1_type: ops.GgmlType,
+    dst_type: ops.GgmlType,
+    m: u32,
+    k: u32,
+    tuning_override: pipeline_registry.MatVecTuningOverride,
+) ?*pipeline.VkPipeline {
+    const registry = pipeline_registry.getRegistryFromContext(ctx) orelse return null;
+    return registry.getPipelineForMulMatVecIdWithOverride(src0_type, src1_type, dst_type, m, k, tuning_override);
 }
 
 // `ggml_vk_get_quantize_pipeline` for the q8_1 x4 MMVQ helper path.

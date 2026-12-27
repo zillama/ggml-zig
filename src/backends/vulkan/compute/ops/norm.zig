@@ -98,7 +98,7 @@ pub fn dispatchRmsNorm(
     const elements: [3]u32 = .{ @intCast(s0.dims[1]), @intCast(s0.dims[2]), @intCast(s0.dims[3]) };
 
     // DEBUG: Trace RMS_NORM dispatch dimensions and check INPUT columns
-    if (ctx.vk_config.trace_rms_dispatch and s0.dims[1] == 5) {
+    if (env.config().trace_rms_dispatch and s0.dims[1] == 5) {
         std.debug.print("[RMS_DISPATCH] s0.dims=[{},{},{},{}] elements=[{},{},{}] nr={}\n", .{
             s0.dims[0],  s0.dims[1],  s0.dims[2],  s0.dims[3],
             elements[0], elements[1], elements[2], nr,
@@ -182,7 +182,7 @@ pub fn dispatchRmsNorm(
         std.log.err("No compatible RMS pipeline loaded for n_cols={d}", .{s0.dims[0]});
         return OpError.NoPipeline;
     };
-    if (ctx.vk_config.trace_rms_dispatch) {
+    if (env.config().trace_rms_dispatch) {
         const dev_dbg = ctx.device;
         std.debug.print("vk rms norm dispatch: pipeline={s} src_type={s} dst_type={s} src_dims={any} src_strides={any} dst_dims={any} dst_strides={any} grid={any}\n", .{
             pip.name,
@@ -223,7 +223,7 @@ pub fn dispatchRmsNorm(
         // Vendor binding order for rms_norm_*: { src0, src1, dst, a_buf }, where `a_buf`
         // is `src0` unless RMS partials are enabled.
         const desc_infos = [_]vk.DescriptorBufferInfo{ a.info, b.info, d.info, a.info };
-        if (ctx.vk_config.trace_rms_dispatch) {
+        if (env.config().trace_rms_dispatch) {
             if (buffer_context.getGlobalContext()) |buf_ctx| {
                 const need = d.info.offset + @as(u64, dst.nbytes());
                 if (buf_ctx.getTensorBuffer(dst)) |db| {
@@ -937,13 +937,12 @@ extern fn unsetenv(name: [*:0]const u8) c_int;
 
 test "rms_norm_mul_f32 fused matches reference with broadcast scale" {
     const allocator = testing.allocator;
-    _ = setenv("GGML_VK_ENABLE_FUSION", "1", 1);
-    defer _ = unsetenv("GGML_VK_ENABLE_FUSION");
-
     var ctx = try TestContext.init(allocator);
     defer ctx.deinit();
 
     const dev = ctx.vk_backend.device orelse return error.SkipZigTest;
+    dev.tuning.fusion = .full;
+    dev.disable_fusion = false;
     const pip = dev.pipeline_registry.pipelines.pipeline_rms_norm_mul orelse return error.MissingFusedPipeline;
     try testing.expect(pip.compiled.load(.acquire));
     try testing.expect(!dev.disable_fusion);

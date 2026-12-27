@@ -13,7 +13,7 @@ const device_init = @import("../../device/device_init.zig");
 const buffer_context = @import("../../memory/buffer_context.zig");
 const buffer = @import("../../memory/buffer.zig");
 const pipeline = @import("../../pipeline/pipeline.zig");
-const pipeline_registry = @import("../../pipeline/pipeline_registry.zig");
+const pipeline_registry = @import("../../pipeline/registry.zig");
 const context_mod = @import("../../core/context.zig");
 const queue = @import("../../device/queue.zig");
 const descriptor = @import("../../pipeline/descriptor.zig");
@@ -111,9 +111,11 @@ pub const TestExecutionContext = struct {
 
         var graph_ctx = graph.GraphComputeContext.init(self.allocator);
         graph_ctx.device = self.device;
-        graph_ctx.compute_ctx = context_mod.create_temporary_context(self.allocator, &self.device.compute_queue.cmd_pool) catch {
+        const vk_ctx = context_mod.create_temporary_context(self.allocator, &self.device.compute_queue.cmd_pool) catch {
             return ExecutionError.OutOfMemory;
         };
+        vk_ctx.device_tuning = &self.device.tuning;
+        graph_ctx.compute_ctx = vk_ctx;
         graph_ctx.owns_compute_ctx = true;
 
         context_mod.ctx_begin(graph_ctx.compute_ctx.?, self.device.device, vkd) catch {

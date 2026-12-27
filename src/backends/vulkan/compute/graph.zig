@@ -12,6 +12,7 @@ const device_mod = @import("../device/device.zig");
 const constants = @import("../core/constants.zig");
 const context_mod = @import("../core/context.zig");
 const env = @import("../env.zig");
+const device_profiles = @import("../device/profiles.zig");
 const pipeline = @import("../pipeline/pipeline.zig");
 const buffer = @import("../memory/buffer.zig");
 const buffer_context = @import("../memory/buffer_context.zig");
@@ -246,7 +247,7 @@ pub const GraphComputeContext = struct {
     // Allocator
     allocator: std.mem.Allocator,
     // Debug/trace controls (set by backendGraphCompute).
-    vk_config: env.VkConfig = .{},
+    vk_config: device_profiles.DeviceConfig = .{},
     trace: env.TraceFlags = .{},
     trace_ops: bool = false,
     trace_perf: bool = false,
@@ -265,7 +266,7 @@ pub const GraphComputeContext = struct {
             .unsynced_nodes_written_range_count = 0,
             .unsynced_nodes_read_range_count = 0,
             .allocator = allocator,
-            .vk_config = snap.config,
+            .vk_config = .{},
             .trace = snap.trace,
         };
     }
@@ -643,6 +644,13 @@ pub fn isOpSupported(op: ops.GgmlOp, device: *const device_mod.VkDevice) bool {
 pub fn isOpEmpty(op: ops.GgmlOp) bool {
     return switch (op) {
         .none, .view, .reshape, .permute, .transpose => true,
+        else => false,
+    };
+}
+
+fn isGgmlOpEmpty(op: types.ggml_op) bool {
+    return switch (op) {
+        .NONE, .VIEW, .RESHAPE, .PERMUTE, .TRANSPOSE => true,
         else => false,
     };
 }
@@ -2413,17 +2421,20 @@ pub fn graphCompute(
         return GraphComputeError.NoDevice;
     }
 
+    if (cgraph.graph.n_nodes < 0) return GraphComputeError.InvalidGraph;
+    const n_nodes: usize = @intCast(cgraph.graph.n_nodes);
+
     // Reset context for new graph
-    try ctx.reset(cgraph.n_nodes);
+    try ctx.reset(n_nodes);
 
     // Find last non-empty node
-    var last_node: usize = cgraph.n_nodes;
+    var last_node: usize = n_nodes;
     while (last_node > 0) {
         last_node -= 1;
         const node_ptr = cgraph.getNode(last_node);
         if (node_ptr != null) {
             const node: *GgmlTensor = @ptrCast(@alignCast(node_ptr.?));
-            if (!node.isEmpty() and !isOpEmpty(node.op)) {
+            if (!node.isEmpty() and !isGgmlOpEmpty(node.op)) {
                 break;
             }
         }
@@ -2436,17 +2447,17 @@ pub fn graphCompute(
     const nodes_per_submit: usize = 100;
 
     var i: usize = 0;
-    while (i < cgraph.n_nodes) : (i += 1) {
+    while (i < n_nodes) : (i += 1) {
         if (first_node_in_batch) {
             submit_node_idx = i;
         }
 
         // Detect operation fusion opportunities (placeholder)
         ctx.num_additional_fused_ops = 0;
-        ctx.fused_ops_write_mask = 1 << @as(u5, @intCast(ctx.num_additional_fused_ops));
+        ctx.fused_ops_write_mask = @as(u32, 1) << @as(u5, @intCast(ctx.num_additional_fused_ops));
 
         // Check if we should submit
-        const almost_ready = (cgraph.n_nodes - i) < cgraph.n_nodes / 5;
+        const almost_ready = (n_nodes - i) < n_nodes / 5;
         const do_submit = (submitted_nodes >= nodes_per_submit) or
             (i + @as(usize, @intCast(ctx.num_additional_fused_ops)) >= last_node) or
             (almost_ready and !ctx.almost_ready_fence_pending);
@@ -2497,6 +2508,16 @@ test "GraphComputeContext init/deinit" {
 
     try ctx.reset(10);
     try std.testing.expectEqual(@as(usize, 0), ctx.unsynced_nodes_written_active);
+}
+
+test "graphCompute validates the concrete ggml_cgraph shape before dispatch" {
+    const allocator = std.testing.allocator;
+    var ctx = GraphComputeContext.init(allocator);
+    defer ctx.deinit();
+    var cgraph = try ComputationGraph.init(allocator, 0);
+    defer cgraph.deinit(allocator);
+
+    try std.testing.expectError(GraphComputeError.NoDevice, graphCompute(&ctx, &cgraph));
 }
 
 test "graph: reset clears counters and transient flags" {

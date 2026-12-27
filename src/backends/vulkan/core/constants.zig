@@ -19,27 +19,6 @@ pub const MAX_FUSED_ADDS: usize = MAX_PARAMETER_COUNT - 3;
 pub const VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME: []const u8 = "VK_KHR_shader_bfloat16";
 pub const VK_KHR_SHADER_BFLOAT16_SPEC_VERSION: u32 = 1;
 
-// Refactor: Expanded to include all architectures detected by getDeviceArchitecture()
-pub const VkDeviceArchitecture = enum {
-    OTHER,
-    // AMD architectures
-    AMD_GCN, // Graphics Core Next (pre-Vega)
-    AMD_GCN5, // Vega
-    AMD_RDNA1, // RX 5000 series
-    AMD_RDNA2, // RX 6000 series
-    AMD_RDNA3, // RX 7000 series
-    // NVIDIA architectures
-    NVIDIA_PASCAL, // GTX 10 series
-    NVIDIA_TURING, // RTX 20 series
-    NVIDIA_AMPERE, // RTX 30 series
-    NVIDIA_ADA_LOVELACE, // RTX 40 series
-    NVIDIA_OTHER, // Unknown NVIDIA
-    // Intel architectures
-    INTEL_ARC, // Arc Alchemist
-    INTEL_XE2, // Xe2
-    INTEL_OTHER, // Unknown Intel
-};
-
 pub const VkConvShapes = enum {
     CONV_SHAPE_128x128,
     CONV_SHAPE_64x32,
@@ -94,20 +73,4 @@ test "MAX_FUSED_ADDS derivation" {
     try std.testing.expectEqual(@as(usize, 9), MAX_FUSED_ADDS);
     try std.testing.expectEqual(@as(usize, 12), MAX_PARAMETER_COUNT);
     try std.testing.expectEqual(MAX_PARAMETER_COUNT - 3, MAX_FUSED_ADDS);
-}
-
-test "VkDeviceArchitecture enum" {
-    // Verify enum values exist and are distinct
-    const archs = [_]VkDeviceArchitecture{
-        .OTHER,
-        .AMD_GCN,
-        .AMD_RDNA3,
-        .NVIDIA_AMPERE,
-        .INTEL_ARC,
-    };
-    for (archs, 0..) |arch, i| {
-        for (archs[i + 1 ..]) |other| {
-            try std.testing.expect(arch != other);
-        }
-    }
 }
